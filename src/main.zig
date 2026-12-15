@@ -50,6 +50,7 @@ pub const HelpTopic = enum {
 };
 
 pub const ToolsProfile = enum {
+    core,
     full,
     minimal,
 };
@@ -96,7 +97,7 @@ pub const RunOptions = struct {
     read_stdin: bool = false,
     print_mode: bool = false,
     json_mode: bool = false,
-    tools_profile: ToolsProfile = .full,
+    tools_profile: ToolsProfile = .core,
     provider: []const u8 = "",
     provider_explicit: bool = false,
     endpoint: []const u8 = ext_mod.default_endpoint_url,
@@ -411,7 +412,9 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--tools")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            if (std.mem.eql(u8, sub_args[i], "minimal")) {
+            if (std.mem.eql(u8, sub_args[i], "core") or std.mem.eql(u8, sub_args[i], "coding")) {
+                opts.tools_profile = .core;
+            } else if (std.mem.eql(u8, sub_args[i], "minimal")) {
                 opts.tools_profile = .minimal;
             } else if (std.mem.eql(u8, sub_args[i], "full")) {
                 opts.tools_profile = .full;
@@ -1050,6 +1053,14 @@ fn writeResumeError(out: *std.Io.Writer, resume_id: []const u8, ambiguous: bool)
     out.flush() catch {};
 }
 
+fn toToolProfile(profile: ToolsProfile) tools_mod.ToolProfile {
+    return switch (profile) {
+        .core => .core,
+        .full => .full,
+        .minimal => .minimal,
+    };
+}
+
 fn buildSessionConfig(
     ext: *const ext_mod.ExtManager,
     env_map: *const std.process.Environ.Map,
@@ -1107,7 +1118,7 @@ fn execHeadlessRun(
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
+    var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(opts.tools_profile), false);
     defer reg.deinit();
 
     if (!opts.dump_system_prompt and ext.config.effectiveEndpoint().len == 0) {
@@ -1177,7 +1188,7 @@ fn execHeadlessRun(
         if (!try canLockResumeWal(gpa, io, path)) return reportCorruptWal(io, null, path);
     }
 
-    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+    var sess_cfg = buildSessionConfig(
         &ext,
         env_map,
         canon_cwd,
@@ -1188,7 +1199,11 @@ fn execHeadlessRun(
         false,
         opts.max_turns,
         opts.max_budget_tokens,
-    ), &ext, &reg);
+    );
+    if (opts.tools_profile == .core) {
+        sess_cfg.subagent_tool_tier = .compact_task_only;
+    }
+    const session = try agent_mod.Session.create(&allocs, io, sess_cfg, &ext, &reg);
     defer session.deinit();
 
     if (resume_path_opt) |rpath| {
@@ -1484,7 +1499,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  --dangerously-bypass-approvals         Auto-approve all tool calls
             \\  --sandbox <read-only|workspace-write|full>
             \\  --sandbox-enforcement <auto|strict|off>
-            \\  --tools <full|minimal>                 Tool profile
+            \\  --tools <core|full|minimal>            Tool profile (default: core; alias: coding)
             \\  --max-turns <N>  --max-budget-tokens <N>
             \\  -c, --continue                         Continue the most recent saved session
             \\  --resume <ID|PATH>                     Continue a saved session in place
@@ -2485,7 +2500,7 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, false);
+    var reg = try tools_mod.Registry.initProfile(gpa, .core, true);
     defer reg.deinit();
 
     const gdir = try resolveConfigDir(gpa, env_map);
@@ -2536,7 +2551,7 @@ fn execInteractiveTui(
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
+    var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(opts.tools_profile), true);
     defer reg.deinit();
 
     const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
@@ -2697,16 +2712,26 @@ test "parseCliArgs covers orthogonal CLI hierarchy, help topics, strict version/
     try std.testing.expect((try parseCliArgs(&.{ "zbit", "update", "--help" })).help == .update);
     try std.testing.expect((try parseCliArgs(&.{ "zbit", "help", "provider" })).help == .provider);
 
-    // 2. Interactive with prompt + provider/model flags
+    // 2. Interactive with prompt + provider/model flags (defaults to core profile)
     const inter = try parseCliArgs(&.{ "zbit", "--provider", "local", "--model", "qwen-27b", "--effort", "high", "fix tests" });
     try std.testing.expect(inter == .interactive);
+    try std.testing.expectEqual(ToolsProfile.core, inter.interactive.tools_profile);
     try std.testing.expect(inter.interactive.provider_explicit);
     try std.testing.expectEqualStrings("local", inter.interactive.provider);
     try std.testing.expectEqualStrings("qwen-27b", inter.interactive.model);
     try std.testing.expectEqual(ext_mod.EffortLevel.high, inter.interactive.effort);
     try std.testing.expectEqualStrings("fix tests", inter.interactive.prompt);
 
-    // 3. Headless run with minimal tools, stdin `-`, json, endpoint, --no-save
+    // 3. Headless run with tool profiles (default core, coding alias, full, minimal), stdin `-`, json, endpoint, --no-save
+    const run_def = try parseCliArgs(&.{ "zbit", "run", "hello" });
+    try std.testing.expect(run_def == .run);
+    try std.testing.expectEqual(ToolsProfile.core, run_def.run.tools_profile);
+    const run_core = try parseCliArgs(&.{ "zbit", "run", "--tools", "core", "hello" });
+    try std.testing.expectEqual(ToolsProfile.core, run_core.run.tools_profile);
+    const run_coding = try parseCliArgs(&.{ "zbit", "run", "--tools", "coding", "hello" });
+    try std.testing.expectEqual(ToolsProfile.core, run_coding.run.tools_profile);
+    const run_full = try parseCliArgs(&.{ "zbit", "run", "--tools", "full", "hello" });
+    try std.testing.expectEqual(ToolsProfile.full, run_full.run.tools_profile);
     const run = try parseCliArgs(&.{
         "zbit",       "run",                      "-",       "--json",  "--tools",   "minimal",
         "--endpoint", "http://127.0.0.1:9999/v1", "--model", "qwen-fn", "--no-save",

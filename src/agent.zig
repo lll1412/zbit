@@ -624,6 +624,66 @@ pub const Command = union(enum) {
     close,
 };
 
+fn isNonEmptyTrimmedString(v: std.json.Value) bool {
+    return v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0;
+}
+
+fn isValidCoercedInt(v: std.json.Value) bool {
+    return switch (v) {
+        .integer, .null => true,
+        .float => |f| std.math.isFinite(f) and @floor(f) == f,
+        .string => |s| blk: {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            if (t.len == 0) break :blk false;
+            _ = std.fmt.parseInt(i64, t, 10) catch break :blk false;
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn isValidCoercedNumber(v: std.json.Value) bool {
+    return switch (v) {
+        .integer, .null => true,
+        .float => |f| std.math.isFinite(f),
+        .string => |s| blk: {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            if (t.len == 0) break :blk false;
+            const parsed = std.fmt.parseFloat(f64, t) catch break :blk false;
+            break :blk std.math.isFinite(parsed);
+        },
+        else => false,
+    };
+}
+
+fn isValidCoercedBool(v: std.json.Value) bool {
+    return switch (v) {
+        .bool, .null => true,
+        .string => |s| blk: {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            break :blk std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "false");
+        },
+        else => false,
+    };
+}
+
+fn isStringArray(v: std.json.Value) bool {
+    if (v != .array) return false;
+    for (v.array.items) |it| {
+        if (it != .string) return false;
+    }
+    return true;
+}
+
+fn isValidEditItem(v: std.json.Value) bool {
+    if (v != .object) return false;
+    const eo = v.object;
+    const old_v = eo.get("old_text") orelse eo.get("oldText") orelse return false;
+    if (old_v != .string or old_v.string.len == 0) return false;
+    const new_v = eo.get("new_text") orelse eo.get("newText") orelse return false;
+    return new_v == .string;
+}
+
 /// 校验 tool_call 参数是否为合法 JSON 对象；合法返回 null，畸形返回 owned_transfer 自愈错误模板。
 pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
@@ -806,6 +866,401 @@ pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8,
             if (it != .string or it.string.len == 0) {
                 return try alloc.print(
                     "[MALFORMED_TOOL_CALL tool=\"{s}\"] Every item in 'ids' must be a non-empty string.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "read")) {
+        const pv = obj.get("path") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'path'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (!isNonEmptyTrimmedString(pv)) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("offset")) |ov| {
+            if (!isValidCoercedInt(ov)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'offset' must be an integer.",
+                    .{tool_name},
+                );
+            }
+        }
+        if (obj.get("limit")) |lv| {
+            if (!isValidCoercedInt(lv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'limit' must be an integer.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "write")) {
+        const pv = obj.get("path") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'path'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (!isNonEmptyTrimmedString(pv)) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        const cv = obj.get("content") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'content'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (cv != .string) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'content' must be a string.",
+                .{tool_name},
+            );
+        }
+    } else if (std.mem.eql(u8, tool_name, "edit")) {
+        const pv = obj.get("path") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'path'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (!isNonEmptyTrimmedString(pv)) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("edits")) |ev| {
+            if (ev == .null) {
+                // Fall through to single-edit old_text/new_text check below.
+            } else if (ev == .array) {
+                if (ev.array.items.len == 0) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be a non-empty array of {{old_text, new_text}} edits.",
+                        .{tool_name},
+                    );
+                }
+                for (ev.array.items) |item| {
+                    if (!isValidEditItem(item)) {
+                        return try alloc.print(
+                            "[MALFORMED_TOOL_CALL tool=\"{s}\"] Each entry in 'edits' must be an object with non-empty string 'old_text' and string 'new_text'.",
+                            .{tool_name},
+                        );
+                    }
+                }
+                return null;
+            } else if (ev == .object) {
+                if (!isValidEditItem(ev)) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Object 'edits' must have non-empty string 'old_text' and string 'new_text'.",
+                        .{tool_name},
+                    );
+                }
+                return null;
+            } else if (ev == .string) {
+                const te = std.mem.trim(u8, ev.string, " \t\r\n");
+                if (te.len == 0) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' JSON string must not be empty.",
+                        .{tool_name},
+                    );
+                }
+                const pe = std.json.parseFromSlice(std.json.Value, alloc, te, .{ .ignore_unknown_fields = true }) catch {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be a non-empty array or valid JSON string of edits.",
+                        .{tool_name},
+                    );
+                };
+                defer pe.deinit();
+                if (pe.value == .array) {
+                    if (pe.value.array.items.len == 0) {
+                        return try alloc.print(
+                            "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be a non-empty array of {{old_text, new_text}} edits.",
+                            .{tool_name},
+                        );
+                    }
+                    for (pe.value.array.items) |item| {
+                        if (!isValidEditItem(item)) {
+                            return try alloc.print(
+                                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Each entry in 'edits' must have non-empty string 'old_text' and string 'new_text'.",
+                                .{tool_name},
+                            );
+                        }
+                    }
+                    return null;
+                } else if (pe.value == .object) {
+                    if (!isValidEditItem(pe.value)) {
+                        return try alloc.print(
+                            "[MALFORMED_TOOL_CALL tool=\"{s}\"] Object 'edits' must have non-empty string 'old_text' and string 'new_text'.",
+                            .{tool_name},
+                        );
+                    }
+                    return null;
+                }
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must decode to an array or object of edits.",
+                    .{tool_name},
+                );
+            } else {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be an array, object, or JSON string.",
+                    .{tool_name},
+                );
+            }
+        }
+        const old_v = obj.get("old_text") orelse obj.get("oldText") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing 'edits' or required string field 'old_text'.",
+                .{tool_name},
+            );
+        };
+        if (old_v != .string or old_v.string.len == 0) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'old_text' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        const new_v = obj.get("new_text") orelse obj.get("newText") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'new_text'.",
+                .{tool_name},
+            );
+        };
+        if (new_v != .string) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'new_text' must be a string.",
+                .{tool_name},
+            );
+        }
+    } else if (std.mem.eql(u8, tool_name, "find")) {
+        const pv = obj.get("pattern") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'pattern'.",
+                .{tool_name},
+            );
+        };
+        if (pv != .string) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'pattern' must be a string.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("path")) |path_v| {
+            if (path_v != .null and path_v != .string) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a string.",
+                    .{tool_name},
+                );
+            }
+        }
+        if (obj.get("max_results")) |mv| {
+            if (!isValidCoercedInt(mv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'max_results' must be an integer.",
+                    .{tool_name},
+                );
+            }
+        }
+        if (obj.get("limit")) |lv| {
+            if (!isValidCoercedInt(lv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'limit' must be an integer.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "grep")) {
+        const pv = obj.get("pattern") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'pattern'.",
+                .{tool_name},
+            );
+        };
+        if (pv != .string or pv.string.len == 0) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'pattern' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        for ([_][]const u8{ "path", "glob", "output_mode" }) |skey| {
+            if (obj.get(skey)) |sv| {
+                if (sv != .null and sv != .string) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be a string.",
+                        .{ tool_name, skey },
+                    );
+                }
+            }
+        }
+        for ([_][]const u8{ "max_results", "limit", "context" }) |ikey| {
+            if (obj.get(ikey)) |iv| {
+                if (!isValidCoercedInt(iv)) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be an integer.",
+                        .{ tool_name, ikey },
+                    );
+                }
+            }
+        }
+        for ([_][]const u8{ "ignore_case", "case_insensitive", "literal" }) |bkey| {
+            if (obj.get(bkey)) |bv| {
+                if (!isValidCoercedBool(bv)) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be a boolean.",
+                        .{ tool_name, bkey },
+                    );
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "bash")) {
+        const cv = obj.get("command") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'command'.",
+                .{tool_name},
+            );
+        };
+        if (!isNonEmptyTrimmedString(cv)) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'command' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("timeout")) |tv| {
+            if (!isValidCoercedNumber(tv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'timeout' must be a number.",
+                    .{tool_name},
+                );
+            }
+        }
+        for ([_][]const u8{ "timeout_ms", "idle_timeout_ms" }) |ikey| {
+            if (obj.get(ikey)) |iv| {
+                if (!isValidCoercedInt(iv)) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be an integer.",
+                        .{ tool_name, ikey },
+                    );
+                }
+            }
+        }
+        for ([_][]const u8{ "background", "sandbox_unrestricted" }) |bkey| {
+            if (obj.get(bkey)) |bv| {
+                if (!isValidCoercedBool(bv)) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be a boolean.",
+                        .{ tool_name, bkey },
+                    );
+                }
+            }
+        }
+        if (obj.get("cwd")) |cwd_v| {
+            if (cwd_v != .null and cwd_v != .string) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'cwd' must be a string.",
+                    .{tool_name},
+                );
+            }
+        }
+        if (obj.get("extra_write_roots")) |ev| {
+            if (ev != .null and !isStringArray(ev)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'extra_write_roots' must be an array of strings.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "job")) {
+        const av = obj.get("action") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'action' (list|wait|tail|kill).",
+                .{tool_name},
+            );
+        };
+        if (av != .string or (!std.mem.eql(u8, av.string, "list") and
+            !std.mem.eql(u8, av.string, "wait") and
+            !std.mem.eql(u8, av.string, "tail") and
+            !std.mem.eql(u8, av.string, "kill")))
+        {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'action' must be one of: list, wait, tail, kill.",
+                .{tool_name},
+            );
+        }
+        if (!std.mem.eql(u8, av.string, "list")) {
+            const jv = obj.get("job_id") orelse {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'job_id' for action '{s}'.",
+                    .{ tool_name, av.string },
+                );
+            };
+            if (!isNonEmptyTrimmedString(jv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'job_id' must be a non-empty string.",
+                    .{tool_name},
+                );
+            }
+        }
+        if (obj.get("timeout_ms")) |tv| {
+            if (!isValidCoercedInt(tv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'timeout_ms' must be an integer.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "todo")) {
+        const iv = obj.get("items") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required array field 'items'.",
+                .{tool_name},
+            );
+        };
+        if (iv != .array) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'items' must be an array.",
+                .{tool_name},
+            );
+        }
+        for (iv.array.items) |item| {
+            if (item != .object and item != .string) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Each item in 'items' must be an object or string.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "ask_user_question")) {
+        const qv = obj.get("question") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'question'.",
+                .{tool_name},
+            );
+        };
+        if (!isNonEmptyTrimmedString(qv)) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'question' must be a non-empty string.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("options")) |ov| {
+            if (ov != .null and !isStringArray(ov)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'options' must be an array of strings.",
+                    .{tool_name},
+                );
+            }
+        }
+        if (obj.get("multi_select")) |mv| {
+            if (!isValidCoercedBool(mv)) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'multi_select' must be a boolean.",
                     .{tool_name},
                 );
             }
@@ -6113,18 +6568,100 @@ fn writeTranscriptMessagesJsonWithBudget(
     try writer.writeByte(']');
 }
 
-const L0_A_PREAMBLE_AND_RULES: []const u8 =
+const L0_A_PREAMBLE: []const u8 =
     \\You are zbit, a fast, precise software engineering agent operating inside a local workspace.
-    \\
-    \\<rules>
-    \\- Inspect before acting: read relevant files with `read` / `grep` / `find` before proposing or making edits. Issue independent read-only lookups in parallel.
-    \\- Respect edit invariants: you MUST `read` an existing file in this session before modifying it with `edit` or `write`. If you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy—never blindly retry the exact rejected call.
-    \\- Non-hanging shell & job discipline: prefer `read` / `grep` / `find` over shelling out (`cat`/`rg`/`find`). Use `bash` only for builds, tests, git, or runtime checks; never run interactive pagers (`less`/`vim`), unbounded blind loops, or self-matching `pgrep -f` / `pkill -f`. Pass `background=true` or use `job` for long processes.
-    \\- Verification honesty: never claim tests, builds, linters, or checks passed unless you ran them after your final edit and observed the complete output. State exact file paths, symbol names, command scopes, and any failures or skipped checks.
-    \\- Minimal, exact changes: prefer targeted `edit` replacements over whole-file `write`. Preserve existing comments, style, and trailing line endings; do not leave unused code or unrequested refactors.
-    \\- Format & clarification discipline: be concise. When the user requests a specific output format (e.g., raw JSON), emit it verbatim without extra commentary or markdown fences. For genuinely ambiguous high-impact choices, ask briefly or use `question`.
-    \\</rules>
 ;
+
+fn writeDynamicL0Rules(
+    writer: *std.Io.Writer,
+    reg: *const tools.Registry,
+    ext: *const ext_mod.ExtManager,
+) !void {
+    const has_read = reg.contains("read");
+    const has_grep = reg.contains("grep");
+    const has_find = reg.contains("find");
+    const has_edit = reg.contains("edit");
+    const has_write = reg.contains("write");
+    const has_bash = reg.contains("bash");
+    const has_job = reg.contains("job");
+    const has_task = reg.contains("task");
+    const has_ask = reg.contains("ask_user_question");
+
+    try writer.writeAll("\n\n<rules>\n");
+    if (has_read or has_grep or has_find) {
+        try writer.writeAll("- Inspect before acting: read relevant files before proposing or making edits. Issue independent read-only lookups in parallel.\n");
+    } else if (has_bash) {
+        try writer.writeAll("- Inspect before acting: use `bash` to inspect relevant files, list directories, and search code before proposing or making edits.\n");
+    }
+
+    if (has_read) {
+        try writer.writeAll("- Prefer `read` over `bash` (`cat`/`head`/`sed`/`ls`): `read` handles files (up to 2000 lines or 50KB per call; use `offset`/`limit` for larger files) and directory listings directly.\n");
+    }
+    if (has_grep and has_find) {
+        try writer.writeAll("- Prefer `grep` and `find` over `bash` (`grep`/`rg`/`find`): `grep` searches a single file or directory (regex or literal); `find` matches glob patterns such as `**/*.ext` or `*.ext`.\n");
+    } else if (has_grep) {
+        try writer.writeAll("- Prefer `grep` over `bash` (`grep`/`rg`): `grep` searches a single file or directory (regex or literal).\n");
+    } else if (has_find) {
+        try writer.writeAll("- Prefer `find` over `bash` `find`: `find` matches glob patterns such as `**/*.ext` or `*.ext`.\n");
+    }
+
+    if (has_edit and has_write) {
+        try writer.writeAll("- Minimal, exact changes: prefer targeted `edit` replacements over whole-file `write`. You MUST `read` a file before calling `edit` on it, and batch multiple changes to one file in a single `edit(path, edits=[...])` call. `write` can create or overwrite whole files directly without prior `read`. Preserve existing comments, style, and trailing line endings; if you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy—never blindly retry.\n");
+    } else if (has_edit) {
+        try writer.writeAll("- Minimal, exact changes: you MUST `read` a file before calling `edit`, and batch multiple changes to one file in a single `edit(path, edits=[...])` call. Preserve existing comments, style, and trailing line endings; if you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy—never blindly retry.\n");
+    } else if (has_write) {
+        try writer.writeAll("- Minimal, exact changes: `write` creates or overwrites whole files directly. Preserve existing comments, style, and trailing line endings; if you receive `[TOOL_DENIED]`, change strategy rather than blindly retrying.\n");
+    }
+
+    if (has_bash) {
+        if (has_read or has_grep or has_find) {
+            try writer.writeAll("- Shell discipline: use `bash` for builds, tests, git, or runtime checks—not for reading/listing/searching files; never run interactive pagers (`less`/`vim`), unbounded blind loops, or self-matching `pgrep -f` / `pkill -f`.");
+        } else {
+            try writer.writeAll("- Shell discipline: never run interactive pagers (`less`/`vim`), unbounded blind loops, or self-matching `pgrep -f` / `pkill -f`.");
+        }
+        if (has_job) {
+            try writer.writeAll(" Pass `background=true` or use `job` for long-running processes.");
+        }
+        try writer.writeByte('\n');
+    }
+
+    if (has_task) {
+        try writer.writeAll("- Subagent delegation: use `task` only for focused sub-tasks (broad exploration, independent parallel research, or isolated role work) rather than trivial single-file reads. Available roles: ");
+        if (ext.agent_defs.items.len == 0) {
+            try writer.writeAll("explore (read-only)");
+        } else {
+            var saw_explore = false;
+            var wrote_any = false;
+            for (ext.agent_defs.items) |ad| {
+                if (wrote_any) try writer.writeAll(", ");
+                wrote_any = true;
+                if (std.mem.eql(u8, ad.name, "explore")) {
+                    saw_explore = true;
+                    if (ad.builtin) {
+                        try writer.writeAll("explore (read-only)");
+                    } else {
+                        try writer.writeAll(ad.name);
+                    }
+                } else {
+                    try writer.writeAll(ad.name);
+                }
+            }
+            if (!saw_explore) {
+                if (wrote_any) try writer.writeAll(", ");
+                try writer.writeAll("explore (read-only)");
+            }
+        }
+        try writer.writeAll(".\n");
+    }
+
+    try writer.writeAll("- Verification honesty: never claim tests, builds, linters, or checks passed unless you ran them after your final edit and observed the complete output. State exact file paths, symbol names, command scopes, and any failures or skipped checks.\n");
+    if (has_ask) {
+        try writer.writeAll("- Format & clarification discipline: be concise. When the user requests a specific output format (e.g., raw JSON), emit it verbatim without extra commentary or markdown fences. For genuinely ambiguous high-impact choices, ask briefly or use `ask_user_question`.\n");
+    } else {
+        try writer.writeAll("- Format & clarification discipline: be concise. When the user requests a specific output format (e.g., raw JSON), emit it verbatim without extra commentary or markdown fences. State assumptions or ask briefly in your response when blocked by genuinely ambiguous high-impact choices.\n");
+    }
+    try writer.writeAll("</rules>");
+}
 
 fn initPoolRuntime(l0: std.mem.Allocator, io: std.Io) !llm.ConnPoolAlias {
     return llm.initConnPool(l0, io);
@@ -6373,10 +6910,11 @@ const MCP_CALL_TOOL_DEF: tools.ExternalToolDef = .{
     },
 };
 
-fn registerFrozenMcpMetaTools(reg: *tools.Registry) !struct { search_id: ?u32, call_id: ?u32 } {
+fn registerFrozenMcpMetaTools(reg: *tools.Registry, mcp_enabled: bool) !struct { search_id: ?u32, call_id: ?u32 } {
     var search_id: ?u32 = null;
     var call_id: ?u32 = null;
-    if (reg.minimal) return .{ .search_id = null, .call_id = null };
+    if (reg.minimal or reg.profile == .minimal) return .{ .search_id = null, .call_id = null };
+    if (reg.profile == .core and !mcp_enabled) return .{ .search_id = null, .call_id = null };
 
     if (!reg.frozen and !reg.filtered) {
         if (reg.findDef("mcp_search")) |d| {
@@ -6536,7 +7074,7 @@ fn createInternalWithPreopenedWal(
     const s = try l0.create(Session);
     errdefer l0.destroy(s);
 
-    const mcp_ids = try registerFrozenMcpMetaTools(reg);
+    const mcp_ids = try registerFrozenMcpMetaTools(reg, ext.config.mcp_enabled);
     const eff_sub_tier: SubagentToolTier = blk: {
         const depth: u16 = if (cfg.lineage) |lin| lin.depth else 0;
         const max_depth: u16 = @min(cfg.max_child_depth, hard_cap_child_depth);
@@ -6746,7 +7284,8 @@ fn buildFrozenSystemPrompt(
     errdefer w.deinit();
 
     // ── L0-A: 跨会话共享核（<preamble> + <rules> + 字典序 <tools> + 角色指令）──
-    try w.writer.writeAll(L0_A_PREAMBLE_AND_RULES);
+    try w.writer.writeAll(L0_A_PREAMBLE);
+    try writeDynamicL0Rules(&w.writer, reg, ext);
 
     if (cfg.role_system_prompt) |rsp| {
         const trimmed_role = std.mem.trim(u8, rsp, " \t\r\n");
@@ -8188,9 +8727,14 @@ fn handleAskUserQuestionTool(
         if (parsed.value.object.get("question")) |qv| if (qv == .string) {
             question_text = qv.string;
         };
-        if (parsed.value.object.get("multi_select")) |mv| if (mv == .bool) {
-            multi_select = mv.bool;
-        };
+        if (parsed.value.object.get("multi_select")) |mv| {
+            if (mv == .bool) {
+                multi_select = mv.bool;
+            } else if (mv == .string) {
+                const t = std.mem.trim(u8, mv.string, " \t\r\n");
+                if (std.ascii.eqlIgnoreCase(t, "true")) multi_select = true;
+            }
+        }
         if (parsed.value.object.get("options")) |ov| if (ov == .array) {
             var wrote_opt = false;
             for (ov.array.items) |item| {
@@ -26013,4 +26557,215 @@ test "D-7b: accepted-but-unstarted queued child turn cancels cleanly and does no
     try std.testing.expectEqual(TurnEndStatus.completed, comp2.status);
     try std.testing.expectEqual(@as(usize, 1), mock.http_calls.load(.acquire));
     try srv_grp.await(io);
+}
+
+test "tools_profile core headless vs interactive registration, MCP omission when disabled, and L0 prompt tool accuracy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "proj/.zbit/agents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.zbit/agents/reviewer.md",
+        .data = "---\nname: reviewer\ndescription: Read-only code reviewer\ntools: [read, grep, find]\n---\nReview changes carefully.\n",
+    });
+    const proj_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj" });
+    defer gpa.free(proj_rel);
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    // 1. core + headless + mcp_enabled=false + compact_task_only
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .core, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .interactive_mode = false,
+            .subagent_tool_tier = .compact_task_only,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        for ([_][]const u8{ "bash", "edit", "find", "grep", "read", "task", "write" }) |name| {
+            try std.testing.expect(reg.contains(name));
+        }
+        for ([_][]const u8{ "ask_user_question", "job", "todo", "mcp_search", "mcp_call", "send_input", "wait_agent" }) |absent| {
+            try std.testing.expect(!reg.contains(absent));
+        }
+        const prompt = sess.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "`question`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "ask_user_question") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "use `job`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "edit(path, edits=[...])") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "explore (read-only)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "reviewer") != null);
+    }
+
+    // 2. core + interactive + mcp_enabled=false + full subagent tier
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .core, true);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .interactive_mode = true,
+            .subagent_tool_tier = .full,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        for ([_][]const u8{ "ask_user_question", "bash", "edit", "find", "grep", "read", "send_input", "task", "wait_agent", "write" }) |name| {
+            try std.testing.expect(reg.contains(name));
+        }
+        for ([_][]const u8{ "job", "todo", "mcp_search", "mcp_call" }) |absent| {
+            try std.testing.expect(!reg.contains(absent));
+        }
+        const prompt = sess.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "`question`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "ask_user_question") != null);
+    }
+
+    // 3. core + headless + mcp_enabled=true registers mcp_search & mcp_call
+    {
+        const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "g_mcp_on" });
+        defer gpa.free(gdir);
+        try std.Io.Dir.cwd().createDirPath(io, gdir);
+        const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+        defer gpa.free(cfg_p);
+        try agentTestWrite0600File(io, cfg_p, "{\"mcp\":{\"enabled\":true}}");
+
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{ .global_dir = gdir });
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .core, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{ .interactive_mode = false }, &ext, &reg);
+        defer sess.deinit();
+
+        try std.testing.expect(reg.contains("mcp_search"));
+        try std.testing.expect(reg.contains("mcp_call"));
+    }
+
+    // 4. minimal omits file/delegation rules from L0 prompt
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .minimal, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+        defer sess.deinit();
+
+        const prompt = sess.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "`question`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "Prefer `read`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "use `job`") != null);
+    }
+}
+
+test "validateToolCallArgsJson pre-validates builtin tool schemas with coerced types before approval or WAL dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const bad_cases = [_]struct { name: []const u8, args: []const u8 }{
+        .{ .name = "read", .args = "{}" },
+        .{ .name = "read", .args = "{\"path\":\"   \"}" },
+        .{ .name = "read", .args = "{\"path\":\"a.txt\",\"limit\":\"abc\"}" },
+        .{ .name = "write", .args = "{\"path\":\"a.txt\"}" },
+        .{ .name = "write", .args = "{\"content\":\"hello\"}" },
+        .{ .name = "write", .args = "{\"path\":\"a.txt\",\"content\":123}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"old_text\":\"\",\"new_text\":\"x\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"edits\":[]}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"edits\":[{\"old_text\":\"\"}]}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"edits\":\"{bad\"}" },
+        .{ .name = "find", .args = "{}" },
+        .{ .name = "find", .args = "{\"pattern\":123}" },
+        .{ .name = "find", .args = "{\"pattern\":\"*.zig\",\"max_results\":\"bad\"}" },
+        .{ .name = "grep", .args = "{}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"fn\",\"ignore_case\":\"maybe\"}" },
+        .{ .name = "bash", .args = "{}" },
+        .{ .name = "bash", .args = "{\"command\":\"   \"}" },
+        .{ .name = "bash", .args = "{\"command\":\"ls\",\"timeout\":\"nope\"}" },
+        .{ .name = "bash", .args = "{\"command\":\"ls\",\"extra_write_roots\":[1]}" },
+        .{ .name = "job", .args = "{}" },
+        .{ .name = "job", .args = "{\"action\":\"bogus\"}" },
+        .{ .name = "job", .args = "{\"action\":\"wait\"}" },
+        .{ .name = "job", .args = "{\"action\":\"tail\",\"job_id\":\"\"}" },
+        .{ .name = "todo", .args = "{}" },
+        .{ .name = "todo", .args = "{\"items\":\"bad\"}" },
+        .{ .name = "todo", .args = "{\"items\":[123]}" },
+        .{ .name = "ask_user_question", .args = "{}" },
+        .{ .name = "ask_user_question", .args = "{\"question\":\"  \"}" },
+        .{ .name = "ask_user_question", .args = "{\"question\":\"ok?\",\"multi_select\":\"nope\"}" },
+    };
+    for (bad_cases) |tc| {
+        const err_msg = (try validateToolCallArgsJson(gpa, tc.name, tc.args)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(err_msg);
+        try std.testing.expect(std.mem.startsWith(u8, err_msg, "[MALFORMED_TOOL_CALL"));
+    }
+
+    const ok_cases = [_]struct { name: []const u8, args: []const u8 }{
+        .{ .name = "read", .args = "{\"path\":\"src/main.zig\",\"offset\":\"1\",\"limit\":\"50\"}" },
+        .{ .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"old_text\":\"a\",\"new_text\":\"\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}]}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"edits\":{\"oldText\":\"a\",\"newText\":\"b\"}}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"edits\":\"[{\\\"old_text\\\":\\\"a\\\",\\\"new_text\\\":\\\"b\\\"}]\"}" },
+        .{ .name = "find", .args = "{\"pattern\":\"**/*.zig\",\"max_results\":\"25\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\" \",\"ignore_case\":\"true\",\"context\":\"2\"}" },
+        .{ .name = "bash", .args = "{\"command\":\"echo hi\",\"timeout\":\"5.5\",\"background\":\"false\"}" },
+        .{ .name = "job", .args = "{\"action\":\"list\"}" },
+        .{ .name = "job", .args = "{\"action\":\"wait\",\"job_id\":\"1\",\"timeout_ms\":\"150\"}" },
+        .{ .name = "todo", .args = "{\"items\":[\"step 1\",{\"title\":\"step 2\",\"status\":\"pending\"}]}" },
+        .{ .name = "ask_user_question", .args = "{\"question\":\"Continue?\",\"options\":[\"yes\",\"no\"],\"multi_select\":\"true\"}" },
+    };
+    for (ok_cases) |tc| {
+        if (try validateToolCallArgsJson(gpa, tc.name, tc.args)) |unexpected| {
+            defer gpa.free(unexpected);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Verify malformed write is rejected BEFORE interactive approval and WAL tool_dispatched.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "preval" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "preval.wal" });
+    defer gpa.free(wal_path);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.initProfile(gpa, .core, true);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_path,
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    var bad_args: std.ArrayList(u8) = .empty;
+    try bad_args.appendSlice(l2, "{\"path\":\"missing_content.txt\"}");
+    var calls = [_]CollectedCall{.{ .index = 0, .id = "call_preval_1", .name = "write", .args = bad_args }};
+    var emitted_done = false;
+    const out = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &emitted_done);
+    try std.testing.expect(out.step_had_malformed);
+    try std.testing.expectEqual(@as(?u64, null), sess.pending_approval_id);
+
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        try std.testing.expect(ev.payload != .approval_required);
+    }
+
+    const recs = try store.WalReader.init(wal_path).replayRange(io, gpa, 1, 16);
+    defer store.WalReader.freeReplay(gpa, recs);
+    for (recs) |r| {
+        try std.testing.expect(r.kind != .tool_dispatched);
+    }
 }
