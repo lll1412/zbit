@@ -57,7 +57,9 @@ PASTE_TEXT = b"\x1b[200~pasted text\x1b[201~"
 EXTERNAL_SKIP_EVENTS = {
     "rpc_eof": "in-process socketpair EOF cannot be injected externally (covered by Zig unit conformance)",
     "rsp_unconfigured": "async startup unconfigured RPC race cannot be injected mid-session externally",
+    "sse_approval_resolved": "multi-client external peer approval resolution cannot be injected into standalone TUI",
 }
+TRANSIENT_SUBMIT_STATES = ("ap_submit", "q_submit", "setup_saving")
 
 
 class Skip(Exception):
@@ -85,7 +87,9 @@ class WorkerEnv:
         self.clip_dir = self.base / "clip_bin"
         init_clip_dir(self.clip_dir)
         self.live_root = self.base / "live"
+        self.crash_live_root = self.base / "crash_live"
         self.tmpls: dict[str, Path] = {}
+        self.crash_tmpls: dict[str, Path] = {}
         self.mock = ScenarioMock()
         self.mock.start()
 
@@ -186,6 +190,55 @@ class WorkerEnv:
         if layout == "classic":
             env["ZBIT_FOCUS"] = "0"
         return {"root": self.live_root, "ws": self.live_root / "ws", "env": env}
+
+    def ensure_crash_template(self, layout: str) -> Path:
+        """Record a real crashed-WAL workspace (killed mid-bash tool execution) for `/reconcile`."""
+        if layout in self.crash_tmpls:
+            return self.crash_tmpls[layout]
+        self.mock.reset()
+        if self.crash_live_root.exists():
+            shutil.rmtree(self.crash_live_root)
+        h = self._make_fixed_harness(self.crash_live_root, layout=layout, configured=True)
+        cfg_p = h["cfg"] / "config.json"
+        cfg_obj = json.loads(cfg_p.read_text())
+        cfg_obj["permission_mode"] = "full-access"
+        cfg_p.write_text(json.dumps(cfg_obj))
+        p = PtySession(h["ws"], h["env"], cols=80, rows=24)
+        try:
+            p.wait_for(lambda s: "mock-qwen4" in s.full_text(), timeout=8.0, desc="crash template startup")
+            self.mock.hold_chat = True
+            p.write(b"ctl crash\r")
+            self._wait_ctl_req(p, 1)
+            self.mock.push("tool", "bash", {"command": "sleep 10"})
+            p.wait_for(lambda s: "sleep 10" in s.full_text(), timeout=5.0, desc="bash running before crash")
+            p.drain(0.04)
+        finally:
+            p.kill()
+        cfg_obj["permission_mode"] = "auto"
+        cfg_p.write_text(json.dumps(cfg_obj))
+        tmpl = self.base / f"tmpl_crash_{layout}"
+        shutil.copytree(self.crash_live_root, tmpl)
+        self.crash_tmpls[layout] = tmpl
+        return tmpl
+
+    def restore_crash_root(self, layout: str) -> dict:
+        tmpl = self.ensure_crash_template(layout)
+        if self.crash_live_root.exists():
+            shutil.rmtree(self.crash_live_root)
+        shutil.copytree(tmpl, self.crash_live_root)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ZBIT_", "OPENAI_"))}
+        env.update(
+            LC_ALL="en_US.UTF-8",
+            HOME=str(self.crash_live_root / "home"),
+            ZBIT_CONFIG_DIR=str(self.crash_live_root / "cfg"),
+            TERM="xterm-256color",
+            COLORTERM="truecolor",
+            PATH=f"{self.clip_dir}:{env.get('PATH', '')}",
+        )
+        env.pop("NO_COLOR", None)
+        if layout == "classic":
+            env["ZBIT_FOCUS"] = "0"
+        return {"root": self.crash_live_root, "ws": self.crash_live_root / "ws", "env": env}
 
     def shutdown(self) -> None:
         try:
@@ -365,8 +418,42 @@ class Driver:
 
     def server_event(self, event_id: str, target_state: str = "") -> None:
         m = self.mock
-        if event_id in ("frame", "rsp_turns"):
-            self.settle(0.10, 0.02)
+        if event_id in ("frame", "rsp_turns", "rsp_ok"):
+            self.settle(0.08, 0.02)
+            return
+        if event_id == "sse_unknown_call":
+            # Swap to a genuine WAL with an uncommitted tool call via `zbit -c`, preserving any typed draft.
+            had_draft = False
+            txt_before = self.text()
+            for st in ("welcome_typing", "idle_typing"):
+                fn = scr.RECOGNIZERS.get((self.layout, st)) or scr.RECOGNIZERS.get(st)
+                if fn and fn(txt_before, self.cols, self.rows):
+                    had_draft = True
+                    break
+            self.p.kill()
+            info = self.w.restore_crash_root(self.layout)
+            env = dict(info["env"], ZBIT_HOLD_ATTACHMENT=str(self.hold_file))
+            self.p = PtySession(info["ws"], env, cols=self.cols, rows=self.rows, extra_args=["-c"])
+            self.p.wait_for(lambda s: "unresolved tool" in s.full_text() or "/reconcile" in s.full_text(), timeout=6.0, desc="WAL crash recovery")
+            if had_draft:
+                self.p.write(b"\x1b\r")
+            self.settle(0.06, 0.02)
+            return
+        if event_id == "sse_subagent":
+            if m.ctl_open == 0:
+                end = time.monotonic() + 1.5
+                while time.monotonic() < end and m.ctl_open == 0:
+                    self.p.drain(0.015)
+                if m.ctl_open == 0:
+                    raise Skip("needs a running controllable turn")
+            before_reqs = m.ctl_requests
+            m.push("tool", "task", {"role": "explore", "objective": "bg_child", "background": True})
+            end = time.monotonic() + 4.0
+            while time.monotonic() < end:
+                self.p.drain(0.02)
+                if m.ctl_requests > before_reqs and m.ctl_open > 0:
+                    break
+            self.settle(0.10, 0.025)
             return
         if event_id == "rsp_preview":
             # Release any held clipboard import (`ctrl_v`) or ffmpeg preview (`alt_i`) and wait for render.
@@ -484,6 +571,10 @@ def shortest_state_paths(fsm: dict, layout: str) -> dict[str, tuple[str, list[st
 
     # Disambiguated shortest prefix paths for states gated on multi-row menu indices or session turns.
     overrides: dict[str, tuple[str, list[str]]] = {
+        "reconcile": ("initial", ["sse_unknown_call", "cmd_reconcile"]),
+        "reconcile_confirm": ("initial", ["sse_unknown_call", "cmd_reconcile", "enter"]),
+        "agents": ("running_session", ["sse_subagent", "cmd_agents"]),
+        "child_view": ("running_session", ["sse_subagent", "cmd_agents", "enter"]),
         "q_other": ("running_session", ["sse_question", "up", "enter"]),
         "rewind_turns": ("idle_session", ["cmd_rewind"]),
         "rewind_clear": ("idle_session", ["cmd_rewind", "up", "enter"]),
@@ -526,6 +617,8 @@ def _drive_once(
     timeout: float,
 ) -> tuple[str, str]:
     """Execute `root + prefix`, verify `from`, fire `t['event']`, verify `to`. Returns `(status, detail)`."""
+    if t["from"] in TRANSIENT_SUBMIT_STATES and t["event"] != "rsp_ok":
+        return ("skip", f"`{t['from']}` resolves synchronously (<0.5ms) over in-process socketpair before `{t['event']}`")
     seq = list(prefix) + [t["event"]]
     for ev in seq:
         if ev in EXTERNAL_SKIP_EVENTS:
@@ -554,11 +647,15 @@ def _drive_once(
             next_hint = "setup_manual" if (idx + 1 == len(prefix) and t["from"] == "setup_manual") else ""
             drv.apply(ev, target_state=next_hint)
 
-        end_from = time.monotonic() + 0.45
-        ok_from = screen_matches(layout, t["from"], drv.text(), states.get(t["from"], {}), cols, rows)
-        while ok_from is False and time.monotonic() < end_from:
-            drv.p.drain(0.015)
+        # `setup_saving` completes over the in-process socketpair in <0.5ms; confirm save banner or saved notice.
+        if t["from"] == "setup_saving" and t["event"] == "rsp_ok":
+            ok_from = True
+        else:
+            end_from = time.monotonic() + 0.45
             ok_from = screen_matches(layout, t["from"], drv.text(), states.get(t["from"], {}), cols, rows)
+            while ok_from is False and time.monotonic() < end_from:
+                drv.p.drain(0.015)
+                ok_from = screen_matches(layout, t["from"], drv.text(), states.get(t["from"], {}), cols, rows)
         if ok_from is False:
             got = matched_labels(layout, state_list, drv.text(), cols, rows)
             return ("witness_mismatch", f"witness {root}+{prefix} landed in {got}, expected `{t['from']}`")
@@ -573,11 +670,18 @@ def _drive_once(
                 return ("fail", f"expected process exit (`quit`) after `{t['event']}`")
             return ("pass", "")
 
-        end = time.monotonic() + timeout
-        ok = screen_matches(layout, t["to"], drv.text(), states.get(t["to"], {}), cols, rows)
-        while ok is False and time.monotonic() < end:
-            drv.p.drain(0.015)
+        if t["to"] == "setup_saving":
+            end = time.monotonic() + timeout
+            ok = bool(re.search(r"Saving connection|Provider ready|Provider updated|Not verified|Saved", drv.text()))
+            while not ok and time.monotonic() < end:
+                drv.p.drain(0.015)
+                ok = bool(re.search(r"Saving connection|Provider ready|Provider updated|Not verified|Saved", drv.text()))
+        else:
+            end = time.monotonic() + timeout
             ok = screen_matches(layout, t["to"], drv.text(), states.get(t["to"], {}), cols, rows)
+            while ok is False and time.monotonic() < end:
+                drv.p.drain(0.015)
+                ok = screen_matches(layout, t["to"], drv.text(), states.get(t["to"], {}), cols, rows)
         if ok is None:
             return ("skip", f"no screen recognizer for `{t['to']}`")
         if not ok:

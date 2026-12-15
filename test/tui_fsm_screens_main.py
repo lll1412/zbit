@@ -225,6 +225,10 @@ class Screen:
         return bool(re.search(r"\[error\] interrupted|\binterrupted\b", self.text))
 
     @property
+    def child_view(self) -> bool:
+        return bool(re.search(r"👁 READ-ONLY", self.text))
+
+    @property
     def other_modal(self) -> bool:
         return _panel_modal_open(self.layout, self.text, self.cols, self.rows)
 
@@ -246,12 +250,8 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
         return rec
 
     def submit_overlay(s: Screen) -> bool:
-        """True when an in-flight / just-resolved modal submit owns the frame (`ap_submit` / `q_submit`)."""
-        return (
-            s.submitting_decision
-            or s.submitting_answer
-            or (s.no_overlay() and s.running and (s.decision_notice or s.answer_notice))
-        )
+        """True only while a modal submit banner actively owns the frame (`Submitting decision` / `Submitting answer`)."""
+        return s.submitting_decision or s.submitting_answer
 
     def popup(s: Screen) -> bool:
         return s.slash_popup or s.slash_arg_popup or s.at_popup
@@ -362,6 +362,9 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
     def interrupting(s: Screen) -> bool:
         return s.header and plain_main(s) and not s.running and s.interrupted
 
+    def child_view(s: Screen) -> bool:
+        return s.base_main() and not submit_overlay(s) and not s.has_composer and s.child_view
+
     return {
         "welcome": mk(welcome),
         "welcome_typing": mk(welcome_typing),
@@ -370,6 +373,7 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
         "streaming": mk(streaming),
         "streaming_typing": mk(streaming_typing),
         "interrupting": mk(interrupting),
+        "child_view": mk(child_view),
         "slash_popup": mk(slash_popup),
         "slash_arg_popup": mk(slash_arg_popup),
         "at_popup": mk(at_popup),

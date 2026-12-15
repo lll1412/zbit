@@ -112,10 +112,16 @@ def _title(label: str) -> Callable[[str], bool]:
 # `Diff · a.txt` bottom dock with `←→ Change` footer (focus layout).
 REVIEW = _full_rec(_all(_has(r"Diff · \S"), _has(r"←→ Change")))
 
-# `aa01287` subagent session tree switcher (`/agents`) & read-only child transcript (`child_view`) & `/reconcile`.
+# `aa01287` subagent session tree switcher (`/agents`) & `/reconcile` (list + confirm).
 AGENTS_MODAL = _full_rec(_has(r"◈ Agents(?: ·|\s)"))
-CHILD_VIEW = _full_rec(_has(r"👁 READ-ONLY"))
-RECONCILE = _full_rec(_has(r"Review unresolved calls"))
+RECONCILE = _full_rec(
+    _all(
+        _has(r"Review unresolved calls|1/\d+\s+\S"),
+        _has(r"Check the result before"),
+        _not(_has(r"Verified the outcome")),
+    )
+)
+RECONCILE_CONFIRM = _full_rec(_has(r"Verified the outcome"))
 
 # Pick-a-turn step: header `↺ Rewind` (not `· Clear all turns` / `· Turn N`), plus turn rows or loading/choose hint.
 _REWIND_TURNS_BODY = _all(
@@ -146,9 +152,12 @@ REWIND_CONFIRM = _full_rec(_has(r"^\s*(?:↺ )?Confirm rewind(?:\s| · Before tu
 
 # `Settings` carries an `n/19` counter on the title row; sub-pages use `Settings / X`.
 F_CONFIG = _focus_card_rec(_all(_has(r"^\s*Settings\s+\d+/\d+\s*$"), _has(r"Esc (?:Close|Back)")))
+F_CONTEXT = _focus_card_rec(_title(r"Usage & speed"))
+F_JOBS = _focus_card_rec(_title(r"Jobs"))
 F_STATUS = _focus_card_rec(
     _all(_title(r"Status"), _any(_has(r"Current session"), _has(r"Workspace"), _has(r"Esc (?:Back|Close)")))
 )
+F_HELP = _focus_card_rec(_title(r"Shortcuts & commands"))
 F_TIMELINE_TITLE = _title(r"Settings / Timeline")
 F_TIMELINE_EDIT = _focus_card_rec(_all(F_TIMELINE_TITLE, _has(r"Enter(?: Apply|  Esc)")))
 F_TIMELINE = _focus_card_rec(_all(F_TIMELINE_TITLE, _not(_has(r"Enter(?: Apply|  Esc)"))))
@@ -183,7 +192,14 @@ C_CONFIG = _classic_box_rec(
 )
 C_CONTEXT = _classic_box_rec(_all(C_IN_PANEL, C_NOT_PICKER, _has(r"Context & Cache Telemetry|▎ Governance|\bL0 Pfx\b")))
 C_JOBS = _classic_box_rec(_all(C_IN_PANEL, C_NOT_PICKER, _has(r"STATUS\s+ELAPSED|No active background|-pgid jobs")))
-C_STATUS = _classic_box_rec(_all(C_IN_PANEL, C_NOT_PICKER, _has(r"▎ Runtime|▎ Safety & Storage|▎ Renderer|^\s*Engine +zbit")))
+C_STATUS = _classic_box_rec(
+    _all(
+        C_IN_PANEL,
+        C_NOT_PICKER,
+        _has(r"▎ Runtime|▎ Safety & Storage|▎ Renderer|^\s*Engine +zbit"),
+        _not(_has(r"Check the result before|Verified the outcome")),
+    )
+)
 C_HELP = _classic_box_rec(_all(C_IN_PANEL, C_NOT_PICKER, _has(r"▎ Compose|▎ Keybindings|Toggle Config / Data panel")))
 C_TIMELINE = _classic_box_rec(_all(C_IN_PANEL, C_NOT_PICKER, _has(r"Timeline detail|▎ Layout & Behavior|Timeline width")))
 C_PICK_PREVIEW = _classic_box_rec(_all(C_IN_PANEL, _has(r"▎ Select \S+ — live preview|code theme preview|live preview")))
@@ -222,9 +238,9 @@ RECOGNIZERS: dict = {
     "review": REVIEW,
     "agents": AGENTS_MODAL,
     "agents_modal": AGENTS_MODAL,
-    "child_view": CHILD_VIEW,
     "reconcile": RECONCILE,
     "reconcile_review": RECONCILE,
+    "reconcile_confirm": RECONCILE_CONFIRM,
     "rewind_clear": REWIND_CLEAR,
     "rewind_mode": REWIND_MODE,
     "rewind_scope": REWIND_SCOPE,
@@ -232,7 +248,10 @@ RECOGNIZERS: dict = {
     ("focus", "rewind_turns"): REWIND_TURNS_FOCUS,
     ("classic", "rewind_turns"): REWIND_TURNS_CLASSIC,
     ("focus", "panel_config"): F_CONFIG,
+    ("focus", "panel_context"): F_CONTEXT,
+    ("focus", "panel_jobs"): F_JOBS,
     ("focus", "panel_status"): F_STATUS,
+    ("focus", "panel_help"): F_HELP,
     ("focus", "panel_timeline"): F_TIMELINE,
     ("focus", "panel_timeline_edit"): F_TIMELINE_EDIT,
     ("focus", "pick_models"): F_PICK_MODELS,

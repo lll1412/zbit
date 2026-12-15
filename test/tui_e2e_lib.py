@@ -871,6 +871,8 @@ class ScenarioMock:
                 if "chat/completions" not in self.path:
                     return self._json(404, {"error": "nf"})
                 msgs = req.get("messages", [])
+                tool_names = [t.get("function", {}).get("name") for t in req.get("tools", []) if isinstance(t, dict)]
+                is_child = bool(tool_names) and "task" not in tool_names
                 last = msgs[-1] if msgs else {}
                 user = ""
                 for m in reversed(msgs):
@@ -893,7 +895,14 @@ class ScenarioMock:
                 with mock.lock:
                     mock.active_streams += 1
                 try:
-                    self._stream(user, last.get("role") == "tool", msgs)
+                    if is_child and "bg_child" in user:
+                        self._emit({"role": "assistant", "content": "child inspecting...\n"})
+                        for _ in range(300):
+                            time.sleep(0.05)
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                    else:
+                        self._stream(user, last.get("role") == "tool", msgs)
                     with mock.lock:
                         mock.completed += 1
                 except (BrokenPipeError, ConnectionResetError, OSError):
