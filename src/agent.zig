@@ -608,10 +608,16 @@ pub const Event = struct {
     payload: EventPayload,
 };
 
+pub const InterruptScope = enum {
+    whole_tree,
+    current_turn,
+};
+
 pub const Command = union(enum) {
     send_turn: struct { client_op_id: []const u8, prompt: []const u8 },
     inject: struct { client_op_id: []const u8, mode: InjectMode, text: []const u8 },
     interrupt,
+    interrupt_current_turn,
     rewind: struct { turn_idx: u32, restore_files: bool },
     compact: struct { focus: []const u8 = "" },
     reconcile_unknown: struct { call_id: []const u8, note: []const u8 = "" },
@@ -1062,6 +1068,8 @@ pub const Session = struct {
     seen_completion_keys: std.StringHashMapUnmanaged(void) = .empty,
     subagent_events: std.ArrayList(SubagentEvent) = .empty,
     turn_active_for_steer: bool = false,
+    active_turn_id: u64 = 0,
+    active_turn_branch_gen: u32 = 0,
     mailbox_seen_input_ids: std.StringHashMapUnmanaged(void) = .empty,
     applied_wal_input_ids: std.StringHashMapUnmanaged(void) = .empty,
     last_turn_err_msg: []u8 = &.{},
@@ -3786,6 +3794,39 @@ pub const Session = struct {
         return inspectChildTranscriptPageImpl(self, alloc, child_session_id, expected_branch_gen, before_index_opt, limit_turns_opt);
     }
 
+    /// Scoped interrupt helper (`whole_tree` matches `.interrupt`; `current_turn` cancels only the active
+    /// turn on this session plus first-hop children from that turn/branch and their descendants).
+    pub fn interruptScoped(self: *Session, scope: InterruptScope) !void {
+        return self.pushCommand(switch (scope) {
+            .whole_tree => .interrupt,
+            .current_turn => .interrupt_current_turn,
+        });
+    }
+
+    /// True if this session has an active turn or accepted-but-unstarted queued turns/steers/commands.
+    pub fn hasCancellableWork(self: *Session) bool {
+        if (self.isTurnActive()) return true;
+        if (self.cancel_scope.activeEpoch(self.io) > 0) return true;
+        const ct = self.cancel_scope.cancelledThrough();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.dispatching_command) return true;
+        for (self.follow_up_queue.items) |fu| {
+            if (fu.enqueue_epoch == 0 or fu.enqueue_epoch > ct) return true;
+        }
+        for (self.steer_queue.items) |st| {
+            if (st.enqueue_epoch == 0 or st.enqueue_epoch > ct) return true;
+        }
+        for (self.commands.items) |cmd| {
+            switch (cmd) {
+                .interrupt, .interrupt_current_turn, .close => {},
+                .send_turn => |st| if (st.enqueue_epoch == 0 or st.enqueue_epoch > ct) return true,
+                else => return true,
+            }
+        }
+        return false;
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;
@@ -3835,8 +3876,15 @@ pub const Session = struct {
                 self.cancel_scope.cancel(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildren(self);
+                cancelActiveChildrenScoped(self, .whole_tree);
                 break :blk .interrupt;
+            },
+            .interrupt_current_turn => blk: {
+                self.cancel_scope.cancelActiveOnly(self.io);
+                self.cancelPendingInteractions();
+                wakeMailboxWaiters(self);
+                cancelActiveChildrenScoped(self, .current_turn);
+                break :blk .interrupt_current_turn;
             },
             .rewind => |rw| .{ .rewind = .{ .turn_idx = rw.turn_idx, .restore_files = rw.restore_files } },
             .compact => |cp| .{ .compact = .{ .focus = try l0.dupe(u8, cp.focus) } },
@@ -3848,7 +3896,7 @@ pub const Session = struct {
                 self.cancel_scope.cancelActiveOnly(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildren(self);
+                cancelActiveChildrenScoped(self, .whole_tree);
                 break :blk .close;
             },
         };
@@ -4895,16 +4943,45 @@ pub const SessionManager = struct {
             .session_id = id_dup,
             .session = sess,
         };
+        const root_id_dup: ?[]u8 = if (sess.lineage == null and sess.root_session_id_owned.len == 0)
+            try l0.dupe(u8, session_id)
+        else
+            null;
+        errdefer if (root_id_dup) |rd| l0.free(rd);
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closing) return error.SessionManagerClosed;
+        try self.entries.ensureUnusedCapacity(l0, 1);
         sess.manager = self;
-        if (sess.lineage == null and sess.root_session_id_owned.len == 0) {
-            sess.root_session_id_owned = try l0.dupe(u8, session_id);
+        if (root_id_dup) |rd| {
+            sess.root_session_id_owned = rd;
         }
-        try self.entries.append(l0, entry);
+        self.entries.appendAssumeCapacity(entry);
         return entry;
+    }
+
+    /// Unregisters and frees an unstarted `entry` (`owned_transfer` when true: removes from `entries`, detaches `entry.session.manager`).
+    pub fn unregisterUnstartedEntry(self: *SessionManager, entry: *SessionEntry) bool {
+        const l0 = self.allocs.l0;
+        var removed = false;
+        self.mutex.lockUncancelable(self.io);
+        if (!entry.runner_started) {
+            for (self.entries.items, 0..) |cur, idx| {
+                if (cur == entry) {
+                    _ = self.entries.orderedRemove(idx);
+                    if (entry.session.manager == self) entry.session.manager = null;
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        self.mutex.unlock(self.io);
+        if (removed) {
+            l0.free(entry.session_id);
+            l0.destroy(entry);
+        }
+        return removed;
     }
 
     pub fn startEntryRunner(self: *SessionManager, entry: *SessionEntry) !void {
@@ -4914,6 +4991,10 @@ pub const SessionManager = struct {
         if (entry.runner_started) return;
         entry.runner_started = true;
         entry.lifecycle = .running;
+        errdefer {
+            entry.runner_started = false;
+            entry.lifecycle = .created;
+        }
         try self.runner_group.concurrent(self.io, sessionEntryRunner, .{ self, entry });
     }
 
@@ -4968,6 +5049,10 @@ pub const SessionManager = struct {
         }
         self.mutex.unlock(self.io);
         if (target) |sess| {
+            const snap_ep = @max(sess.cancel_scope.currentEpoch(self.io), sess.cancel_scope.activeEpoch(self.io));
+            sess.cancel_scope.cancelExactThrough(self.io, snap_ep);
+            sess.cancelPendingInteractions();
+            wakeMailboxWaiters(sess);
             sess.pushCommand(.interrupt) catch {
                 sess.cancel_scope.cancel(self.io);
                 sess.cancelPendingInteractions();
@@ -6046,6 +6131,7 @@ fn deinitPoolRuntime(p: *llm.ConnPoolAlias) void {
 const OwnedCommand = union(enum) {
     send_turn: struct { client_op_id: []u8, prompt: []u8, enqueue_epoch: u64 = 0 },
     interrupt,
+    interrupt_current_turn,
     rewind: struct { turn_idx: u32, restore_files: bool },
     compact: struct { focus: []u8 },
     reconcile_unknown: struct { call_id: []u8, note: []u8 },
@@ -6105,6 +6191,7 @@ const ChildRecord = struct {
     worktree_repo_root: []u8 = &.{},
     auto_created_worktree: bool = false,
     background: bool = false,
+    parent_turn_id: u64 = 0,
     parent_branch_generation: u32 = 0,
     status: SubagentStatus = .running,
     dispatched_turns: u64 = 0,
@@ -6480,7 +6567,9 @@ fn createInternalWithPreopenedWal(
         try store.WalWriter.open(io, cfg.wal_path)
     else
         null;
-    errdefer if (wal) |*w| @constCast(w).deinit(io);
+    errdefer if (preopened_wal == null) {
+        if (wal) |*w| @constCast(w).deinit(io);
+    };
 
     const owned_wal_path: []u8 = if (cfg.wal_path.len > 0) try l0.dupe(u8, cfg.wal_path) else &.{};
     errdefer if (owned_wal_path.len > 0) l0.free(owned_wal_path);
@@ -6615,12 +6704,22 @@ fn capMemoryIndex(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 fn loadProjectContextFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
-    return ext.loadProjectContextAlloc(io, alloc) catch alloc.dupe(u8, "");
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const res = ext.loadProjectContextAlloc(io, scratch.allocator()) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return alloc.dupe(u8, "");
+    };
+    return alloc.dupe(u8, res);
 }
 
 fn loadMemoryIndexFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
-    const raw = ext.loadMemoryIndexAlloc(io, alloc) catch return alloc.dupe(u8, "");
-    defer alloc.free(raw);
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const raw = ext.loadMemoryIndexAlloc(io, scratch.allocator()) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return alloc.dupe(u8, "");
+    };
     return capMemoryIndex(alloc, raw);
 }
 
@@ -6763,7 +6862,7 @@ fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
         .rewind => |rw| _ = try self.rewindToTurnWithFiles(rw.turn_idx, rw.restore_files),
         .compact => |cp| _ = self.compactSession(cp.focus) catch {},
         .reconcile_unknown => |ru| _ = try self.reconcileUnknownCall(ru.call_id, ru.note),
-        .interrupt, .close => {},
+        .interrupt, .interrupt_current_turn, .close => {},
     }
 }
 
@@ -6776,7 +6875,8 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
     var attempted_turn_id: u64 = self.next_turn_id;
     executeTurnWithInput(self, prompt, cmd_epoch, input_meta, &emitted_done, &attempted_turn_id) catch |err| {
         if (self.lineage != null) {
-            finalizeChildPreLoopFailure(self, attempted_turn_id, @errorName(err));
+            const st: TurnEndStatus = if (err == error.Interrupted) .interrupted else .failed;
+            finalizeChildPreLoopStatus(self, attempted_turn_id, st, @errorName(err));
         }
         if (!emitted_done) {
             emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
@@ -6802,6 +6902,10 @@ fn discardEnvelopeSteersOnTerminalChildExit(self: *Session) void {
 }
 
 fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u8) void {
+    finalizeChildPreLoopStatus(self, turn_id, .failed, err_name);
+}
+
+fn finalizeChildPreLoopStatus(self: *Session, turn_id: u64, status: TurnEndStatus, err_name: []const u8) void {
     const l0 = self.allocs.l0;
     {
         self.mailbox_mutex.lockUncancelable(self.io);
@@ -6811,16 +6915,16 @@ fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u
     discardEnvelopeSteersOnTerminalChildExit(self);
 
     if (self.last_turn_unclosed) {
-        persistTurnEnd(self, l0, turn_id, 0, 0, .failed, err_name) catch {};
+        persistTurnEnd(self, l0, turn_id, 0, 0, status, err_name) catch {};
     }
 
-    var prepared = prepareChildReportAndRef(self, l0, .failed, err_name) catch {
+    var prepared = prepareChildReportAndRef(self, l0, status, err_name) catch {
         const empty_ref: store.OwnedPayloadRef = .{};
-        deliverChildCompletionToParent(self, turn_id, .failed, err_name, &empty_ref, "{}");
+        deliverChildCompletionToParent(self, turn_id, status, err_name, &empty_ref, "{}");
         return;
     };
     defer prepared.deinit(l0);
-    deliverChildCompletionToParent(self, turn_id, .failed, err_name, &prepared.report_ref, prepared.inline_json);
+    deliverChildCompletionToParent(self, turn_id, status, err_name, &prepared.report_ref, prepared.inline_json);
 }
 
 fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload {
@@ -10468,12 +10572,28 @@ fn executeTurnWithInput(
         self.last_turn_tokens = self.session_total_tokens -| tokens_before_turn;
     }
 
+    const cancel_token = self.cancel_scope.beginEpoch(self.io, cmd_epoch);
+    defer {
+        self.cancel_scope.clearActiveEpoch(self.io, cancel_token.epoch);
+        self.cancel_scope.finishQueuedEpoch(self.io, cancel_token.epoch);
+    }
+
     const turn_id = self.next_turn_id;
     self.next_turn_id += 1;
     if (attempted_turn_id_out) |p_tid| p_tid.* = turn_id;
 
-    const cancel_token = self.cancel_scope.beginEpoch(self.io, cmd_epoch);
-    defer self.cancel_scope.clearActiveEpoch(self.io, cancel_token.epoch);
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        self.active_turn_id = turn_id;
+        self.active_turn_branch_gen = self.branch_generation;
+        self.mailbox_mutex.unlock(self.io);
+    }
+    defer {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        if (self.active_turn_id == turn_id) self.active_turn_id = 0;
+        self.mailbox_mutex.unlock(self.io);
+    }
+
     self.net_cancel.prepareEpoch(self.io, cancel_token.epoch);
 
     // 记录本轮起始检查点（用于 /fork 精准回退到本轮前状态）
@@ -11882,6 +12002,10 @@ fn wakeMailboxWaiters(self: *Session) void {
 }
 
 fn cancelActiveChildren(self: *Session) void {
+    cancelActiveChildrenScoped(self, .whole_tree);
+}
+
+fn cancelActiveChildrenScoped(self: *Session, scope: InterruptScope) void {
     const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager orelse return;
     const ChildCancelTarget = struct { id: []u8, active: bool };
@@ -11891,21 +12015,30 @@ fn cancelActiveChildren(self: *Session) void {
         targets.deinit(l0);
     }
     self.mailbox_mutex.lockUncancelable(self.io);
+    const cur_turn = self.active_turn_id;
+    const cur_bgen = self.active_turn_branch_gen;
     for (self.children.items) |cr| {
+        if (scope == .current_turn) {
+            if (cur_turn == 0 or cr.parent_turn_id != cur_turn or cr.parent_branch_generation != cur_bgen) continue;
+        }
         const dup = l0.dupe(u8, cr.child_session_id) catch continue;
         targets.append(l0, .{
             .id = dup,
-            .active = (cr.status == .running or cr.status == .waiting),
+            .active = (cr.status == .running or cr.status == .waiting or cr.completed_turns < cr.dispatched_turns),
         }) catch l0.free(dup);
     }
     self.mailbox_mutex.unlock(self.io);
 
     for (targets.items) |t| {
-        if (t.active) {
-            _ = mgr.cancelSession(t.id);
-        } else if (mgr.acquireLease(t.id)) |entry| {
+        if (mgr.acquireLease(t.id)) |entry| {
             defer mgr.releaseLease(entry);
-            cancelActiveChildren(entry.session);
+            // Descendants of any matching first-hop child share that subtree cancellation.
+            cancelActiveChildrenScoped(entry.session, .whole_tree);
+            if (t.active or entry.session.hasCancellableWork()) {
+                _ = mgr.cancelSession(t.id);
+            }
+        } else if (t.active) {
+            _ = mgr.cancelSession(t.id);
         }
     }
 }
@@ -12108,7 +12241,11 @@ fn resolveSubagentConfigImpl(
 
     const host_op_id = generateHostOpIdHex(self.io);
     const parent_gen = self.getBranchGeneration();
-    const parent_tid = self.next_turn_id -| 1;
+    const parent_tid: u64 = blk: {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        break :blk if (self.active_turn_id > 0) self.active_turn_id else (self.next_turn_id -| 1);
+    };
 
     // Canonical config snapshot (NEVER includes api_key!)
     var snap_w: std.Io.Writer.Allocating = .init(alloc);
@@ -12406,6 +12543,8 @@ fn spawnChildWithOptionalP2(
     const child = try createInternalWithPreopenedWal(self.allocs, self.io, child_cfg, self.ext, child_reg, child_flock, .healthy, child_wal);
     child_flock = null;
     child_wal = null;
+    var child_registered = false;
+    errdefer if (!child_registered) child.deinit();
     child.owned_reg = child_reg;
     owns_child_reg = false;
     child.owned_endpoint = parent_cfg_snap.endpoint_url;
@@ -12427,7 +12566,58 @@ fn spawnChildWithOptionalP2(
         child.auto_created_worktree = true;
     }
 
+    const out_cid = try alloc.dupe(u8, sub_cfg.child_session_id);
+    errdefer alloc.free(out_cid);
+    const out_wp: []u8 = if (child_wal_path.len > 0) try alloc.dupe(u8, child_wal_path) else &.{};
+    errdefer if (out_wp.len > 0) alloc.free(out_wp);
+    const out_role = try alloc.dupe(u8, sub_cfg.lineage.role);
+    errdefer alloc.free(out_role);
+
+    var owns_cr_strings = true;
+    const cid_d = try l0.dupe(u8, sub_cfg.child_session_id);
+    errdefer if (owns_cr_strings) l0.free(cid_d);
+    const pid_d = try l0.dupe(u8, sub_cfg.lineage.parent_session_id);
+    errdefer if (owns_cr_strings) l0.free(pid_d);
+    const role_d = try l0.dupe(u8, sub_cfg.lineage.role);
+    errdefer if (owns_cr_strings) l0.free(role_d);
+    const obj_d = try l0.dupe(u8, objective);
+    errdefer if (owns_cr_strings) l0.free(obj_d);
+    const call_d: []u8 = if (call_id.len > 0) try l0.dupe(u8, call_id) else &.{};
+    errdefer if (owns_cr_strings and call_d.len > 0) l0.free(call_d);
+    const wp_d: []u8 = if (child_wal_path.len > 0) try l0.dupe(u8, child_wal_path) else &.{};
+    errdefer if (owns_cr_strings and wp_d.len > 0) l0.free(wp_d);
+    const wt_path_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.cwd.len > 0) try l0.dupe(u8, sub_cfg.cwd) else &.{};
+    errdefer if (owns_cr_strings and wt_path_d.len > 0) l0.free(wt_path_d);
+    const wt_root_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) try l0.dupe(u8, sub_cfg.worktree_repo_root) else &.{};
+    errdefer if (owns_cr_strings and wt_root_d.len > 0) l0.free(wt_root_d);
+
     const entry = try mgr.registerSession(sub_cfg.child_session_id, child);
+    child_registered = true;
+    var entry_started = false;
+    errdefer if (!entry_started) {
+        if (mgr.unregisterUnstartedEntry(entry)) {
+            child.deinit();
+        }
+    };
+
+    // Reserve child record capacity BEFORE P2 / runner start so recording cannot OOM after launch.
+    var inserted_child_rec = false;
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        try self.children.ensureUnusedCapacity(l0, 1);
+    }
+    errdefer if (inserted_child_rec) {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        if (self.children.items.len > 0 and
+            std.mem.eql(u8, self.children.items[self.children.items.len - 1].child_session_id, sub_cfg.child_session_id))
+        {
+            var popped = self.children.pop().?;
+            popped.deinit(l0);
+            if (self.total_spawns > 0) self.total_spawns -= 1;
+        }
+    };
 
     // Step P2: Parent WAL subagent_spawned -> fdatasync (BEFORE starting child execution C2!)
     if (p2_hook) |p2| {
@@ -12438,28 +12628,12 @@ fn spawnChildWithOptionalP2(
         try appendWalBatch(self, &.{p2_rec});
     }
 
-    // Record child in parent table under mailbox_mutex
+    // Record child in parent table under mailbox_mutex (infallible after ensureUnusedCapacity)
     {
-        const cid_d = try l0.dupe(u8, sub_cfg.child_session_id);
-        errdefer l0.free(cid_d);
-        const pid_d = try l0.dupe(u8, sub_cfg.lineage.parent_session_id);
-        errdefer l0.free(pid_d);
-        const role_d = try l0.dupe(u8, sub_cfg.lineage.role);
-        errdefer l0.free(role_d);
-        const obj_d = try l0.dupe(u8, objective);
-        errdefer l0.free(obj_d);
-        const call_d: []u8 = if (call_id.len > 0) try l0.dupe(u8, call_id) else &.{};
-        errdefer if (call_d.len > 0) l0.free(call_d);
-        const wp_d: []u8 = if (child_wal_path.len > 0) try l0.dupe(u8, child_wal_path) else &.{};
-        errdefer if (wp_d.len > 0) l0.free(wp_d);
-        const wt_path_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.cwd.len > 0) try l0.dupe(u8, sub_cfg.cwd) else &.{};
-        errdefer if (wt_path_d.len > 0) l0.free(wt_path_d);
-        const wt_root_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) try l0.dupe(u8, sub_cfg.worktree_repo_root) else &.{};
-        errdefer if (wt_root_d.len > 0) l0.free(wt_root_d);
-
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
-        try self.children.append(l0, .{
+        owns_cr_strings = false;
+        self.children.appendAssumeCapacity(.{
             .child_session_id = cid_d,
             .parent_session_id = pid_d,
             .role = role_d,
@@ -12472,13 +12646,29 @@ fn spawnChildWithOptionalP2(
             .worktree_repo_root = wt_root_d,
             .auto_created_worktree = sub_cfg.auto_created_worktree,
             .background = (mode == .background),
+            .parent_turn_id = sub_cfg.lineage.parent_turn_id,
             .parent_branch_generation = sub_cfg.lineage.parent_branch_generation,
             .status = .running,
             .created_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds(),
             .session = child,
         });
         self.total_spawns += 1;
+        inserted_child_rec = true;
     }
+
+    // Step C2: Enqueue initial InputEnvelope & launch child runner (final fallible transition!)
+    var init_sr = try sendInputImpl(self, alloc, .{
+        .message_id = &sub_cfg.host_op_id,
+        .sender_session_id = sub_cfg.lineage.parent_session_id,
+        .target_session_id = sub_cfg.child_session_id,
+        .generation = 0,
+        .mode = .initial,
+        .text = objective,
+    });
+    init_sr.deinit(alloc);
+
+    try mgr.startEntryRunner(entry);
+    entry_started = true;
 
     emitSubagentEvent(self, .{
         .kind = .subagent_started,
@@ -12493,24 +12683,6 @@ fn spawnChildWithOptionalP2(
         .branch_generation = sub_cfg.lineage.parent_branch_generation,
     }) catch {};
 
-    // Step C2: Enqueue initial InputEnvelope & launch child runner
-    var init_sr = try sendInputImpl(self, alloc, .{
-        .message_id = &sub_cfg.host_op_id,
-        .sender_session_id = sub_cfg.lineage.parent_session_id,
-        .target_session_id = sub_cfg.child_session_id,
-        .generation = 0,
-        .mode = .initial,
-        .text = objective,
-    });
-    init_sr.deinit(alloc);
-
-    try mgr.startEntryRunner(entry);
-
-    const out_cid = try alloc.dupe(u8, sub_cfg.child_session_id);
-    errdefer alloc.free(out_cid);
-    const out_wp: []u8 = if (child_wal_path.len > 0) try alloc.dupe(u8, child_wal_path) else &.{};
-    errdefer if (out_wp.len > 0) alloc.free(out_wp);
-    const out_role = try alloc.dupe(u8, sub_cfg.lineage.role);
     if (child_wal_path.len > 0) l0.free(child_wal_path);
 
     return .{
@@ -12556,6 +12728,14 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         };
     }
 
+    // Preallocate receipt strings BEFORE mutating mailbox/queue state so OOM cannot leave a silent enqueue.
+    const out_cid = try alloc.dupe(u8, env.target_session_id);
+    errdefer alloc.free(out_cid);
+    const out_mid = try alloc.dupe(u8, env.message_id);
+    errdefer alloc.free(out_mid);
+    const out_detail = try alloc.print("accepted ({s})", .{@tagName(env.mode)});
+    errdefer alloc.free(out_detail);
+
     // Issue cancel epoch BEFORE acquiring `child.mailbox_mutex` to preserve lock order
     // (`CancelScope.mutex` -> `sessionCancelWakeCb` -> `mailbox_mutex`) and prevent deadlock.
     const ep = child.cancel_scope.issueEpoch(child.io);
@@ -12565,28 +12745,31 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         defer child.mailbox_mutex.unlock(child.io);
 
         if (child.mailbox_seen_input_ids.contains(env.message_id)) {
+            alloc.free(out_detail);
             return .{
                 .status = .duplicate_ignored,
-                .child_session_id = try alloc.dupe(u8, env.target_session_id),
-                .message_id = try alloc.dupe(u8, env.message_id),
+                .child_session_id = out_cid,
+                .message_id = out_mid,
                 .detail = try alloc.dupe(u8, "Duplicate message_id ignored"),
             };
         }
 
         if (env.mode == .steer and !child.turn_active_for_steer) {
+            alloc.free(out_detail);
             return .{
                 .status = .too_late,
-                .child_session_id = try alloc.dupe(u8, env.target_session_id),
-                .message_id = try alloc.dupe(u8, env.message_id),
+                .child_session_id = out_cid,
+                .message_id = out_mid,
                 .detail = try alloc.dupe(u8, "too_late: steer arrived after child turn ended; use mode=follow_up"),
             };
         }
 
         if (child.closed) {
+            alloc.free(out_detail);
             return .{
                 .status = .closed,
-                .child_session_id = try alloc.dupe(u8, env.target_session_id),
-                .message_id = try alloc.dupe(u8, env.message_id),
+                .child_session_id = out_cid,
+                .message_id = out_mid,
                 .detail = try alloc.dupe(u8, "Child session is closed"),
             };
         }
@@ -12600,41 +12783,35 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         const seen_key = try l0.dupe(u8, env.message_id);
         errdefer l0.free(seen_key);
 
-        const prev_turn_active = child.turn_active_for_steer;
-        try child.mailbox_seen_input_ids.put(l0, seen_key, {});
-        if (env.mode == .initial or env.mode == .follow_up) {
-            child.turn_active_for_steer = true;
-        }
+        try child.mailbox_seen_input_ids.ensureUnusedCapacity(l0, 1);
 
         child.mutex.lockUncancelable(child.io);
         defer child.mutex.unlock(child.io);
 
         switch (env.mode) {
             .steer => {
-                child.steer_queue.append(l0, .{
+                try child.steer_queue.ensureUnusedCapacity(l0, 1);
+                child.mailbox_seen_input_ids.putAssumeCapacity(seen_key, {});
+                child.steer_queue.appendAssumeCapacity(.{
                     .client_op_id = op_copy,
                     .text = txt_copy,
                     .enqueue_epoch = ep,
                     .is_envelope = true,
                     .sender_id = sender_copy,
-                }) catch |err| {
-                    _ = child.mailbox_seen_input_ids.remove(env.message_id);
-                    return err;
-                };
+                });
             },
             .initial, .follow_up => {
-                child.follow_up_queue.append(l0, .{
+                try child.follow_up_queue.ensureUnusedCapacity(l0, 1);
+                child.mailbox_seen_input_ids.putAssumeCapacity(seen_key, {});
+                child.turn_active_for_steer = true;
+                child.follow_up_queue.appendAssumeCapacity(.{
                     .client_op_id = op_copy,
                     .text = txt_copy,
                     .enqueue_epoch = ep,
                     .is_envelope = true,
                     .sender_id = sender_copy,
                     .input_mode = env.mode,
-                }) catch |err| {
-                    child.turn_active_for_steer = prev_turn_active;
-                    _ = child.mailbox_seen_input_ids.remove(env.message_id);
-                    return err;
-                };
+                });
             },
         }
         child.cmd_cond.signal(child.io);
@@ -12711,9 +12888,9 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
 
     return .{
         .status = .accepted,
-        .child_session_id = try alloc.dupe(u8, env.target_session_id),
-        .message_id = try alloc.dupe(u8, env.message_id),
-        .detail = try alloc.print("accepted ({s})", .{@tagName(env.mode)}),
+        .child_session_id = out_cid,
+        .message_id = out_mid,
+        .detail = out_detail,
     };
 }
 
@@ -13449,24 +13626,33 @@ fn emitSubagentEvent(self: *Session, args: EmitSubagentEventArgs) !void {
     const l0 = self.allocs.l0;
     var ev: SubagentEvent = .{
         .kind = args.kind,
-        .child_session_id = try l0.dupe(u8, args.child_session_id),
-        .parent_session_id = try l0.dupe(u8, args.parent_session_id),
-        .role = try l0.dupe(u8, args.role),
-        .objective = try l0.dupe(u8, args.objective),
+        .child_session_id = &.{},
+        .parent_session_id = &.{},
+        .role = &.{},
+        .objective = &.{},
         .status = args.status,
-        .summary = if (args.summary.len > 0) try l0.dupe(u8, args.summary) else &.{},
+        .summary = &.{},
         .elapsed_ms = args.elapsed_ms,
         .steps = args.steps,
         .tokens = args.tokens,
-        .call_id = if (args.call_id.len > 0) try l0.dupe(u8, args.call_id) else &.{},
+        .call_id = &.{},
         .background = args.background,
     };
-    errdefer ev.deinit(l0);
+    var owns_ev = true;
+    errdefer if (owns_ev) ev.deinit(l0);
+
+    if (args.child_session_id.len > 0) ev.child_session_id = try l0.dupe(u8, args.child_session_id);
+    if (args.parent_session_id.len > 0) ev.parent_session_id = try l0.dupe(u8, args.parent_session_id);
+    if (args.role.len > 0) ev.role = try l0.dupe(u8, args.role);
+    if (args.objective.len > 0) ev.objective = try l0.dupe(u8, args.objective);
+    if (args.summary.len > 0) ev.summary = try l0.dupe(u8, args.summary);
+    if (args.call_id.len > 0) ev.call_id = try l0.dupe(u8, args.call_id);
 
     {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try self.subagent_events.append(l0, ev);
+        owns_ev = false;
     }
 
     var root = self;
@@ -15411,6 +15597,7 @@ fn buildStagedTreeChildren(
             .wal_path = wp_d,
             .isolation = iso,
             .background = cr.parent_is_background_receipt,
+            .parent_turn_id = cr.parent_turn_id,
             .parent_branch_generation = cr.parent_branch_generation,
             .status = sub_st,
             .steps = cr.child_steps,
@@ -15688,6 +15875,7 @@ fn applySessionTreeJointRecoveryFromTree(
                 .wal_path = wp_d,
                 .isolation = iso,
                 .background = cr.parent_is_background_receipt,
+                .parent_turn_id = cr.parent_turn_id,
                 .parent_branch_generation = cr.parent_branch_generation,
                 .status = sub_st,
                 .steps = cr.child_steps,
@@ -16131,9 +16319,9 @@ fn cancelChildSessionImpl(self: *Session, session_id: []const u8) Session.ChildC
     if (mgr) |m| {
         if (m.acquireLease(session_id)) |entry| {
             defer m.releaseLease(entry);
-            const active = entry.session.isTurnActive();
-            cancelActiveChildren(entry.session);
-            if (active) {
+            const has_work = entry.session.hasCancellableWork();
+            cancelActiveChildrenScoped(entry.session, .whole_tree);
+            if (has_work) {
                 _ = m.cancelSession(session_id);
                 return .interrupted;
             }
@@ -25059,4 +25247,704 @@ test "D-4: mcp_search(refresh=true) gates --no-save and shared_readonly children
     }
     try std.testing.expect(saw_wr_ns);
     try std.testing.expect(saw_si_ns);
+}
+
+test "D-5: MCP argument schema subset validation rejects omitted/wrong-type args pre-approval and pre-dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d5" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_d5");
+    defer gpa.free(gdir);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    try agentTestWrite0600File(io, cfg_p, "{\"mcp\":{\"enabled\":true}}");
+    const mcp_p = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_p);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"crasher\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"crash_mid_call\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_p, mw.written());
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "d5.wal" });
+    defer gpa.free(wal_p);
+    var ext_m = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext_m.deinit();
+    var reg_m = try tools.Registry.init(gpa, false);
+    defer reg_m.deinit();
+    const sess = try Session.create(&allocs, io, .{ .wal_path = wal_p, .cwd = sdir }, &ext_m, &reg_m);
+    defer sess.deinit();
+
+    // Populate cached manifest for `crasher` (has tool `echo` requiring string `message`)
+    var schema_hash_buf: [64]u8 = undefined;
+    {
+        sess.mcp_mutex.lockUncancelable(io);
+        defer sess.mcp_mutex.unlock(io);
+        ensureSessionMcpLoadedLocked(sess);
+        var rr = try sess.mcp.?.refreshServerManifest(io, gpa, "crasher", null);
+        rr.deinit(gpa);
+        schema_hash_buf = sess.mcp.?.getCachedManifest(io, "crasher").?.findTool("echo").?.schema_hash;
+    }
+
+    // 1. Pre-approval cached validation rejects omitted arguments (`{}`) and wrong field type (`123`)
+    const omitted_args = try gpa.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    defer gpa.free(omitted_args);
+    const rej_omitted = (try validateMcpCallPreDispatch(sess, gpa, omitted_args)).?;
+    defer gpa.free(rej_omitted);
+    try std.testing.expect(std.mem.indexOf(u8, rej_omitted, "message") != null);
+
+    const wrong_type_args = try gpa.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":123}},\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    defer gpa.free(wrong_type_args);
+    const rej_type = (try validateMcpCallPreDispatch(sess, gpa, wrong_type_args)).?;
+    defer gpa.free(rej_type);
+    try std.testing.expect(std.mem.indexOf(u8, rej_type, "message") != null);
+
+    const valid_args = try gpa.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"ok\"}},\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    defer gpa.free(valid_args);
+    try std.testing.expect((try validateMcpCallPreDispatch(sess, gpa, valid_args)) == null);
+
+    // 2. Batch dispatch rejects invalid args cleanly without spawning `crasher` or creating unknown op
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    var b0: std.ArrayList(u8) = .empty;
+    try b0.appendSlice(l2, omitted_args);
+    var calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_d5_0", .name = "mcp_call", .args = b0 },
+    };
+    var done = false;
+    const out = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &done);
+    try std.testing.expect(out.step_outcomes[0].is_error);
+    try std.testing.expect(!sess.hasUnknownCalls());
+}
+
+test "D-6: pre-runner OOM fault injection leaves zero phantom entries, children, or seen inputs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d6" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    // Injects OOM strictly on the spawning thread so launched child runner threads never race
+    // FailingAllocator or abort inside async completion delivery.
+    const MainThreadFailingAlloc = struct {
+        backing: std.mem.Allocator,
+        main_tid: std.Thread.Id,
+        alloc_index: std.atomic.Value(usize) = .init(0),
+        fail_index: usize = std.math.maxInt(usize),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Measure exact allocation count of spawnChildFromConfig
+    var ext_d6 = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = sdir });
+    defer ext_d6.deinit();
+
+    const main_tid = std.Thread.getCurrentId();
+    const runPass = struct {
+        fn exec(
+            base_gpa: std.mem.Allocator,
+            test_io: std.Io,
+            root_sdir: []const u8,
+            ext: *ext_mod.ExtManager,
+            tid: std.Thread.Id,
+            pass_id: usize,
+            fail_idx_opt: ?usize,
+        ) !struct { start_idx: usize, end_idx: usize } {
+            var fa: MainThreadFailingAlloc = .{
+                .backing = base_gpa,
+                .main_tid = tid,
+                .fail_index = fail_idx_opt orelse std.math.maxInt(usize),
+            };
+            const a = fa.allocator();
+            const allocs = mem_mod.Allocators.init(a);
+
+            const pass_dir = try base_gpa.print("{s}/p_{d}", .{ root_sdir, pass_id });
+            defer base_gpa.free(pass_dir);
+            try std.Io.Dir.cwd().createDirPath(test_io, pass_dir);
+            const wal_p = try std.fs.path.join(base_gpa, &.{ pass_dir, "root.wal" });
+            defer base_gpa.free(wal_p);
+
+            var reg = try tools.Registry.init(base_gpa, false);
+            defer reg.deinit();
+
+            const root = try Session.create(&allocs, test_io, .{
+                .wal_path = wal_p,
+                .sessions_dir = pass_dir,
+                .cwd = pass_dir,
+                .endpoint_url = "http://127.0.0.1:1/v1",
+                .max_child_depth = 2,
+            }, ext, &reg);
+            defer root.deinit();
+
+            const mgr = try ensureChildManager(root);
+            var sub_cfg = try root.resolveSubagentConfig(base_gpa, .{
+                .objective = "oom child",
+                .role = "explore",
+                .mode = .background,
+            });
+            defer sub_cfg.deinit(base_gpa);
+
+            const start_idx = fa.alloc_index.load(.acquire);
+            var spawned = spawnChildFromConfig(root, a, &sub_cfg, "oom child", "c_d6", .background) catch |err| {
+                // Verify zero phantom SessionManager entries and zero phantom parent ChildRecords on OOM!
+                mgr.mutex.lockUncancelable(test_io);
+                const entries_len = mgr.entries.items.len;
+                mgr.mutex.unlock(test_io);
+                try std.testing.expectEqual(@as(usize, 0), entries_len);
+                root.mailbox_mutex.lockUncancelable(test_io);
+                const child_len = root.children.items.len;
+                const spawns_tot = root.total_spawns;
+                root.mailbox_mutex.unlock(test_io);
+                try std.testing.expectEqual(@as(usize, 0), child_len);
+                try std.testing.expectEqual(@as(usize, 0), spawns_tot);
+                return err;
+            };
+            fa.fail_index = std.math.maxInt(usize);
+            defer spawned.deinit(a);
+            const end_idx = fa.alloc_index.load(.acquire);
+            _ = root.cancelChildSession(spawned.child_session_id);
+            const wait_ids = [_][]const u8{spawned.child_session_id};
+            if (try root.waitAny(base_gpa, &wait_ids, null)) |*c| {
+                var cm = c.*;
+                cm.deinit(base_gpa);
+            }
+            return .{ .start_idx = start_idx, .end_idx = end_idx };
+        }
+    }.exec;
+
+    const bounds = try runPass(gpa, io, sdir, &ext_d6, main_tid, 0, null);
+    var fi = bounds.start_idx;
+    var saw_oom = false;
+    while (fi < bounds.end_idx) : (fi += 1) {
+        if (runPass(gpa, io, sdir, &ext_d6, main_tid, fi + 1, fi)) |_| {} else |err| {
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+
+    // Also fault-inject sendInputImpl pre-runner/mailbox allocations against an idle running child
+    const send_dir = try std.fs.path.join(gpa, &.{ sdir, "send_oom" });
+    defer gpa.free(send_dir);
+    try std.Io.Dir.cwd().createDirPath(io, send_dir);
+    var ext_s = try ext_mod.ExtManager.load(gpa, io, send_dir, .{ .global_dir = send_dir });
+    defer ext_s.deinit();
+    var reg_s = try tools.Registry.init(gpa, false);
+    defer reg_s.deinit();
+    const allocs_s = mem_mod.Allocators.init(gpa);
+    const parent_s = try Session.create(&allocs_s, io, .{ .cwd = send_dir, .max_child_depth = 1 }, &ext_s, &reg_s);
+    defer parent_s.deinit();
+    const mgr_s = try ensureChildManager(parent_s);
+    const child_s = try Session.create(&allocs_s, io, .{
+        .cwd = send_dir,
+        .shared_resources = &mgr_s.shared,
+        .lineage = .{
+            .session_id = "sub_d6_si",
+            .parent_session_id = parent_s.sessionId(),
+            .root_session_id = parent_s.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext_s, &reg_s);
+    const e_s = try mgr_s.registerSession("sub_d6_si", child_s);
+    _ = e_s;
+
+    var fa_base = std.testing.FailingAllocator.init(gpa, .{});
+    const prev_allocs = child_s.allocs;
+    const fa_base_allocs = mem_mod.Allocators.init(fa_base.allocator());
+    child_s.allocs = &fa_base_allocs;
+    var sr_ok = try sendInputImpl(parent_s, fa_base.allocator(), .{
+        .message_id = "msg_ok_0",
+        .sender_session_id = parent_s.sessionId(),
+        .target_session_id = "sub_d6_si",
+        .generation = 0,
+        .mode = .follow_up,
+        .text = "hello",
+    });
+    sr_ok.deinit(fa_base.allocator());
+    const si_count = fa_base.alloc_index;
+    child_s.allocs = prev_allocs;
+
+    var k: usize = 0;
+    var si_oom = false;
+    while (k < si_count) : (k += 1) {
+        var fa_k = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+        const fa_k_allocs = mem_mod.Allocators.init(fa_k.allocator());
+        child_s.allocs = &fa_k_allocs;
+        const mid = try gpa.print("msg_oom_{d}", .{k});
+        defer gpa.free(mid);
+        if (sendInputImpl(parent_s, fa_k.allocator(), .{
+            .message_id = mid,
+            .sender_session_id = parent_s.sessionId(),
+            .target_session_id = "sub_d6_si",
+            .generation = 0,
+            .mode = .follow_up,
+            .text = "should fail cleanly",
+        })) |*sr| {
+            var m = sr.*;
+            m.deinit(fa_k.allocator());
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            si_oom = true;
+            child_s.mailbox_mutex.lockUncancelable(io);
+            try std.testing.expect(!child_s.mailbox_seen_input_ids.contains(mid));
+            child_s.mailbox_mutex.unlock(io);
+        }
+        child_s.allocs = prev_allocs;
+    }
+    try std.testing.expect(si_oom);
+}
+
+test "D-7a: interruptScoped(.current_turn) leaves prior-turn child running while cancelling active turn tree" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d7a" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const agents_d = try std.fs.path.join(gpa, &.{ sdir, ".zbit", "agents" });
+    defer gpa.free(agents_d);
+    try std.Io.Dir.cwd().createDirPath(io, agents_d);
+    const role_p = try std.fs.path.join(gpa, &.{ agents_d, "explore.md" });
+    defer gpa.free(role_p);
+    try agentTestWrite0600File(io, role_p,
+        \\---
+        \\name: explore
+        \\description: Explorer agent
+        \\tools: [read]
+        \\max_steps: 4
+        \\---
+        \\Explore.
+    );
+
+    const ScopedServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        t1_child_started: std.atomic.Value(bool) = .init(false),
+        t1_child_interrupted: std.atomic.Value(bool) = .init(false),
+        t2_child_started: std.atomic.Value(bool) = .init(false),
+        t2_root_blocked: std.atomic.Value(bool) = .init(false),
+        release_t2: std.atomic.Value(bool) = .init(false),
+        release_t1_child: std.atomic.Value(bool) = .init(false),
+        t1_step: std.atomic.Value(usize) = .init(0),
+        t2_step: std.atomic.Value(usize) = .init(0),
+
+        fn serveLoop(self: *@This()) void {
+            var grp: std.Io.Group = .init;
+            var accepted: usize = 0;
+            while (accepted < 6) : (accepted += 1) {
+                const stream = self.server.accept(self.io) catch break;
+                grp.concurrent(self.io, handleConn, .{ self, stream }) catch {
+                    stream.close(self.io);
+                    break;
+                };
+            }
+            grp.await(self.io) catch {};
+        }
+
+        fn handleConn(self: *@This(), stream: std.Io.net.Stream) void {
+            defer stream.close(self.io);
+            var rbuf: [16 * 1024]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            const body = self.gpa.alloc(u8, clen) catch return;
+            defer self.gpa.free(body);
+            if (clen > 0) _ = r.interface.readSliceAll(body) catch {};
+
+            if (std.mem.indexOf(u8, body, "root_turn_2") != null) {
+                const s = self.t2_step.fetchAdd(1, .acq_rel);
+                if (s == 0) {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t2_sp\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"role\\\":\\\"explore\\\",\\\"objective\\\":\\\"bg_from_t2\\\",\\\"background\\\":true}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch {};
+                    w.interface.flush() catch {};
+                    return;
+                }
+                self.t2_root_blocked.store(true, .release);
+                var n: usize = 0;
+                while (n < 600 and !self.release_t2.load(.acquire)) : (n += 1) {
+                    self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+                return;
+            }
+            if (std.mem.indexOf(u8, body, "root_turn_1") != null) {
+                const s = self.t1_step.fetchAdd(1, .acq_rel);
+                const sse = if (s == 0)
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1_sp\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"role\\\":\\\"explore\\\",\\\"objective\\\":\\\"bg_from_t1\\\",\\\"background\\\":true}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                        "data: [DONE]\n\n"
+                else
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"turn1_done\"}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch {};
+                w.interface.flush() catch {};
+                return;
+            }
+            if (std.mem.indexOf(u8, body, "bg_from_t2") != null) {
+                self.t2_child_started.store(true, .release);
+                var n: usize = 0;
+                while (n < 600 and !self.release_t2.load(.acquire)) : (n += 1) {
+                    self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+                return;
+            }
+            if (std.mem.indexOf(u8, body, "bg_from_t1") != null) {
+                self.t1_child_started.store(true, .release);
+                var n: usize = 0;
+                while (n < 600 and !self.release_t1_child.load(.acquire)) : (n += 1) {
+                    self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+                if (!self.release_t1_child.load(.acquire)) self.t1_child_interrupted.store(true, .release);
+                return;
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: ScopedServer = .{ .io = io, .gpa = gpa, .server = srv };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, ScopedServer.serveLoop, .{&mock});
+    errdefer srv_grp.cancel(io);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = sdir, .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const waitDone = struct {
+        fn run(sess: *Session, test_io: std.Io, target_turn_id: u64) ![]u8 {
+            var iter: usize = 0;
+            while (iter < 400) : (iter += 1) {
+                while (sess.pollEvent()) |ev| {
+                    defer sess.freeEvent(ev);
+                    if (ev.payload == .done and ev.payload.done.turn_id == target_turn_id) {
+                        return try sess.allocs.l0.dupe(u8, ev.payload.done.err_msg);
+                    }
+                }
+                try test_io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.TimedOut;
+        }
+    }.run;
+
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_d7a", .{
+        .cwd = sdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    try mgr.startEntryRunner(root_entry);
+
+    // Turn 1 spawns background child_t1 and completes normally
+    try root_entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_t1", .prompt = "root_turn_1" } });
+    const d1_msg = try waitDone(root_entry.session, io, 1);
+    gpa.free(d1_msg);
+    var n: usize = 0;
+    while (n < 400 and !mock.t1_child_started.load(.acquire)) : (n += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(mock.t1_child_started.load(.acquire));
+
+    // Turn 2 spawns background child_t2 and blocks on its 2nd LLM step
+    try root_entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_t2", .prompt = "root_turn_2" } });
+    n = 0;
+    while (n < 400 and (!mock.t2_child_started.load(.acquire) or !mock.t2_root_blocked.load(.acquire))) : (n += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(mock.t2_child_started.load(.acquire));
+    try std.testing.expect(mock.t2_root_blocked.load(.acquire));
+
+    // Scoped current_turn interrupt cancels Turn 2 + child_t2 ONLY; child_t1 stays running!
+    try root_entry.session.interruptScoped(.current_turn);
+    mock.release_t2.store(true, .release);
+    const d2_msg = try waitDone(root_entry.session, io, 2);
+    defer gpa.free(d2_msg);
+    try std.testing.expectEqualStrings("interrupted", d2_msg);
+    var t1_cid_owned: []u8 = &.{};
+    defer if (t1_cid_owned.len > 0) gpa.free(t1_cid_owned);
+    var t2_cid_owned: []u8 = &.{};
+    defer if (t2_cid_owned.len > 0) gpa.free(t2_cid_owned);
+    {
+        root_entry.session.mailbox_mutex.lockUncancelable(io);
+        defer root_entry.session.mailbox_mutex.unlock(io);
+        for (root_entry.session.children.items) |cr| {
+            if (cr.parent_turn_id == 1) {
+                t1_cid_owned = try gpa.dupe(u8, cr.child_session_id);
+            } else if (cr.parent_turn_id == 2) {
+                t2_cid_owned = try gpa.dupe(u8, cr.child_session_id);
+            }
+        }
+    }
+    try std.testing.expect(t1_cid_owned.len > 0);
+    try std.testing.expect(t2_cid_owned.len > 0);
+
+    // child_t2 (Turn 2) MUST terminate as .interrupted; child_t1 (Turn 1) MUST remain running!
+    const ids_t2 = [_][]const u8{t2_cid_owned};
+    var comp_t2 = (try root_entry.session.waitAny(gpa, &ids_t2, null)).?;
+    defer comp_t2.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.interrupted, comp_t2.status);
+    try std.testing.expect(!mock.t1_child_interrupted.load(.acquire));
+    {
+        root_entry.session.mailbox_mutex.lockUncancelable(io);
+        defer root_entry.session.mailbox_mutex.unlock(io);
+        for (root_entry.session.children.items) |cr| {
+            if (cr.parent_turn_id == 1) {
+                try std.testing.expect(cr.status == .running);
+            }
+        }
+    }
+
+    // Now whole_tree interrupt cancels child_t1 too!
+    try root_entry.session.interruptScoped(.whole_tree);
+    mock.release_t1_child.store(true, .release);
+    var t1_status: SubagentStatus = .running;
+    n = 0;
+    while (n < 400) : (n += 1) {
+        {
+            root_entry.session.mailbox_mutex.lockUncancelable(io);
+            for (root_entry.session.children.items) |cr| {
+                if (std.mem.eql(u8, cr.child_session_id, t1_cid_owned)) {
+                    t1_status = cr.status;
+                    break;
+                }
+            }
+            root_entry.session.mailbox_mutex.unlock(io);
+        }
+        if (t1_status != .running) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(SubagentStatus.interrupted, t1_status);
+    try srv_grp.await(io);
+}
+
+test "D-7b: accepted-but-unstarted queued child turn cancels cleanly and does not poison subsequent turn" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d7b" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const SimpleMock = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        http_calls: std.atomic.Value(usize) = .init(0),
+        fn serveOnce(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [8192]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            const body = self.gpa.alloc(u8, clen) catch return;
+            defer self.gpa.free(body);
+            if (clen > 0) _ = r.interface.readSliceAll(body) catch {};
+            _ = self.http_calls.fetchAdd(1, .acq_rel);
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"second_turn_ok\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch {};
+            w.interface.flush() catch {};
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: SimpleMock = .{ .io = io, .gpa = gpa, .server = srv };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, SimpleMock.serveOnce, .{&mock});
+    errdefer srv_grp.cancel(io);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = sdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const parent = try Session.create(&allocs, io, .{ .cwd = sdir, .max_child_depth = 1 }, &ext, &reg);
+    defer parent.deinit();
+    const mgr = try ensureChildManager(parent);
+
+    const child = try Session.create(&allocs, io, .{
+        .cwd = sdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+        .shared_resources = &mgr.shared,
+        .lineage = .{
+            .session_id = "sub_d7b",
+            .parent_session_id = parent.sessionId(),
+            .root_session_id = parent.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &reg);
+    child.parent_session = parent;
+
+    const entry = try mgr.registerSession("sub_d7b", child);
+    parent.mailbox_mutex.lockUncancelable(io);
+    try parent.children.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_d7b"),
+        .parent_session_id = try gpa.dupe(u8, parent.sessionId()),
+        .role = try gpa.dupe(u8, "explore"),
+        .objective = try gpa.dupe(u8, "queued op"),
+        .host_op_id = generateHostOpIdHex(io),
+        .isolation = .shared_readonly,
+        .parent_turn_id = 1,
+        .parent_branch_generation = 0,
+        .status = .running,
+        .session = child,
+    });
+    parent.mailbox_mutex.unlock(io);
+
+    // Enqueue initial turn while runner has NOT started yet (accepted-but-unstarted queued turn)
+    var sr1 = try sendInputImpl(parent, gpa, .{
+        .message_id = "msg_d7b_1",
+        .sender_session_id = parent.sessionId(),
+        .target_session_id = "sub_d7b",
+        .generation = 0,
+        .mode = .initial,
+        .text = "cancelled_before_start",
+    });
+    sr1.deinit(gpa);
+    try std.testing.expect(child.hasCancellableWork());
+    try std.testing.expect(!child.isTurnActive());
+
+    // Cancel via parent BEFORE runner executes Turn 1; then start runner -> ZERO HTTP calls, status == .interrupted
+    try std.testing.expectEqual(Session.ChildCancelOutcome.interrupted, parent.cancelChildSession("sub_d7b"));
+    try std.testing.expect(!child.hasCancellableWork());
+    try mgr.startEntryRunner(entry);
+
+    const ids = [_][]const u8{"sub_d7b"};
+    var comp1 = (try parent.waitAny(gpa, &ids, null)).?;
+    defer comp1.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.interrupted, comp1.status);
+    try std.testing.expectEqual(@as(usize, 0), mock.http_calls.load(.acquire));
+
+    // Subsequent follow_up turn (`epoch > cancelled_through`) MUST NOT be poisoned by earlier queued cancel!
+    // Reset parent child status to running to track the follow-up turn completion cleanly.
+    {
+        parent.mailbox_mutex.lockUncancelable(io);
+        defer parent.mailbox_mutex.unlock(io);
+        parent.children.items[0].status = .running;
+    }
+    var sr2 = try sendInputImpl(parent, gpa, .{
+        .message_id = "msg_d7b_2",
+        .sender_session_id = parent.sessionId(),
+        .target_session_id = "sub_d7b",
+        .generation = 0,
+        .mode = .follow_up,
+        .text = "second_turn_after_cancel",
+    });
+    sr2.deinit(gpa);
+    var comp2 = (try parent.waitAny(gpa, &ids, null)).?;
+    defer comp2.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.completed, comp2.status);
+    try std.testing.expectEqual(@as(usize, 1), mock.http_calls.load(.acquire));
+    try srv_grp.await(io);
 }
