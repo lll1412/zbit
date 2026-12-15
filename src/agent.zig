@@ -209,6 +209,8 @@ pub const Config = struct {
     /// copied_by_callee: optional explicit session workspace root resolved into `Session.session_cwd`.
     cwd: ?[]const u8 = null,
     lineage: ?SessionLineage = null,
+    /// copied_by_callee: optional explicit root session ID assigned before initial trace emission when `lineage == null`.
+    root_session_id: []const u8 = "",
     /// borrowed_in_cb: optional process-wide shared resources owned by `SessionManager`.
     shared_resources: ?*SharedResources = null,
     max_steps_per_turn: u32 = 200,
@@ -4942,6 +4944,7 @@ pub const SessionManager = struct {
     ) !*SessionEntry {
         var eff_cfg = cfg;
         eff_cfg.lineage = null;
+        eff_cfg.root_session_id = session_id;
         eff_cfg.shared_resources = &self.shared;
         const sess = try Session.create(self.allocs, self.io, eff_cfg, ext, reg);
         errdefer sess.deinit();
@@ -4960,21 +4963,33 @@ pub const SessionManager = struct {
             .session_id = id_dup,
             .session = sess,
         };
-        const root_id_dup: ?[]u8 = if (sess.lineage == null and sess.root_session_id_owned.len == 0)
+        const prev_sid = sess.sessionId();
+        const root_id_dup: ?[]u8 = if (sess.lineage == null and !std.mem.eql(u8, sess.root_session_id_owned, session_id))
             try l0.dupe(u8, session_id)
         else
             null;
         errdefer if (root_id_dup) |rd| l0.free(rd);
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.closing) return error.SessionManagerClosed;
-        try self.entries.ensureUnusedCapacity(l0, 1);
-        sess.manager = self;
-        if (root_id_dup) |rd| {
-            sess.root_session_id_owned = rd;
+        var old_root_id: []u8 = &.{};
+        var sid_changed = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.closing) return error.SessionManagerClosed;
+            try self.entries.ensureUnusedCapacity(l0, 1);
+            sess.manager = self;
+            if (root_id_dup) |rd| {
+                old_root_id = sess.root_session_id_owned;
+                sess.root_session_id_owned = rd;
+                sess.cfg.root_session_id = rd;
+                sid_changed = !std.mem.eql(u8, prev_sid, rd);
+            }
+            self.entries.appendAssumeCapacity(entry);
         }
-        self.entries.appendAssumeCapacity(entry);
+        if (old_root_id.len > 0) l0.free(old_root_id);
+        if (sid_changed) {
+            traceEmitSessionWal(sess);
+        }
         return entry;
     }
 
@@ -6571,6 +6586,12 @@ fn createInternalWithPreopenedWal(
     var eff_cfg_for_prompt = cfg;
     eff_cfg_for_prompt.role_system_prompt = role_prompt_copy;
     eff_cfg_for_prompt.cwd = resolved_cwd;
+    const owned_root_sid: []u8 = if (cfg.lineage == null and cfg.root_session_id.len > 0)
+        try l0.dupe(u8, cfg.root_session_id)
+    else
+        &.{};
+    errdefer if (owned_root_sid.len > 0) l0.free(owned_root_sid);
+    eff_cfg_for_prompt.root_session_id = owned_root_sid;
     const built = buildFrozenSystemPrompt(l0, io, eff_cfg_for_prompt, ext, reg, tools_json) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
@@ -6621,6 +6642,7 @@ fn createInternalWithPreopenedWal(
         .ext = ext,
         .reg = reg,
         .lineage = cloned_lineage,
+        .root_session_id_owned = owned_root_sid,
         .session_cwd = resolved_cwd,
         .shared = cfg.shared_resources,
         .child_budget = BudgetLedger.init(if (cfg.lineage != null) cfg.max_budget_tokens else 0),
@@ -26753,4 +26775,92 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     try std.testing.expectEqual(@as(usize, 1), l0_child_count);
     try std.testing.expect(saw_child_done);
     try std.testing.expect(saw_root_llm);
+}
+
+test "trace emits managed root registered session_id on createRootSession and late registerSession" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var allocs = mem_mod.Allocators.init(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "sessions");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const sessions_abs = try tmp.dir.realPathFileAlloc(io, "sessions", gpa);
+    defer gpa.free(sessions_abs);
+    const trace_path = try std.fs.path.join(gpa, &.{ sessions_abs, "trace.jsonl" });
+    defer gpa.free(trace_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_TRACE_FILE", trace_path);
+    mem_mod.initTraceFromEnv(io, &env_map);
+    defer mem_mod.deinitTrace(io);
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+
+    const managed_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "wrong_stem.wal" });
+    defer gpa.free(managed_wal);
+    _ = try mgr.createRootSession("explicit_root_sid", .{
+        .cwd = ws_abs,
+        .wal_path = managed_wal,
+        .model = "mock-managed",
+    }, &ext, &reg);
+
+    var reg2 = try tools.Registry.init(gpa, false);
+    defer reg2.deinit();
+    const late_sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .shared_resources = &mgr.shared,
+        .model = "mock-late",
+    }, &ext, &reg2);
+    _ = try mgr.registerSession("late_registered_sid", late_sess);
+
+    mem_mod.deinitTrace(io);
+
+    const raw_trace = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(raw_trace);
+
+    var explicit_wal_count: usize = 0;
+    var explicit_l0_count: usize = 0;
+    var wrong_stem_count: usize = 0;
+    var late_wal_count: usize = 0;
+    var late_l0_count: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, raw_trace, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const sid = obj.get("session_id").?.string;
+        const rsid = obj.get("root_session_id").?.string;
+        const ev_type = obj.get("type").?.string;
+
+        if (std.mem.eql(u8, sid, "wrong_stem")) wrong_stem_count += 1;
+        if (std.mem.eql(u8, sid, "explicit_root_sid")) {
+            try std.testing.expectEqualStrings("explicit_root_sid", rsid);
+            if (std.mem.eql(u8, ev_type, "session_wal")) explicit_wal_count += 1;
+            if (std.mem.eql(u8, ev_type, "session_l0")) explicit_l0_count += 1;
+        }
+        if (std.mem.eql(u8, sid, "late_registered_sid")) {
+            try std.testing.expectEqualStrings("late_registered_sid", rsid);
+            if (std.mem.eql(u8, ev_type, "session_wal")) late_wal_count += 1;
+            if (std.mem.eql(u8, ev_type, "session_l0")) late_l0_count += 1;
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), wrong_stem_count);
+    try std.testing.expectEqual(@as(usize, 1), explicit_wal_count);
+    try std.testing.expectEqual(@as(usize, 1), explicit_l0_count);
+    try std.testing.expectEqual(@as(usize, 1), late_wal_count);
+    try std.testing.expectEqual(@as(usize, 1), late_l0_count);
 }
