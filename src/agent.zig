@@ -975,6 +975,10 @@ pub const Session = struct {
     l0_tools_json: []const u8,
     l0_prefix_sha256: [32]u8,
     l0_breakdown: L0PrefixBreakdown = .{},
+    trace_l0_mutex: std.Io.Mutex = .init,
+    trace_l0_emitted_valid: bool = false,
+    trace_l0_emitted_sha256: [32]u8 = @splat(0),
+    trace_l0_emitted_sid: []u8 = &.{},
 
     branch_generation: u32 = 0,
     next_seq: u64 = 1,
@@ -1212,6 +1216,7 @@ pub const Session = struct {
         if (self.owns_pool) deinitPoolRuntime(&self.pool_real);
         if (self.session_cwd.len > 0) l0.free(self.session_cwd);
         if (self.lineage) |lin| freeSessionLineage(l0, lin);
+        if (self.trace_l0_emitted_sid.len > 0) l0.free(self.trace_l0_emitted_sid);
         self.allocs.destroyPinnedArena(self.turn_arena);
         l0.free(self.l0_system_prompt);
         if (self.owned_reg) |r| {
@@ -7144,17 +7149,81 @@ fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
     return seq;
 }
 
+fn traceWriteLineageFields(self: *const Session, w: *std.Io.Writer) !void {
+    const sid = self.sessionId();
+    const parent_sid: []const u8 = if (self.lineage) |lin| lin.parent_session_id else "";
+    const root_sid: []const u8 = if (self.lineage) |lin| lin.root_session_id else sid;
+    const role: []const u8 = if (self.lineage) |lin| lin.role else "root";
+    const depth: u16 = if (self.lineage) |lin| lin.depth else 0;
+    const is_child: bool = self.lineage != null;
+
+    try w.writeAll(",\"session_id\":");
+    try std.json.Stringify.encodeJsonString(sid, .{}, w);
+    try w.writeAll(",\"parent_session_id\":");
+    try std.json.Stringify.encodeJsonString(parent_sid, .{}, w);
+    try w.writeAll(",\"root_session_id\":");
+    try std.json.Stringify.encodeJsonString(root_sid, .{}, w);
+    try w.writeAll(",\"role\":");
+    try std.json.Stringify.encodeJsonString(role, .{}, w);
+    try w.print(",\"depth\":{d},\"is_child\":{s},\"wal_path\":", .{
+        depth,
+        if (is_child) "true" else "false",
+    });
+    try std.json.Stringify.encodeJsonString(self.active_wal_path, .{}, w);
+}
+
+fn traceEmitSessionL0IfNeeded(self: *Session) void {
+    if (!mem_mod.isTraceEnabled()) return;
+    const sid = self.sessionId();
+    {
+        self.trace_l0_mutex.lockUncancelable(self.io);
+        defer self.trace_l0_mutex.unlock(self.io);
+        if (self.trace_l0_emitted_valid and
+            std.mem.eql(u8, &self.trace_l0_emitted_sha256, &self.l0_prefix_sha256) and
+            std.mem.eql(u8, self.trace_l0_emitted_sid, sid))
+        {
+            return;
+        }
+        const l0 = self.allocs.l0;
+        const sid_dup = l0.dupe(u8, sid) catch return;
+        if (self.trace_l0_emitted_sid.len > 0) l0.free(self.trace_l0_emitted_sid);
+        self.trace_l0_emitted_sid = sid_dup;
+        self.trace_l0_emitted_sha256 = self.l0_prefix_sha256;
+        self.trace_l0_emitted_valid = true;
+    }
+
+    const l0 = self.allocs.l0;
+    var aw: std.Io.Writer.Allocating = .init(l0);
+    defer aw.deinit();
+    const w = &aw.writer;
+    const sha_hex = std.fmt.bytesToHex(self.l0_prefix_sha256, .lower);
+    w.print("{{\"type\":\"session_l0\",\"ts_ms\":{d}", .{mem_mod.traceNowMs(self.io)}) catch return;
+    traceWriteLineageFields(self, w) catch return;
+    w.print(",\"l0_sha256\":\"{s}\",\"system_prompt\":", .{sha_hex[0..]}) catch return;
+    std.json.Stringify.encodeJsonString(self.l0_system_prompt, .{}, w) catch return;
+    w.writeAll(",\"tools\":") catch return;
+    if (std.json.parseFromSlice(std.json.Value, l0, self.l0_tools_json, .{})) |parsed| {
+        defer parsed.deinit();
+        std.json.Stringify.value(parsed.value, .{}, w) catch return;
+    } else |_| {
+        w.writeAll("[]") catch return;
+    }
+    w.writeByte('}') catch return;
+    mem_mod.writeTraceJsonLine(self.io, aw.written());
+}
+
 fn traceEmitSessionWal(self: *Session) void {
     if (!mem_mod.isTraceEnabled()) return;
     var aw: std.Io.Writer.Allocating = .init(self.allocs.l0);
     defer aw.deinit();
     const w = &aw.writer;
-    w.print("{{\"type\":\"session_wal\",\"ts_ms\":{d},\"wal_path\":", .{mem_mod.traceNowMs(self.io)}) catch return;
-    std.json.Stringify.encodeJsonString(self.active_wal_path, .{}, w) catch return;
+    w.print("{{\"type\":\"session_wal\",\"ts_ms\":{d}", .{mem_mod.traceNowMs(self.io)}) catch return;
+    traceWriteLineageFields(self, w) catch return;
     w.writeAll(",\"model\":") catch return;
     std.json.Stringify.encodeJsonString(self.cfg.model, .{}, w) catch return;
     w.print(",\"context_window\":{d}}}", .{self.cfg.context_window}) catch return;
     mem_mod.writeTraceJsonLine(self.io, aw.written());
+    traceEmitSessionL0IfNeeded(self);
 }
 
 fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
@@ -7163,6 +7232,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
         .tool_start, .tool_end, .approval_required, .approval_resolved, .attempt_discarded, .cache_regression, .done => {},
         else => return,
     }
+    traceEmitSessionL0IfNeeded(self);
     var aw: std.Io.Writer.Allocating = .init(self.allocs.l0);
     defer aw.deinit();
     const w = &aw.writer;
@@ -7175,7 +7245,6 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             std.json.Stringify.encodeJsonString(ts_ev.name, .{}, w) catch return;
             w.writeAll(",\"args_summary\":") catch return;
             std.json.Stringify.encodeJsonString(ts_ev.args_summary, .{}, w) catch return;
-            w.writeByte('}') catch return;
         },
         .tool_end => |te| {
             w.print("{{\"type\":\"tool_end\",\"ts_ms\":{d},\"seq\":{d},\"call_id\":", .{ ts, seq }) catch return;
@@ -7187,7 +7256,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             w.print(",\"is_error\":{s}", .{if (te.is_error) "true" else "false"}) catch return;
             if (te.duration_ms) |dm| w.print(",\"duration_ms\":{d}", .{dm}) catch return;
             if (te.exit_code) |ec| w.print(",\"exit_code\":{d}", .{ec}) catch return;
-            w.print(",\"output_bytes\":{d},\"output_truncated\":{s}}}", .{
+            w.print(",\"output_bytes\":{d},\"output_truncated\":{s}", .{
                 te.content.len,
                 if (te.output_truncated) "true" else "false",
             }) catch return;
@@ -7197,10 +7266,10 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             std.json.Stringify.encodeJsonString(ar.tool_name, .{}, w) catch return;
             w.writeAll(",\"args_summary\":") catch return;
             std.json.Stringify.encodeJsonString(ar.args_summary, .{}, w) catch return;
-            w.print(",\"is_escalation\":{s}}}", .{if (ar.is_escalation) "true" else "false"}) catch return;
+            w.print(",\"is_escalation\":{s}", .{if (ar.is_escalation) "true" else "false"}) catch return;
         },
         .approval_resolved => |ar| {
-            w.print("{{\"type\":\"approval_resolved\",\"ts_ms\":{d},\"seq\":{d},\"approval_id\":{d},\"decision\":\"{s}\"}}", .{
+            w.print("{{\"type\":\"approval_resolved\",\"ts_ms\":{d},\"seq\":{d},\"approval_id\":{d},\"decision\":\"{s}\"", .{
                 ts,
                 seq,
                 ar.approval_id,
@@ -7208,7 +7277,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             }) catch return;
         },
         .attempt_discarded => |ad| {
-            w.print("{{\"type\":\"attempt_discarded\",\"ts_ms\":{d},\"seq\":{d},\"attempt_id\":{d},\"reason\":\"{s}\"}}", .{
+            w.print("{{\"type\":\"attempt_discarded\",\"ts_ms\":{d},\"seq\":{d},\"attempt_id\":{d},\"reason\":\"{s}\"", .{
                 ts,
                 seq,
                 ad.attempt_id,
@@ -7216,7 +7285,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             }) catch return;
         },
         .cache_regression => {
-            w.print("{{\"type\":\"cache_regression\",\"ts_ms\":{d},\"seq\":{d}}}", .{ ts, seq }) catch return;
+            w.print("{{\"type\":\"cache_regression\",\"ts_ms\":{d},\"seq\":{d}", .{ ts, seq }) catch return;
         },
         .done => |d| {
             w.print("{{\"type\":\"turn_done\",\"ts_ms\":{d},\"seq\":{d},\"turn_id\":{d},\"ok\":{s},\"err_msg\":", .{
@@ -7226,10 +7295,11 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
                 if (d.ok) "true" else "false",
             }) catch return;
             std.json.Stringify.encodeJsonString(d.err_msg, .{}, w) catch return;
-            w.writeByte('}') catch return;
         },
         else => return,
     }
+    traceWriteLineageFields(self, w) catch return;
+    w.writeByte('}') catch return;
     mem_mod.writeTraceJsonLine(self.io, aw.written());
 }
 
@@ -7251,6 +7321,7 @@ fn traceEmitLlmRequest(
     err_msg: []const u8,
 ) void {
     if (!mem_mod.isTraceEnabled()) return;
+    traceEmitSessionL0IfNeeded(self);
     var aw: std.Io.Writer.Allocating = .init(l2);
     const w = &aw.writer;
     const ts = mem_mod.traceNowMs(self.io);
@@ -7258,9 +7329,11 @@ fn traceEmitLlmRequest(
     const effort_str = cfg_snap.reasoning_effort orelse @tagName(cfg_snap.active_effort);
 
     w.print(
-        "{{\"type\":\"llm_request\",\"ts_ms\":{d},\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d},\"ok\":{s},\"err\":",
-        .{ ts, turn_id, step_idx, attempt_id, if (ok) "true" else "false" },
+        "{{\"type\":\"llm_request\",\"ts_ms\":{d},\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d}",
+        .{ ts, turn_id, step_idx, attempt_id },
     ) catch return;
+    traceWriteLineageFields(self, w) catch return;
+    w.print(",\"ok\":{s},\"err\":", .{if (ok) "true" else "false"}) catch return;
     std.json.Stringify.encodeJsonString(err_msg, .{}, w) catch return;
     w.writeAll(",\"model\":") catch return;
     std.json.Stringify.encodeJsonString(cfg_snap.model, .{}, w) catch return;
@@ -7350,6 +7423,45 @@ fn traceEmitLlmRequest(
         count: u32,
         bytes: usize,
         tokens: usize,
+        max_single_bytes: usize,
+        max_single_tokens: usize,
+    };
+    const AggHelper = struct {
+        fn add(
+            list: *std.ArrayList(AggItem),
+            alloc: std.mem.Allocator,
+            category: []const u8,
+            name: []const u8,
+            detail: []const u8,
+            b: usize,
+            tok: usize,
+        ) void {
+            for (list.items) |*it| {
+                if (std.mem.eql(u8, it.category, category) and
+                    std.mem.eql(u8, it.name, name) and
+                    std.mem.eql(u8, it.detail, detail))
+                {
+                    it.bytes += b;
+                    it.tokens += tok;
+                    it.count += 1;
+                    it.max_single_bytes = @max(it.max_single_bytes, b);
+                    it.max_single_tokens = @max(it.max_single_tokens, tok);
+                    return;
+                }
+            }
+            if (list.items.len < 64) {
+                list.append(alloc, .{
+                    .category = category,
+                    .name = name,
+                    .detail = detail,
+                    .count = 1,
+                    .bytes = b,
+                    .tokens = tok,
+                    .max_single_bytes = b,
+                    .max_single_tokens = tok,
+                }) catch {};
+            }
+        }
     };
     var agg: std.ArrayList(AggItem) = .empty;
     {
@@ -7363,36 +7475,12 @@ fn traceEmitLlmRequest(
                 .user => {
                     user_bytes += b;
                     const label = l2.print("第 {d} 轮", .{entry.turn_id}) catch "对话";
-                    var found = false;
-                    for (agg.items) |*it| {
-                        if (std.mem.eql(u8, it.category, "conversation") and std.mem.eql(u8, it.name, label)) {
-                            it.bytes += b;
-                            it.tokens += tok;
-                            it.count += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found and agg.items.len < 64) {
-                        agg.append(l2, .{ .category = "conversation", .name = label, .detail = "用户/助手对话", .count = 1, .bytes = b, .tokens = tok }) catch {};
-                    }
+                    AggHelper.add(&agg, l2, "conversation", label, "用户/助手对话", b, tok);
                 },
                 .assistant => {
                     asst_bytes += b;
                     const label = l2.print("第 {d} 轮", .{entry.turn_id}) catch "对话";
-                    var found = false;
-                    for (agg.items) |*it| {
-                        if (std.mem.eql(u8, it.category, "conversation") and std.mem.eql(u8, it.name, label)) {
-                            it.bytes += b;
-                            it.tokens += tok;
-                            it.count += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found and agg.items.len < 64) {
-                        agg.append(l2, .{ .category = "conversation", .name = label, .detail = "用户/助手对话", .count = 1, .bytes = b, .tokens = tok }) catch {};
-                    }
+                    AggHelper.add(&agg, l2, "conversation", label, "用户/助手对话", b, tok);
                 },
                 .tool_result => {
                     tool_res_bytes += b;
@@ -7405,19 +7493,7 @@ fn traceEmitLlmRequest(
                     else
                         "tool";
                     const detail = if (is_file) entry.tool_args_summary else "result";
-                    var found = false;
-                    for (agg.items) |*it| {
-                        if (std.mem.eql(u8, it.category, cat) and std.mem.eql(u8, it.name, name) and std.mem.eql(u8, it.detail, detail)) {
-                            it.bytes += b;
-                            it.tokens += tok;
-                            it.count += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found and agg.items.len < 64) {
-                        agg.append(l2, .{ .category = cat, .name = name, .detail = detail, .count = 1, .bytes = b, .tokens = tok }) catch {};
-                    }
+                    AggHelper.add(&agg, l2, cat, name, detail, b, tok);
                 },
                 .system_note => {
                     sys_note_bytes += b;
@@ -7438,7 +7514,13 @@ fn traceEmitLlmRequest(
         std.json.Stringify.encodeJsonString(it.name, .{}, w) catch return;
         w.writeAll(",\"detail\":") catch return;
         std.json.Stringify.encodeJsonString(it.detail, .{}, w) catch return;
-        w.print(",\"count\":{d},\"bytes\":{d},\"tokens\":{d}}}", .{ it.count, it.bytes, it.tokens }) catch return;
+        w.print(",\"count\":{d},\"bytes\":{d},\"tokens\":{d},\"max_single_bytes\":{d},\"max_single_tokens\":{d}}}", .{
+            it.count,
+            it.bytes,
+            it.tokens,
+            it.max_single_bytes,
+            it.max_single_tokens,
+        }) catch return;
     }
     w.writeAll("]}}\n") catch return;
     const written = aw.written();
@@ -26447,4 +26529,195 @@ test "exhaustive 0..N FailingAllocator: Session.spawn(.worktree), prepareWorktre
             child_s.allocs = &allocs_s;
         }
     }
+}
+
+test "trace emits lineage fields, deduplicated session_l0, and AggItem max_single metrics" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "sessions");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const sessions_abs = try tmp.dir.realPathFileAlloc(io, "sessions", gpa);
+    defer gpa.free(sessions_abs);
+    const trace_path = try std.fs.path.join(gpa, &.{ sessions_abs, "trace.jsonl" });
+    defer gpa.free(trace_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_TRACE_FILE", trace_path);
+    mem_mod.initTraceFromEnv(io, &env_map);
+    defer mem_mod.deinitTrace(io);
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const root_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "s_root.wal" });
+    defer gpa.free(root_wal);
+    const root_wal2 = try std.fs.path.join(gpa, &.{ sessions_abs, "s_root_2.wal" });
+    defer gpa.free(root_wal2);
+    const child_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "sub_1_abcd.wal" });
+    defer gpa.free(child_wal);
+
+    const root_sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .wal_path = root_wal,
+        .sessions_dir = sessions_abs,
+        .model = "mock-root-model",
+    }, &ext, &reg);
+    defer root_sess.deinit();
+
+    var child_reg = try tools.Registry.init(gpa, true);
+    defer child_reg.deinit();
+    const child_sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .wal_path = child_wal,
+        .model = "mock-child-model",
+        .lineage = .{
+            .session_id = "sub_1_abcd",
+            .parent_session_id = "s_root",
+            .root_session_id = "s_root",
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &child_reg);
+    defer child_sess.deinit();
+
+    // Emit multiple trace events and LLM requests on root & child
+    traceEmitEvent(root_sess, 1, .{ .tool_start = .{
+        .call_id = "call_1",
+        .name = "bash",
+        .args_summary = "echo hi",
+    } });
+    traceEmitEvent(child_sess, 2, .{ .done = .{
+        .turn_id = 1,
+        .ok = true,
+        .err_msg = "",
+    } });
+
+    // Append 3 tool_result history entries for bash (100B, 8000B, 200B) to verify max_single_*
+    {
+        root_sess.history_mutex.lockUncancelable(io);
+        defer root_sess.history_mutex.unlock(io);
+        const sizes = [_]usize{ 100, 8000, 200 };
+        for (sizes, 0..) |sz, idx| {
+            const body = try gpa.alloc(u8, sz);
+            @memset(body, 'a');
+            try root_sess.history.append(gpa, .{
+                .turn_id = 1,
+                .step_idx = @intCast(idx),
+                .kind = .tool_result,
+                .role = try gpa.dupe(u8, "tool"),
+                .content = body,
+                .tool_name = try gpa.dupe(u8, "bash"),
+                .tool_args_summary = try gpa.dupe(u8, "echo"),
+                .est_tokens = sz / 4,
+            });
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const root_snap = try snapshotRuntimeConfig(root_sess, l2);
+    const child_snap = try snapshotRuntimeConfig(child_sess, l2);
+
+    traceEmitLlmRequest(root_sess, l2, 1, 0, 1, root_snap, null, true, "");
+    traceEmitLlmRequest(root_sess, l2, 1, 1, 2, root_snap, null, true, "");
+    traceEmitLlmRequest(child_sess, l2, 1, 0, 1, child_snap, null, true, "");
+
+    // Switching WAL changes session_id -> session_l0 should emit once for new session_id
+    {
+        var w2 = try store.WalWriter.open(io, root_wal2);
+        defer w2.deinit(io);
+        _ = try w2.appendBatchFsync(io, gpa, &.{.{
+            .seq = 0,
+            .branch_generation = 0,
+            .kind = .session_meta,
+            .turn_id = 0,
+            .step_idx = 0,
+            .attempt_id = 0,
+            .call_id = "",
+            .payload_json = "{}",
+        }});
+    }
+    try root_sess.switchToWal(root_wal2);
+    traceEmitLlmRequest(root_sess, l2, 1, 0, 3, root_snap, null, true, "");
+
+    mem_mod.deinitTrace(io);
+
+    const raw_trace = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(raw_trace);
+
+    var l0_root_count: usize = 0;
+    var l0_root2_count: usize = 0;
+    var l0_child_count: usize = 0;
+    var saw_child_done = false;
+    var saw_root_llm = false;
+    var lines = std.mem.splitScalar(u8, raw_trace, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+
+        // Every trace event must include all lineage fields + wal_path
+        const sid = obj.get("session_id").?.string;
+        const psid = obj.get("parent_session_id").?.string;
+        const rsid = obj.get("root_session_id").?.string;
+        const role = obj.get("role").?.string;
+        const depth = obj.get("depth").?.integer;
+        const is_child = obj.get("is_child").?.bool;
+        _ = obj.get("wal_path").?.string;
+
+        if (std.mem.eql(u8, sid, "sub_1_abcd")) {
+            try std.testing.expectEqualStrings("s_root", psid);
+            try std.testing.expectEqualStrings("s_root", rsid);
+            try std.testing.expectEqualStrings("explore", role);
+            try std.testing.expectEqual(@as(i64, 1), depth);
+            try std.testing.expect(is_child);
+        } else {
+            try std.testing.expectEqualStrings("", psid);
+            try std.testing.expectEqualStrings(sid, rsid);
+            try std.testing.expectEqualStrings("root", role);
+            try std.testing.expectEqual(@as(i64, 0), depth);
+            try std.testing.expect(!is_child);
+        }
+
+        const ev_type = obj.get("type").?.string;
+        if (std.mem.eql(u8, ev_type, "session_l0")) {
+            const sha = obj.get("l0_sha256").?.string;
+            try std.testing.expectEqual(@as(usize, 64), sha.len);
+            try std.testing.expect(obj.get("system_prompt").?.string.len > 0);
+            try std.testing.expect(obj.get("tools").?.array.items.len > 0);
+            if (std.mem.eql(u8, sid, "s_root")) l0_root_count += 1;
+            if (std.mem.eql(u8, sid, "s_root_2")) l0_root2_count += 1;
+            if (std.mem.eql(u8, sid, "sub_1_abcd")) l0_child_count += 1;
+        } else if (std.mem.eql(u8, ev_type, "turn_done") and std.mem.eql(u8, sid, "sub_1_abcd")) {
+            saw_child_done = true;
+        } else if (std.mem.eql(u8, ev_type, "llm_request") and std.mem.eql(u8, sid, "s_root")) {
+            saw_root_llm = true;
+            const hs = obj.get("history_summary").?.object;
+            const items = hs.get("items").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), items.len);
+            const item = items[0].object;
+            try std.testing.expectEqualStrings("bash", item.get("name").?.string);
+            try std.testing.expectEqual(@as(i64, 3), item.get("count").?.integer);
+            try std.testing.expectEqual(@as(i64, 8300), item.get("bytes").?.integer);
+            try std.testing.expectEqual(@as(i64, 2075), item.get("tokens").?.integer);
+            try std.testing.expectEqual(@as(i64, 8000), item.get("max_single_bytes").?.integer);
+            try std.testing.expectEqual(@as(i64, 2000), item.get("max_single_tokens").?.integer);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), l0_root_count);
+    try std.testing.expectEqual(@as(usize, 1), l0_root2_count);
+    try std.testing.expectEqual(@as(usize, 1), l0_child_count);
+    try std.testing.expect(saw_child_done);
+    try std.testing.expect(saw_root_llm);
 }
