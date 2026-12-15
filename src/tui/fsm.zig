@@ -397,7 +397,17 @@ fn stepAsync(s: State, e: Event) Out {
             n.phase = .idle;
             n.overlay = .none;
             n.typed = false;
-            if (e == .sse_done_err) n.retry = true;
+            if (e == .sse_done_err) {
+                n.retry = true;
+                // The paused queue is handed back to the composer (unless a queued item is being edited).
+                if (s.queue > 0 and s.qf != .edit) {
+                    n.queue = 0;
+                    n.qf = .none;
+                    n.composer = .text;
+                    n.dismissed = false;
+                    n.hist = true;
+                }
+            }
             // A finished turn lets the queue resume unless it was paused by an interrupt or error.
             const paused = e == .sse_done_err or s.phase == .interrupting;
             if (!paused and s.queue > 0 and !(s.layout == .focus and s.qf != .none)) {
@@ -2574,39 +2584,39 @@ pub fn label(s: State) Label {
     };
 }
 
-/// Bytes the terminal sends for an event (Python-escaped), or null for environment events.
+/// Bytes the terminal sends for an event, as the body of a JSON string (JSON escapes), or null for environment events.
 pub fn keyBytes(e: Event) ?[]const u8 {
     return switch (e) {
-        .esc => "\\x1b",
+        .esc => "\\u001b",
         .enter => "\\r",
-        .alt_enter => "\\x1b\\r",
+        .alt_enter => "\\u001b\\r",
         .tab => "\\t",
-        .shift_tab => "\\x1b[Z",
-        .up => "\\x1b[A",
-        .down => "\\x1b[B",
-        .right => "\\x1b[C",
-        .left => "\\x1b[D",
-        .backspace => "\\x7f",
-        .page_up => "\\x1b[5~",
-        .page_down => "\\x1b[6~",
-        .ctrl_c => "\\x03",
-        .ctrl_p => "\\x10",
-        .ctrl_b => "\\x02",
-        .ctrl_o => "\\x0f",
-        .ctrl_t => "\\x14",
-        .ctrl_q => "\\x11",
-        .ctrl_d => "\\x04",
-        .ctrl_s => "\\x13",
-        .ctrl_z => "\\x1a",
-        .ctrl_r => "\\x12",
-        .ctrl_g => "\\x07",
-        .ctrl_y => "\\x19",
-        .ctrl_l => "\\x0c",
-        .ctrl_v => "\\x16",
-        .alt_up => "\\x1b[1;3A",
-        .alt_down => "\\x1b[1;3B",
-        .alt_e => "\\x1be",
-        .alt_i => "\\x1bi",
+        .shift_tab => "\\u001b[Z",
+        .up => "\\u001b[A",
+        .down => "\\u001b[B",
+        .right => "\\u001b[C",
+        .left => "\\u001b[D",
+        .backspace => "\\u007f",
+        .page_up => "\\u001b[5~",
+        .page_down => "\\u001b[6~",
+        .ctrl_c => "\\u0003",
+        .ctrl_p => "\\u0010",
+        .ctrl_b => "\\u0002",
+        .ctrl_o => "\\u000f",
+        .ctrl_t => "\\u0014",
+        .ctrl_q => "\\u0011",
+        .ctrl_d => "\\u0004",
+        .ctrl_s => "\\u0013",
+        .ctrl_z => "\\u001a",
+        .ctrl_r => "\\u0012",
+        .ctrl_g => "\\u0007",
+        .ctrl_y => "\\u0019",
+        .ctrl_l => "\\u000c",
+        .ctrl_v => "\\u0016",
+        .alt_up => "\\u001b[1;3A",
+        .alt_down => "\\u001b[1;3B",
+        .alt_e => "\\u001be",
+        .alt_i => "\\u001bi",
         .space => " ",
         .ch_slash => "/",
         .ch_at => "@",
@@ -2626,7 +2636,7 @@ pub fn keyBytes(e: Event) ?[]const u8 {
         .ch_2 => "2",
         .ch_3 => "3",
         .ch_6 => "6",
-        .paste => "\\x1b[200~pasted text\\x1b[201~",
+        .paste => "\\u001b[200~pasted text\\u001b[201~",
         .cmd_config => "/config\\r",
         .cmd_model => "/model\\r",
         .cmd_provider => "/provider\\r",

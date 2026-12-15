@@ -2577,6 +2577,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok) {
                     state.queue_auto_paused = true;
+                    // Nothing resumes a paused queue, so hand follow-ups back to the user (as Esc does)
+                    // instead of stranding them invisibly in an idle session.
+                    if (!state.editing_queue) try returnQueuedFollowUps(l0, state);
                 }
                 if (outcome == .failed and epoch_matches and state.historyLen() > 0) {
                     state.clearRetry(l0);
@@ -2605,6 +2608,16 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             }
         }
     }
+}
+
+/// Moves every queued follow-up into the composer draft. `owned_transfer`: the queue releases its texts.
+fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
+    defer l0.free(joined);
+    try comp.appendDraftBlock(&state.composer, l0, joined);
+    state.cursor = state.composer.items.len;
+    state.history_idx = null;
+    state.setNotice("turn failed · queued follow-ups returned to composer");
 }
 
 /// Reads the optional additive `tool_end` fields (`duration_ms`, `exit_code`, `output_total_lines`,
