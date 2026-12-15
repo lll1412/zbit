@@ -2385,16 +2385,14 @@ fn replaySessionTreeFromParent(
                         t.parent_has_subagent_report = true;
                         const cgen: u32 = if (obj.get("child_generation")) |gv| if (gv == .integer and gv.integer >= 0) @intCast(gv.integer) else 0 else 0;
                         const ctid: u64 = if (obj.get("child_turn_id")) |tv| if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0 else 0;
-                        if ((op_match or call_match) and !t.parent_is_background_receipt) {
-                            t.parent_has_fg_report = true;
-                            try t.consumed_turns.append(alloc, .{
-                                .child_generation = cgen,
-                                .child_turn_id = ctid,
-                            });
-                        } else if (rec.call_id.len > 0 or !isZeroHostOpId(rec.host_op_id)) {
+                        var paired_wait = false;
+                        if (rec.call_id.len > 0 or !isZeroHostOpId(rec.host_op_id)) {
                             for (t.wait_calls.items) |*wc| {
-                                if (!wc.paired and dispatchIdentityMatches(0, wc.call_id, wc.host_op_id, 0, rec.call_id, rec.host_op_id)) {
+                                if (!wc.paired and !isZeroHostOpId(wc.host_op_id) and !isZeroHostOpId(rec.host_op_id) and
+                                    std.mem.eql(u8, &wc.host_op_id, &rec.host_op_id))
+                                {
                                     wc.paired = true;
+                                    paired_wait = true;
                                     try t.consumed_turns.append(alloc, .{
                                         .child_generation = cgen,
                                         .child_turn_id = ctid,
@@ -2402,6 +2400,31 @@ fn replaySessionTreeFromParent(
                                     break;
                                 }
                             }
+                            if (!paired_wait and rec.call_id.len > 0) {
+                                const allow_call_wait_pair = t.parent_is_background_receipt or
+                                    t.parent_has_fg_report or
+                                    !std.mem.eql(u8, t.call_id, rec.call_id);
+                                if (allow_call_wait_pair) {
+                                    for (t.wait_calls.items) |*wc| {
+                                        if (!wc.paired and wc.call_id.len > 0 and std.mem.eql(u8, wc.call_id, rec.call_id)) {
+                                            wc.paired = true;
+                                            paired_wait = true;
+                                            try t.consumed_turns.append(alloc, .{
+                                                .child_generation = cgen,
+                                                .child_turn_id = ctid,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!paired_wait and (op_match or call_match) and !t.parent_is_background_receipt and !t.parent_has_fg_report) {
+                            t.parent_has_fg_report = true;
+                            try t.consumed_turns.append(alloc, .{
+                                .child_generation = cgen,
+                                .child_turn_id = ctid,
+                            });
                         }
                         break;
                     }
@@ -4715,4 +4738,46 @@ test "D-2: durable host_op_id disambiguates reused call_ids and lossless JSON Pa
     ref.truncated_inline = true;
     ref.blob_id = null;
     try std.testing.expectError(error.PayloadTruncated, readPayloadExactFromRef(io, gpa, &bs, &ref));
+
+    // Foreground child reused via send_input: wait_agent subagent_report carries spawn host_op_id;
+    // it MUST pair the wait call so unconsumed turn 3 is not dropped during recovery.
+    const fg_sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "fg_reuse_sessions" });
+    defer gpa.free(fg_sdir);
+    try std.Io.Dir.cwd().createDirPath(io, fg_sdir);
+    const fg_pwal = try std.fs.path.join(gpa, &.{ fg_sdir, "s_fg_reuse.wal" });
+    defer gpa.free(fg_pwal);
+    const fg_cwal = try formatChildWalPath(gpa, fg_sdir, "child_fg_reuse");
+    defer gpa.free(fg_cwal);
+    const op_spawn = "cccccccccccccccccccccccccccccccc".*;
+    {
+        var cw = try WalWriter.openExclusive(io, fg_cwal);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .payload_json = "{\"is_child\":true,\"host_op_id\":\"cccccccccccccccccccccccccccccccc\",\"lineage\":{\"session_id\":\"child_fg_reuse\",\"parent_session_id\":\"s_fg_reuse\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"t1\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"t2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .payload_json = "{\"status\":\"completed\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 3, .payload_json = "{\"prompt\":\"t3\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 3, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+    {
+        var pw = try WalWriter.openExclusive(io, fg_pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn fg\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_fg_1", .host_op_id = op_spawn, .payload_json = "{\"child_id\":\"child_fg_reuse\",\"mode\":\"foreground\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 1, .step_idx = 0, .call_id = "call_fg_1", .host_op_id = op_spawn, .payload_json = "{\"child_id\":\"child_fg_reuse\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "call_fg_1", .host_op_id = op_spawn, .payload_json = "{\"read_only\":false,\"name\":\"task\",\"is_error\":false}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_report, .turn_id = 1, .step_idx = 0, .call_id = "call_fg_1", .host_op_id = op_spawn, .payload_json = "{\"child_id\":\"child_fg_reuse\",\"child_generation\":0,\"child_turn_id\":1}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 2, .step_idx = 0, .call_id = "call_wait_2", .payload_json = "{\"read_only\":true,\"name\":\"wait_agent\",\"content\":\"{\\\"child_session_id\\\":\\\"child_fg_reuse\\\"}\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_report, .turn_id = 2, .step_idx = 0, .call_id = "call_wait_2", .host_op_id = op_spawn, .payload_json = "{\"child_id\":\"child_fg_reuse\",\"child_generation\":0,\"child_turn_id\":2}" },
+        });
+    }
+    var fg_tree = try WalReader.init(fg_pwal).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = false });
+    defer fg_tree.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), fg_tree.children.len);
+    try std.testing.expectEqual(@as(usize, 1), fg_tree.children[0].unconsumed_bg_completions.len);
+    try std.testing.expectEqual(@as(u64, 3), fg_tree.children[0].unconsumed_bg_completions[0].child_turn_id);
 }
