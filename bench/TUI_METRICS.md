@@ -1,97 +1,80 @@
 
 
-## Optimization 2 — Fast Markdown ingest, SIMD inline/link scanning, ASCII span wrapping & arena pre-sizing
+## Optimization 3 — Stack-only intra-line diff LCS, common-suffix trimming & pooled hunk spans
 
 ### Root causes
-1. **Cold-frame layout of large Markdown turns (`27.05 ms` on 1 MiB / 41,661 lines)**:
-   - `parseInlineRecursive` stepped character-by-character testing 10 delimiter branches and `utf8ByteSequenceLength`
-     even across long plain runs with none of `\\` `` ` `` `[` `*` `_` `~`.
-   - `enrichSpansWithAutoLinksCached` allocated a new `ArrayList(InlineSpan)` on every prose/heading/list/table line
-     and ran `stripLineColSuffix` + 21 linear `endsWith` extension checks (`hasPathLikeExt`) on *every English word*
-     even when the word contained neither `/` nor `.`.
-   - `wrapSpansToWidth` ran `utf8ByteSequenceLength` + `utf8Decode` + `codepointDisplayWidth` per ASCII byte and
-     allocated two growing `ArrayList`s even for single-row printable-ASCII spans.
-   - `stable_rows` and `visual_rows` grew by doubling inside bump-pointer `ArenaAllocator`s (`15 -> 4` L0 slab
-     allocations on a 1 MiB turn).
-2. **1000-turn `resize` heap churn (`1,583,222 B` / frame at 80x24, `1152.8 µs`)**:
-   - `p_rows: ArrayList(VisualRow)` grew by power-of-two doubling (`8..2048` = 4,088 slots) inside `prefix_arena`,
-     pushing arena usage past its `1 MiB` `retain_with_limit` cap so every resize freed and re-allocated 1.58 MB on
-     `l0`, and each of the 996 folded turns performed 4 intermediate arena formatting allocations.
-3. **Markdown ingest (`3.10 ms`, `28,273` allocs on 1 MiB)**:
-   - `feedRaw` unconditionally allocated/freed a `sanitizeTerminalText` copy even on clean printable chunks and
-     appended to `line_buf` one byte at a time before `commitLine` copied out of `line_buf`.
+Laying out a 26,000-line unified/split diff (`1,000` hunks × 10 removed + 10 added + 6 context lines) took
+`8.40 ms` / `8.10 ms`, `23,022` arena allocations, and `10.95 MB` / `7.67 MB`:
+- `layoutRows` started `rows: ArrayList(Row)` empty, doubling 15 times (`~5 MB` of dead intermediate arrays in `arena`).
+- `intraSpans` dynamically allocated `ta`, `tb`, `dp`, `ma`, `mb`, `sa_tmp`, `sb_tmp` inside a nested `scratch_arena`
+  and invoked `memcmp` across the full `(n + 1) × (m + 1)` matrix even across identical token suffixes and 1–7 byte
+  punctuation/identifier tokens.
+- Every hunk allocated `dspans` and `aspans` pointer slices on `arena`, formatted `hunkHeader` via `Writer.Allocating`,
+  and performed up to 20 separate `arena.dupe(Span, ...)` calls per hunk.
 
 ### Change
-- `src/tui/markdown.zig`:
-  - `feedRaw`: zero-alloc passthrough on already-clean chunks (`isCleanTerminalChunk`) + slice-based newline scan
-    committing complete lines directly via `commitLineSlice` without copying through `line_buf`.
-  - `parseInlineMarkdown` / `parseInlineRecursive`: single-span fast path when no `\\` `` ` `` `[` `*` `_` `~`
-    bytes exist, and `indexOfAnyPos` fast-forward across plain runs (with a 3-byte non-ASCII tail guard so behavior
-    is identical even on malformed UTF-8).
-  - `wrapSpansToWidth`: exact 2-alloc single-row fast path for printable-ASCII spans fitting within `max_cols`, plus
-    a tight inner loop for printable-ASCII runs (`0x20..0x7E`, width 1).
-  - `isCodeKeyword`: dispatch on `word.len` (`2..8`) instead of 24 sequential string comparisons.
-- `src/tui/layout.zig`:
-  - `enrichSpansWithAutoLinksCached` / `detectLinksInTextCached` / `hasPathLikeExt`: zero-alloc lazy passthrough when
-    no span contains `/` or `.`, skip words without `/` or `.`, and dispatch `hasPathLikeExt` on `lastIndexOfScalar('.')`
-    + extension length (`2..5`).
-  - Pre-size `p_rows`, `p_focus`, `rc.stable_rows`, and `visual_rows` inside their arenas, and format folded-turn
-    details in stack buffers.
+- Pre-size `rows` in `layoutRows` using the hunk line count upper bound (bounded by `opts.max_rows + 2` when capped).
+- Remove `scratch_arena` completely: `intraSpansStack` tokenizes into `[max_intra_tokens]Span` stack buffers (short-circuiting
+  immediately past `256` tokens), trims the exact common token suffix (mathematically identical to the right-to-left
+  greedy diagonal backtrack), encodes `<=7`-byte tokens inline into a single `u64` key (and `>=8`-byte tokens as a
+  63-bit Wyhash with bit 63 set), and runs LCS DP in a stack `[4609]u16` buffer zeroing only row 0 and column 0.
+- Pool each change block's output `Span`s on the stack (`[512]Span`) into a single `arena.dupe` per hunk, keep
+  `dspans`/`aspans` on the stack for blocks up to 64 rows, and format `hunkHeader` via `arena.print`.
+- Verify bit-for-bit `Span` equality against a reference full-matrix LCS DP across 400 randomized cases (ASCII,
+  repeated tokens, `>=8`-byte identifiers, CJK, emoji, and `>256`-token overflow lines).
 
-### Before → After (Opt 1 → Opt 2, median of 5 ReleaseFast runs)
+### Before → After (Opt 2 → Opt 3, median of 5 ReleaseFast runs)
 
-- **1 MiB Markdown cold frame (48,076 rows)**: **`27.05 → 10.58 ms` at 80 cols (2.56× faster; 2.65× vs baseline `28.00 ms`, now well inside the 16.7 ms 60 fps frame budget)** and **`24.48 → 10.25 ms` at 200 cols (2.39× faster)**; cold L0 slab allocs **`15 → 4`**.
-- **256 KiB Markdown cold frame (12,062 rows)**: **`5.70 → 2.48 ms`** (80 cols, **2.30× faster**) and **`5.56 → 2.38 ms`** (200 cols, **2.34× faster**).
-- **1 MiB Markdown ingest**: **`3.10 → 2.51 ms`** (-19 %; **-34 %** vs baseline `3.80 ms`), allocs `28,273 → 27,246`.
-- **1000-turn `resize` (80x24)**: **`1152.8 → 863.4 µs` (-25 %)**, heap allocs/frame **`1 → 0`**, heap bytes/frame **`1,583,222 B → 0 B`** (every scenario in the 36-case matrix now runs with **0 heap allocations per frame**).
-- **1000-turn cold first frame**: **`1.29 → 0.95 ms`** (80x24) and **`1.06 → 0.77 ms`** (120x40).
-- **Visual fidelity**: `tui_screen_diff.py` 18/18 real-PTY views across `80x24`, `120x40`, `50x18` `IDENTICAL`.
+- **26k-line `diff_unified`**: **`8.40 → 3.91 ms` (2.15× faster)**, allocations **`23,022 → 2,000` (11.5× fewer)**,
+  arena bytes **`10,952,765 → 3,579,185 B` (3.06× smaller)**.
+- **26k-line `diff_split`**: **`8.10 → 3.82 ms` (2.12× faster)**, allocations **`23,022 → 2,000` (11.5× fewer)**,
+  arena bytes **`7,666,781 → 3,579,185 B` (2.14× smaller)**.
 
 | scenario | turns | size | wall p50 µs before → after | cpu p50 µs | heap allocs/frame | heap B/frame | term B p50 | cold ms |
 | :-- | --: | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
-| idle | 10 | 80x24 | 20.7 → 21.3 | 20.6 → 21.1 | 0 → 0 | 0 → 0 | 0 → 0 | 0.12 → 0.13 |
-| typing | 10 | 80x24 | 21.5 → 22.2 | 21.4 → 22.1 | 0 → 0 | 0 → 0 | 51 → 51 | 0.08 → 0.08 |
-| scroll | 10 | 80x24 | 22.0 → 22.2 | 21.9 → 22.1 | 0 → 0 | 0 → 0 | 0 → 0 | 0.06 → 0.08 |
-| stream | 10 | 80x24 | 29.4 → 29.4 | 29.2 → 29.3 | 0 → 0 | 0 → 0 | 1671 → 1671 | 0.07 → 0.07 |
-| resize | 10 | 80x24 | 47.5 → 44.7 | 47.4 → 44.5 | 0 → 0 | 0 → 0 | 3008 → 3008 | 0.06 → 0.06 |
-| stream_big_turn | 10 | 80x24 | 34.1 → 34.3 | 33.9 → 34.2 | 0 → 0 | 0 → 0 | 1714 → 1714 | 0.05 → 0.06 |
-| idle | 10 | 120x40 | 48.9 → 47.9 | 48.8 → 47.8 | 0 → 0 | 0 → 0 | 0 → 0 | 0.11 → 0.10 |
-| typing | 10 | 120x40 | 49.8 → 48.8 | 49.6 → 48.6 | 0 → 0 | 0 → 0 | 51 → 51 | 0.11 → 0.11 |
-| scroll | 10 | 120x40 | 49.1 → 48.3 | 49.0 → 48.2 | 0 → 0 | 0 → 0 | 0 → 0 | 0.10 → 0.10 |
-| stream | 10 | 120x40 | 67.9 → 68.8 | 67.7 → 68.6 | 0 → 0 | 0 → 0 | 4044 → 4044 | 0.12 → 0.11 |
-| resize | 10 | 120x40 | 81.9 → 82.6 | 81.8 → 82.4 | 0 → 0 | 0 → 0 | 6828 → 6828 | 0.10 → 0.11 |
-| stream_big_turn | 10 | 120x40 | 73.1 → 73.9 | 73.0 → 73.8 | 0 → 0 | 0 → 0 | 4080 → 4080 | 0.10 → 0.11 |
-| idle | 100 | 80x24 | 21.6 → 21.3 | 21.5 → 21.1 | 0 → 0 | 0 → 0 | 0 → 0 | 0.18 → 0.14 |
-| typing | 100 | 80x24 | 22.3 → 22.1 | 22.1 → 22.0 | 0 → 0 | 0 → 0 | 51 → 51 | 0.16 → 0.14 |
-| scroll | 100 | 80x24 | 32.5 → 33.2 | 32.3 → 33.1 | 0 → 0 | 0 → 0 | 1601 → 1601 | 0.17 → 0.15 |
-| stream | 100 | 80x24 | 29.6 → 29.6 | 29.5 → 29.5 | 0 → 0 | 0 → 0 | 1671 → 1671 | 0.16 → 0.14 |
-| resize | 100 | 80x24 | 138.5 → 118.0 | 138.4 → 117.9 | 0 → 0 | 0 → 0 | 3008 → 3008 | 0.17 → 0.14 |
-| stream_big_turn | 100 | 80x24 | 34.0 → 34.6 | 33.8 → 34.5 | 0 → 0 | 0 → 0 | 1714 → 1714 | 0.15 → 0.13 |
-| idle | 100 | 120x40 | 48.9 → 48.0 | 48.7 → 47.9 | 0 → 0 | 0 → 0 | 0 → 0 | 0.18 → 0.16 |
-| typing | 100 | 120x40 | 50.0 → 48.9 | 49.8 → 48.8 | 0 → 0 | 0 → 0 | 51 → 51 | 0.18 → 0.16 |
-| scroll | 100 | 120x40 | 72.9 → 74.2 | 72.8 → 74.0 | 0 → 0 | 0 → 0 | 3210 → 3210 | 0.18 → 0.18 |
-| stream | 100 | 120x40 | 68.0 → 69.1 | 67.9 → 68.9 | 0 → 0 | 0 → 0 | 4051 → 4051 | 0.18 → 0.18 |
-| resize | 100 | 120x40 | 81.5 → 95.9 | 81.4 → 95.7 | 0 → 0 | 0 → 0 | 6828 → 6828 | 0.18 → 0.18 |
-| stream_big_turn | 100 | 120x40 | 73.0 → 75.9 | 72.8 → 75.7 | 0 → 0 | 0 → 0 | 4080 → 4080 | 0.18 → 0.18 |
-| idle | 1000 | 80x24 | 21.6 → 21.4 | 21.5 → 21.3 | 0 → 0 | 0 → 0 | 0 → 0 | 1.29 → 0.98 |
-| typing | 1000 | 80x24 | 22.4 → 22.7 | 22.3 → 22.6 | 0 → 0 | 0 → 0 | 51 → 51 | 1.27 → 0.95 |
-| scroll | 1000 | 80x24 | 32.5 → 33.4 | 32.4 → 33.3 | 0 → 0 | 0 → 0 | 1601 → 1601 | 1.26 → 0.95 |
-| stream | 1000 | 80x24 | 29.5 → 29.8 | 29.4 → 29.6 | 0 → 0 | 0 → 0 | 1671 → 1671 | 1.27 → 0.95 |
-| resize | 1000 | 80x24 | 1152.8 → 863.4 | 1152.6 → 863.2 | 1 → 0 | 1583222 → 0 | 3008 → 3008 | 1.32 → 0.95 |
-| stream_big_turn | 1000 | 80x24 | 34.2 → 34.7 | 34.1 → 34.5 | 0 → 0 | 0 → 0 | 1714 → 1714 | 1.28 → 0.96 |
-| idle | 1000 | 120x40 | 49.1 → 48.6 | 49.0 → 48.5 | 0 → 0 | 0 → 0 | 0 → 0 | 1.06 → 0.77 |
-| typing | 1000 | 120x40 | 50.2 → 49.4 | 50.0 → 49.2 | 0 → 0 | 0 → 0 | 51 → 51 | 1.07 → 0.89 |
-| scroll | 1000 | 120x40 | 73.4 → 75.3 | 73.3 → 75.2 | 0 → 0 | 0 → 0 | 3244 → 3244 | 1.09 → 0.78 |
-| stream | 1000 | 120x40 | 67.8 → 69.7 | 67.7 → 69.5 | 0 → 0 | 0 → 0 | 4051 → 4051 | 1.11 → 0.83 |
-| resize | 1000 | 120x40 | 82.5 → 84.3 | 82.4 → 84.1 | 0 → 0 | 0 → 0 | 6828 → 6828 | 1.11 → 0.75 |
-| stream_big_turn | 1000 | 120x40 | 72.8 → 76.9 | 72.7 → 76.7 | 0 → 0 | 0 → 0 | 4080 → 4080 | 1.13 → 0.73 |
+| idle | 10 | 80x24 | 21.3 → 21.0 | 21.1 → 20.9 | 0 → 0 | 0 → 0 | 0 → 0 | 0.13 → 0.10 |
+| typing | 10 | 80x24 | 22.2 → 22.0 | 22.1 → 21.9 | 0 → 0 | 0 → 0 | 51 → 51 | 0.08 → 0.07 |
+| scroll | 10 | 80x24 | 22.2 → 21.7 | 22.1 → 21.6 | 0 → 0 | 0 → 0 | 0 → 0 | 0.08 → 0.05 |
+| stream | 10 | 80x24 | 29.4 → 28.8 | 29.3 → 28.7 | 0 → 0 | 0 → 0 | 1671 → 1671 | 0.07 → 0.06 |
+| resize | 10 | 80x24 | 44.7 → 43.9 | 44.5 → 43.8 | 0 → 0 | 0 → 0 | 3008 → 3008 | 0.06 → 0.05 |
+| stream_big_turn | 10 | 80x24 | 34.3 → 33.6 | 34.2 → 33.5 | 0 → 0 | 0 → 0 | 1714 → 1714 | 0.06 → 0.05 |
+| idle | 10 | 120x40 | 47.9 → 48.1 | 47.8 → 47.9 | 0 → 0 | 0 → 0 | 0 → 0 | 0.10 → 0.10 |
+| typing | 10 | 120x40 | 48.8 → 49.0 | 48.6 → 48.8 | 0 → 0 | 0 → 0 | 51 → 51 | 0.11 → 0.10 |
+| scroll | 10 | 120x40 | 48.3 → 48.3 | 48.2 → 48.1 | 0 → 0 | 0 → 0 | 0 → 0 | 0.10 → 0.10 |
+| stream | 10 | 120x40 | 68.8 → 66.8 | 68.6 → 66.6 | 0 → 0 | 0 → 0 | 4044 → 4044 | 0.11 → 0.10 |
+| resize | 10 | 120x40 | 82.6 → 81.1 | 82.4 → 81.0 | 0 → 0 | 0 → 0 | 6828 → 6828 | 0.11 → 0.09 |
+| stream_big_turn | 10 | 120x40 | 73.9 → 72.2 | 73.8 → 72.0 | 0 → 0 | 0 → 0 | 4080 → 4080 | 0.11 → 0.09 |
+| idle | 100 | 80x24 | 21.3 → 21.5 | 21.1 → 21.4 | 0 → 0 | 0 → 0 | 0 → 0 | 0.14 → 0.13 |
+| typing | 100 | 80x24 | 22.1 → 22.5 | 22.0 → 22.3 | 0 → 0 | 0 → 0 | 51 → 51 | 0.14 → 0.13 |
+| scroll | 100 | 80x24 | 33.2 → 32.4 | 33.1 → 32.3 | 0 → 0 | 0 → 0 | 1601 → 1601 | 0.15 → 0.13 |
+| stream | 100 | 80x24 | 29.6 → 28.8 | 29.5 → 28.7 | 0 → 0 | 0 → 0 | 1671 → 1671 | 0.14 → 0.13 |
+| resize | 100 | 80x24 | 118.0 → 115.7 | 117.9 → 115.5 | 0 → 0 | 0 → 0 | 3008 → 3008 | 0.14 → 0.13 |
+| stream_big_turn | 100 | 80x24 | 34.6 → 33.5 | 34.5 → 33.3 | 0 → 0 | 0 → 0 | 1714 → 1714 | 0.13 → 0.12 |
+| idle | 100 | 120x40 | 48.0 → 47.9 | 47.9 → 47.8 | 0 → 0 | 0 → 0 | 0 → 0 | 0.16 → 0.15 |
+| typing | 100 | 120x40 | 48.9 → 48.4 | 48.8 → 48.2 | 0 → 0 | 0 → 0 | 51 → 51 | 0.16 → 0.15 |
+| scroll | 100 | 120x40 | 74.2 → 72.4 | 74.0 → 72.2 | 0 → 0 | 0 → 0 | 3210 → 3210 | 0.18 → 0.15 |
+| stream | 100 | 120x40 | 69.1 → 66.7 | 68.9 → 66.6 | 0 → 0 | 0 → 0 | 4051 → 4051 | 0.18 → 0.15 |
+| resize | 100 | 120x40 | 95.9 → 81.2 | 95.7 → 81.1 | 0 → 0 | 0 → 0 | 6828 → 6828 | 0.18 → 0.15 |
+| stream_big_turn | 100 | 120x40 | 75.9 → 72.2 | 75.7 → 72.0 | 0 → 0 | 0 → 0 | 4080 → 4080 | 0.18 → 0.15 |
+| idle | 1000 | 80x24 | 21.4 → 21.7 | 21.3 → 21.6 | 0 → 0 | 0 → 0 | 0 → 0 | 0.98 → 0.96 |
+| typing | 1000 | 80x24 | 22.7 → 22.2 | 22.6 → 22.1 | 0 → 0 | 0 → 0 | 51 → 51 | 0.95 → 0.93 |
+| scroll | 1000 | 80x24 | 33.4 → 32.5 | 33.3 → 32.4 | 0 → 0 | 0 → 0 | 1601 → 1601 | 0.95 → 0.92 |
+| stream | 1000 | 80x24 | 29.8 → 29.2 | 29.6 → 29.0 | 0 → 0 | 0 → 0 | 1671 → 1671 | 0.95 → 0.93 |
+| resize | 1000 | 80x24 | 863.4 → 836.0 | 863.2 → 835.8 | 0 → 0 | 0 → 0 | 3008 → 3008 | 0.95 → 0.92 |
+| stream_big_turn | 1000 | 80x24 | 34.7 → 33.4 | 34.5 → 33.3 | 0 → 0 | 0 → 0 | 1714 → 1714 | 0.96 → 0.92 |
+| idle | 1000 | 120x40 | 48.6 → 47.5 | 48.5 → 47.3 | 0 → 0 | 0 → 0 | 0 → 0 | 0.77 → 0.70 |
+| typing | 1000 | 120x40 | 49.4 → 48.4 | 49.2 → 48.2 | 0 → 0 | 0 → 0 | 51 → 51 | 0.89 → 0.71 |
+| scroll | 1000 | 120x40 | 75.3 → 72.5 | 75.2 → 72.3 | 0 → 0 | 0 → 0 | 3244 → 3244 | 0.78 → 0.70 |
+| stream | 1000 | 120x40 | 69.7 → 66.6 | 69.5 → 66.4 | 0 → 0 | 0 → 0 | 4051 → 4051 | 0.83 → 0.72 |
+| resize | 1000 | 120x40 | 84.3 → 81.2 | 84.1 → 81.1 | 0 → 0 | 0 → 0 | 6828 → 6828 | 0.75 → 0.69 |
+| stream_big_turn | 1000 | 120x40 | 76.9 → 71.7 | 76.7 → 71.5 | 0 → 0 | 0 → 0 | 4080 → 4080 | 0.73 → 0.68 |
 
 | huge workload | cols | build ms before → after | cold frame ms before → after | hot µs before → after |
 | :-- | --: | :-- | :-- | :-- |
-| markdown 256 KiB | 80 | 0.70 → 0.59 | 5.70 → 2.48 | 35.1 → 35.2 |
-| markdown 256 KiB | 200 | 0.68 → 0.58 | 5.56 → 2.38 | 72.6 → 72.6 |
-| markdown 1024 KiB | 80 | 3.10 → 2.51 | 27.05 → 10.58 | 37.7 → 38.2 |
-| markdown 1024 KiB | 200 | 3.16 → 2.57 | 24.48 → 10.25 | 74.9 → 74.1 |
-| diff_unified 1530 KiB | - | 8.34 → 8.40 | 0.00 → 0.00 | 0.0 → 0.0 |
-| diff_split 1530 KiB | - | 7.99 → 8.10 | 0.00 → 0.00 | 0.0 → 0.0 |
+| markdown 256 KiB | 80 | 0.59 → 0.53 | 2.48 → 2.29 | 35.2 → 34.4 |
+| markdown 256 KiB | 200 | 0.58 → 0.52 | 2.38 → 2.21 | 72.6 → 70.5 |
+| markdown 1024 KiB | 80 | 2.51 → 2.30 | 10.58 → 10.18 | 38.2 → 36.2 |
+| markdown 1024 KiB | 200 | 2.57 → 2.15 | 10.25 → 9.20 | 74.1 → 73.2 |
+| diff_unified 1530 KiB | - | 8.40 → 3.91 | 0.00 → 0.00 | 0.0 → 0.0 |
+| diff_split 1530 KiB | - | 8.10 → 3.82 | 0.00 → 0.00 | 0.0 → 0.0 |
 
