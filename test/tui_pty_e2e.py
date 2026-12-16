@@ -264,7 +264,7 @@ def check_model_picker(ws: Path, env: dict[str, str], port: int, mock: MockOpenA
         # Left/right on the model row uses the full discovered list, including
         # providers sharing a model ID. Failed checks must keep the old pair.
         p.write(b"\x10")
-        see("▸ Model")
+        see("› Model")
         p.write(b"\x1b[D")
         p.wait_for(lambda s: "one/shared" in s.row_text(11), desc="previous provider/model")
         assert json.loads(config.read_text())["provider"] == "one"
@@ -412,13 +412,13 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             assert session.screen.row_text(row).strip() == "─" * 76
         session.write(b"\x10")
         wait("设置")
-        session.wait_for(lambda s: "▸ 模型" in s.row_text(11), desc="active settings row")
+        session.wait_for(lambda s: "› 模型" in s.row_text(11), desc="active settings row")
         def check_settings_geometry():
             # The transcript beside the overlay can contain double-width glyphs.
             # Inspect terminal cells, not indices in the resulting Unicode string.
             grid = session.screen.grid
             assert "".join(grid[9][23:27]) == "设置"
-            assert "".join(grid[11][21:27]) == "▸ 模型"
+            assert "".join(grid[11][21:27]) == "› 模型"
             assert grid[8][19:101] == grid[23][19:101] == [" "] * 82
 
         check_settings_geometry()
@@ -435,7 +435,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
         requests_before = len(mock.focus_requests)
         for query in ("/Ctrl+P 6", "/宽度"):
             session.write(query.encode() + b"\r")
-            wait("▸ 时间线宽度")
+            wait("› 时间线宽度")
             if query == "/宽度":
                 snapshot("timeline-width")
             session.write(b"\x1b[C")
@@ -461,10 +461,10 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
         all_refs = wait("@keep.private")
         for name in ("blocked.private", ".gitignore", "assets/never send.txt", "assets/hidden.png"):
             assert name not in all_refs
-        assert "▸ @" not in all_refs
+        assert "▸ @" not in all_refs and not re.search(r"› @\S", all_refs)
         session.write(b"daily")
         wait("@assets/report daily.md")
-        assert "▸ @assets/report daily.md" not in session.screen.full_text()
+        assert all(mark + " @assets/report daily.md" not in session.screen.full_text() for mark in ("›", "▸"))
         session.write(b"\r")
         wait('@"assets/report daily.md"')
         assert not mock.focus_requests
@@ -480,7 +480,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
         indent = lambda needle: next(row.index(needle) for row in lines if needle in row)
         assert indent("• inner") - indent("1. Outer") == 3
         session.write(b"\x10")
-        wait("▸ 模型")
+        wait("› 模型")
         check_settings_geometry()
         snapshot("chat-settings")
         session.write(esc)
@@ -502,8 +502,8 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                 # Real input, a transient notice, overlays and Esc must all
                 # preserve the editor rules, model row and telemetry columns.
                 identity = session.screen.row_text(30)
-                speed_col = session.screen.grid[31].index("»")
-                for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "▸ 模型"),
+                speed_col = session.screen.grid[31].index("↯")
+                for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "› 模型"),
                                     (b"\x1b[B" * 4, "Enter 预览"), (b"\x1b[B", "Enter 布局"),
                                     (b"\r", "时间线宽度"), (esc, "Enter 布局"),
                                     (esc, "END_1"), (b"/", "── 命令"), (esc, "END_1"),
@@ -511,7 +511,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                     session.write(keys)
                     wait(label)
                     assert session.screen.row_text(30) == identity
-                    assert session.screen.grid[31].index("»") == speed_col
+                    assert session.screen.grid[31].index("↯") == speed_col
                     assert session.screen.row_text(27) == session.screen.row_text(29) == "─" * width
                 session.write(clear)
                 session.drain(.1)
@@ -550,7 +550,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             session.write(esc)
             session.wait_for(lambda s: s.full_text() == draft, desc="image preview restoration")
         session.write(b"\x7f")
-        session.wait_for(lambda s: "❯ @assets" not in s.full_text())
+        session.wait_for(lambda s: "› @assets" not in s.full_text())
         assert images(send(b"removed")) == []
         for ref in ("@blocked.private", '@"assets/never send.txt"', "@assets/hidden.png"):
             count = len(mock.focus_requests)
@@ -565,14 +565,14 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             wait(reason)
             assert len(mock.focus_requests) == count
             session.write(b"\x12")
-            wait(f"❯ @assets/{name}")
+            wait(f"› @assets/{name}")
             session.write(clear)
             session.drain(.06)
         session.write(b"\x16")
-        wait("❯ @paste-")
+        wait("› @paste-")
         assert images(send(b"clipboard")) == [png]
         session.write(b"\x1b[200~assets/other image.png\x1b[201~")
-        wait('❯ @"assets/other image.png"')
+        wait('› @"assets/other image.png"')
         assert images(send(b"plus @assets/chart.png inspect")) == [png, png, png]
         (assets / "chart.png").unlink()
         (assets / "other image.png").unlink()
@@ -691,7 +691,7 @@ def check_apple_terminal(root: Path, env: dict[str, str], port: int, mock: MockO
                 session.write(b"/theme\r")
                 session.wait_for(lambda s: "设置 / 主题" in s.full_text(), desc="open theme preview")
                 session.write(arrows)
-                session.wait_for(lambda s: any("▸" in line and label in line for line in s.full_text().splitlines()),
+                session.wait_for(lambda s: any("›" in line and label in line for line in s.full_text().splitlines()),
                                  desc=f"preview {label}")
 
             def dismiss(key: bytes) -> None:
@@ -788,12 +788,12 @@ def main() -> int:
                               timeout=8, desc="default composer")
                 assert "MODEL & CONTEXT" not in dock.screen.full_text()
                 assert "Ctrl+P" in dock.screen.row_text(entry_row+4)
-                assert "»" not in dock.screen.full_text()
-                assert dock.screen.row_text(entry_row).index("❯") == dock.screen.row_text(entry_row - 1).index("─") == entry_col - 2
+                assert "↯" not in dock.screen.full_text()
+                assert dock.screen.row_text(entry_row).index("›") == dock.screen.row_text(entry_row - 1).index("─") == entry_col - 2
                 # Both completion lists grow above the centered card. Its model, path
                 # and editable line stay in their original cells even for a single result.
                 def home_query(screen, query):
-                    return (screen.row_text(entry_row).startswith(" " * (entry_col - 2) + "❯ " + query)
+                    return (screen.row_text(entry_row).startswith(" " * (entry_col - 2) + "› " + query)
                             and "mock-qwen4" in screen.row_text(entry_row + 2)
                             and "Ctrl+P" in screen.row_text(entry_row + 4))
 
@@ -811,7 +811,7 @@ def main() -> int:
                         for w, h in [(40, 12), (152, 40), (63, 20)] * 6 + [(width, height)]:
                             fcntl.ioctl(dock.master, termios.TIOCSWINSZ, struct.pack("HHHH", h, w, w * 8, h * 20))
                         row, col = height // 2 + 1, (width - 76) // 2
-                        dock.wait_for(lambda s: s.row_text(row).startswith(" " * col + "❯ 中文abc")
+                        dock.wait_for(lambda s: s.row_text(row).startswith(" " * col + "› 中文abc")
                                       and "mock-qwen4" in s.row_text(row + 2), desc="last resize settles")
                         dock.drain(.08)
                         raw = dock.screen.raw_bytes[start:]
@@ -822,6 +822,10 @@ def main() -> int:
                     dock.write(b"\x01\x0b")
                     dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), desc="clear resized draft")
 
+                def unmarked_commands(screen):
+                    return all(mark + " /" not in screen.row_text(i)
+                               for i in range(entry_row - 11, entry_row - 2) for mark in ("›", "▸"))
+
                 dock.write(b"/")
                 dock.wait_for(lambda s: home_query(s, "/") and "命令" in s.row_text(entry_row-12), timeout=4, desc="command search")
                 first_page = ("config", "context", "help", "jobs", "mcp", "model", "new", "permissions", "provider")
@@ -829,9 +833,9 @@ def main() -> int:
                     assert ("/" + name) in dock.screen.row_text(entry_row - 11 + i), dock.screen.full_text()
                 assert "输入命令" not in dock.screen.full_text()
                 dock.write(b"\x1b[A")
-                dock.wait_for(lambda s: "/timeline" in s.row_text(entry_row - 3) and "▸ /" not in s.full_text(), timeout=4, desc="wrap to last command")
+                dock.wait_for(lambda s: "/timeline" in s.row_text(entry_row - 3) and unmarked_commands(s), timeout=4, desc="wrap to last command")
                 dock.write(b"\x1b[B")
-                dock.wait_for(lambda s: "/config" in s.row_text(entry_row - 11) and "▸ /" not in s.full_text(), timeout=4, desc="wrap to first command")
+                dock.wait_for(lambda s: "/config" in s.row_text(entry_row - 11) and unmarked_commands(s), timeout=4, desc="wrap to first command")
                 dock.write("缓存".encode())
                 dock.wait_for(lambda s: "1/1" in s.row_text(entry_row-4) and home_query(s, "/缓存") and "/context" in s.row_text(entry_row-3),
                               timeout=4, desc="search by purpose")
@@ -883,15 +887,15 @@ def main() -> int:
                 assert not any(t in dock.screen.full_text() for t in ("1 config", "base_url", "API 密钥", "5 帮助"))
                 assert all(t in dock.screen.full_text() for t in ("思考强度", "主题", "时间线", "上下文压缩", "外观与动效"))
                 dock.write(b"\x1b[B" * 3 + next_option)
-                dock.wait_for(lambda s: "▸ 上下文压缩" in s.row_text(top+6) and "手动" in s.row_text(top+6)
+                dock.wait_for(lambda s: "› 上下文压缩" in s.row_text(top+6) and "手动" in s.row_text(top+6)
                               and "已保存" in s.full_text(), desc="manual compaction")
                 dock.write(b"\r")
                 dock.wait_for(
-                    lambda s: "▸ 手动" in s.full_text() and "/compact" in s.full_text() and "▸ 上下文压缩" not in s.full_text(),
+                    lambda s: "› 手动" in s.full_text() and "/compact" in s.full_text() and "› 上下文压缩" not in s.full_text(),
                     desc="manual hint",
                 )
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text() and "▸ 手动" not in s.full_text(), desc="return to compaction")
+                dock.wait_for(lambda s: "› 上下文压缩" in s.full_text() and "› 手动" not in s.full_text(), desc="return to compaction")
                 dock.write(previous_option)
                 dock.wait_for(lambda s: "自动" in s.row_text(top+6) and "已保存" in s.full_text(), desc="automatic compaction")
                 page_x, page_y = left + 6, top + 6
@@ -899,9 +903,9 @@ def main() -> int:
                 dock.wait_for(lambda s: anchored(s) and "+ 添加服务商" in s.full_text(),timeout=4,desc="click provider")
                 assert "test-key" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text() and "+ 添加服务商" not in s.full_text(),timeout=4,desc="return to provider")
+                dock.wait_for(lambda s: anchored(s) and "› 模型服务" in s.full_text() and "+ 添加服务商" not in s.full_text(),timeout=4,desc="return to provider")
                 dock.write(b"\x1b[A" * 3)
-                dock.wait_for(lambda s: anchored(s) and "▸ 自动追踪" in s.full_text(), timeout=4, desc="wrap to permissions")
+                dock.wait_for(lambda s: anchored(s) and "› 自动追踪" in s.full_text(), timeout=4, desc="wrap to permissions")
                 assert "命令沙箱" in dock.screen.full_text() and "操作审批" in dock.screen.full_text()
                 # Each safety row switches in place and persists both directions.
                 for label, before, after, path, value, restored in (
@@ -912,12 +916,12 @@ def main() -> int:
                 ):
                     if label != "自动追踪":
                         dock.write(b"\x1b[A")
-                    dock.wait_for(lambda s: "▸ " + label in s.full_text(), desc=label)
-                    row = next(i for i in range(rows) if "▸ " + label in dock.screen.row_text(i))
+                    dock.wait_for(lambda s: "› " + label in s.full_text(), desc=label)
+                    row = next(i for i in range(rows) if "› " + label in dock.screen.row_text(i))
                     for key, expected, persisted in ((next_option, after, value), (previous_option, before, restored)):
                         dock.write(key)
                         dock.wait_for(lambda s: anchored(s) and "已保存" in s.full_text()
-                                      and all(part in s.row_text(row) for part in ("▸ " + label, "‹  ›", expected)),
+                                      and all(part in s.row_text(row) for part in ("› " + label, "‹  ›", expected)),
                                       desc="inline change " + label + " " + expected)
                         saved = json.loads((cfg_dir / "config.json").read_text())
                         for part in path:
@@ -925,21 +929,21 @@ def main() -> int:
                         assert saved == persisted, (path, saved, persisted)
                 dock.write(b"\x1b[B\r")
                 dock.wait_for(
-                    lambda s: "无法隔离时拒绝执行" in s.full_text() and "▸ 命令沙箱" not in s.full_text(),
+                    lambda s: "无法隔离时拒绝执行" in s.full_text() and "› 命令沙箱" not in s.full_text(),
                     desc="sandbox explanations",
                 )
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text() and "无法隔离时拒绝执行" not in s.full_text(),desc="cancel sandbox options")
+                dock.wait_for(lambda s: "› 命令沙箱" in s.full_text() and "无法隔离时拒绝执行" not in s.full_text(),desc="cancel sandbox options")
                 dock.write(b"\x1b[B")
                 dock.write(b"\x1b[A" * 6)
-                dock.wait_for(lambda s: anchored(s) and "▸ 生成时发送" in s.full_text(), timeout=4, desc="behavior on same page")
+                dock.wait_for(lambda s: anchored(s) and "› 生成时发送" in s.full_text(), timeout=4, desc="behavior on same page")
                 dock.write(b"a")
-                dock.wait_for(lambda s: "平滑输出" in s.full_text() and "▸ 主题" in s.full_text(),
+                dock.wait_for(lambda s: "平滑输出" in s.full_text() and "› 主题" in s.full_text(),
                               timeout=4, desc="appearance group")
                 assert "明暗模式" not in dock.screen.full_text()
                 # Theme, preview, cancellation and the caret all follow one palette.
                 def selected_theme(s, value):
-                    return (anchored(s) and "▸ 主题" in s.row_text(top + 8)
+                    return (anchored(s) and "› 主题" in s.row_text(top + 8)
                             and "‹  ›" in s.row_text(top + 8) and value in s.row_text(top + 8)
                             and "平滑输出" in s.full_text() and "←→ 切换" in s.row_text(top + 14))
                 assert selected_theme(dock.screen, "深色")
@@ -996,7 +1000,7 @@ def main() -> int:
                 dock.wait_for(lambda s: anchored(s) and "Settings" in s.row_text(top + 1) and
                               "English" in s.full_text() and "Saved" in s.full_text(),
                               timeout=4, desc="live English settings")
-                assert anchored(dock.screen) and "»" not in dock.screen.row_text(rows-1)
+                assert anchored(dock.screen) and "↯" not in dock.screen.row_text(rows-1)
                 assert "中文" not in dock.screen.full_text()
                 dock.write(previous_option)
                 dock.wait_for(lambda s: "界面语言" in s.full_text() and "简体中文" in s.full_text()
@@ -1009,9 +1013,9 @@ def main() -> int:
                 dock.wait_for(lambda s: "zig build test" in s.full_text() and "+ expect(n == 3)" in s.full_text(),
                               timeout=4, desc="expanded timeline preview")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 时间线" in s.full_text() and "+ expect(n == 3)" not in s.full_text(),timeout=4,desc="return to config")
+                dock.wait_for(lambda s: "› 时间线" in s.full_text() and "+ expect(n == 3)" not in s.full_text(),timeout=4,desc="return to config")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "▸ 时间线" not in s.full_text(),timeout=4,desc="return to input")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "› 时间线" not in s.full_text(),timeout=4,desc="return to input")
                 dock.close_and_assert_clean()
                 assert original_cursor in dock.screen.raw_bytes
                 assert b"\x1b]112" not in dock.screen.raw_bytes.split(original_cursor)[-1]
@@ -1043,12 +1047,12 @@ def main() -> int:
                     session.write(b"\x1b[B" + next_option)
                     session.wait_for(lambda s: "简体中文" in s.full_text() and "已保存" in s.full_text(),timeout=4,desc="persist Chinese")
                     session.write(b"\x1b")
-                    session.wait_for(lambda s: "保留这个 draft" in s.full_text() and "▸ 界面语言" not in s.full_text(),timeout=4,desc="restore draft")
+                    session.wait_for(lambda s: "保留这个 draft" in s.full_text() and "› 界面语言" not in s.full_text(),timeout=4,desc="restore draft")
                     session.write(b"\x01\x0b")
                     session.drain(.15)
                 else:
                     session.write(b"\x10a" + b"\x1b[B" * 5)
-                    session.wait_for(lambda s: "▸ 输入光标" in s.full_text() and any("代码块行号" in line and "关闭" in line for line in s.full_text().splitlines()),
+                    session.wait_for(lambda s: "› 输入光标" in s.full_text() and any("代码块行号" in line and "关闭" in line for line in s.full_text().splitlines()),
                                      timeout=4, desc="line number preference after restart")
                     assert b"\x1b[4 q" in session.screen.raw_bytes and "下划线" in session.screen.full_text()
                     session.write(b"\x1b[B" + previous_option)
@@ -1165,7 +1169,7 @@ def main() -> int:
                 lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text()
                 and "▾ ◇ Thought" in s.full_text()
                 and "secret thought line 1" in s.full_text()
-                and "▾ ⌘ bash" in s.full_text()
+                and "▾ $ bash" in s.full_text()
                 and "│   │   L1" in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O expands grouped activity & nested children with continuous rails",
@@ -1182,7 +1186,7 @@ def main() -> int:
             grp_row = next(r for r in range(24) if "▸ Used 2 Thought, Shell" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{grp_row + 1}M\x1b[<0;6;{grp_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text() and "▸ ◇ Thought" in s.full_text() and "▸ ⌘ bash" in s.full_text(),
+                lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text() and "▸ ◇ Thought" in s.full_text() and "▸ $ bash" in s.full_text(),
                 timeout=5.0,
                 desc="Click expands group revealing child Thinking & bash headers",
             )
@@ -1203,16 +1207,16 @@ def main() -> int:
                 desc="Second click collapses ◇ Thought symmetrically",
             )
 
-            tool_row = next(r for r in range(24) if "▸ ⌘ bash" in pty_sess.screen.row_text(r))
+            tool_row = next(r for r in range(24) if "▸ $ bash" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ⌘ bash" in s.full_text() and "│   │   L1" in s.full_text() and "╰   ╰   L5" in s.full_text(),
+                lambda s: "▾ $ bash" in s.full_text() and "│   │   L1" in s.full_text() and "╰   ╰   L5" in s.full_text(),
                 timeout=5.0,
                 desc="Click expands tool output inside group with continuous outer+inner rails",
             )
             pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ ⌘ bash" in s.full_text() and "│   │   L1" not in s.full_text(),
+                lambda s: "▸ $ bash" in s.full_text() and "│   │   L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Second click collapses tool output symmetrically",
             )

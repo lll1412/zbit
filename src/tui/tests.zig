@@ -1045,7 +1045,7 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "╭ ▾ Used 2 Thought, Shell")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◇ Thought · 1.4s · 31 tok")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "secret thought 1")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ⌘ bash git status")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ $ bash git status")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L1")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
     try std.testing.expect(!h.state.details_expanded);
@@ -1059,7 +1059,7 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     syncViewSubModes(&h.state, .normal);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thought · 1.4s · 31 tok")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "╭ ▾ ⌘ bash git status")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "╭ ▾ $ bash git status")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L1")) != null);
 
     // 3. verbose (everything) preset: all thinking + header duration/tok + all 5 tool lines separated & expanded
@@ -1449,9 +1449,9 @@ test "tui.view presets collapse semantic categories, separate, and expand cleanl
     syncViewSubModes(&h.state, .normal);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thought · 1.1s · 15 tok")) != null);
-    const read_row_n = (try findRowContaining(gpa, &h.vx.screen, "▤ read")).?;
+    const read_row_n = (try findRowContaining(gpa, &h.vx.screen, "→ read")).?;
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, read_row_n, "0.0s")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "⌘ job")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "& job")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "boom")) != null);
 
     // 3. verbose (everything): shows thinking body and all separate tool outputs
@@ -1522,7 +1522,7 @@ test "VisualRowCache hits on scroll/phase updates and invalidates on empty-outpu
     try h.state.md.appendToolEndWithId(gpa, "c_empty", "read", false, "");
     try h.render();
     try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▤ read")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "→ read")) != null);
 
     // Ctrl+T invalidates cache
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
@@ -1638,7 +1638,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "inner thought body"));
 
-    // 3. Single left click on `▸ ▤ read src/tui.zig` inside group expands tool output in 1 click; second click collapses
+    // 3. Single left click on `▸ → read src/tui.zig` inside group expands tool output in 1 click; second click collapses
     const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read src/tui.zig")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 6,
@@ -1655,7 +1655,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .type = .release,
     });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ▤ read src/tui.zig")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ → read src/tui.zig")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "line one content")) != null);
 
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
@@ -1673,7 +1673,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .type = .release,
     });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ▤ read src/tui.zig")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ → read src/tui.zig")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "line one content"));
 
     // Collapse group back cleanly
@@ -1861,7 +1861,7 @@ test "bottom-docked ask_user_question panel covers composer and supports multi-s
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch });
     }
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✎ Other: [TLS|]")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "› Other: [TLS|]")) != null);
 
     const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
     defer dev_null.close(io);
@@ -2240,7 +2240,7 @@ test "expanded long tool/thinking block renders clickable bottom collapse footer
     });
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "R1"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ⌘ bash seq 1 8")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ $ bash seq 1 8")) != null);
 }
 
 test "attempt_discarded rolls back partial stream text cleanly and guardrail panel renders steer labels" {
@@ -3368,7 +3368,7 @@ test "tool row shows exit, duration; shell output keeps the last 10 lines and En
     try h.state.md.feedText(gpa, "ok\n");
     syncViewSubModes(&h.state, .verbose);
     try h.render();
-    const tool_r = (try findRowContaining(gpa, &h.vx.screen, "▾ ⌘ bash make test")).?;
+    const tool_r = (try findRowContaining(gpa, &h.vx.screen, "▾ $ bash make test")).?;
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "exit 0")) != null);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "1.2s")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L05"));
@@ -3406,10 +3406,10 @@ test "block focus: Alt+Down enters, Enter/Space toggle, Esc and printable keys l
     try h.render();
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ▤ read")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ → read")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ' ' });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ▤ read")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ → read")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expect(h.state.focus_key == null);
 
@@ -3435,14 +3435,14 @@ test "edit tool shows inline diff with +A −R; todo display lists items; cancel
     try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"x1\",\"name\":\"bash\",\"args_summary\":\"sleep 9\",\"is_error\":true,\"content\":\"[cancelled] interrupted\"}}");
     syncViewSubModes(&h.state, .verbose);
     try h.render();
-    const edit_r = (try findRowContaining(gpa, &h.vx.screen, "✎ edit src/a.zig")).?;
+    const edit_r = (try findRowContaining(gpa, &h.vx.screen, "± edit src/a.zig")).?;
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, edit_r, "+1")) != null);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, edit_r, "−1")) != null);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, edit_r, "0.0s")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "new_line")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "old_line")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "☑ first item")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◐ second item")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✓ first item")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "● second item")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "⊘ bash sleep 9")) != null);
 }
 
@@ -3796,7 +3796,7 @@ test "Warm Obsidian transcript: user Turn #N badge, state-tinted tool cards, sem
     try std.testing.expectEqual(tokens.accent, badge_cell.style.fg);
 
     // 2. Flat running tool row visible directly, zero Activity prefix and zero loud [Ctrl+O] pill
-    const run_tool_row = (try findRowContaining(gpa, &h.vx.screen, "✚ write new.zig")).?;
+    const run_tool_row = (try findRowContaining(gpa, &h.vx.screen, "← write new.zig")).?;
     try std.testing.expect(run_tool_row > 0);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "[Ctrl+O]"));
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Activity"));
@@ -3833,10 +3833,10 @@ test "Warm Obsidian transcript: user Turn #N badge, state-tinted tool cards, sem
     syncViewSubModes(&h.state, .normal);
     h.state.shimmer_phase = 3;
     try h.render();
-    const err_tool = (try findRowContaining(gpa, &h.vx.screen, "⌕ grep main")).?;
+    const err_tool = (try findRowContaining(gpa, &h.vx.screen, "* grep main")).?;
     try std.testing.expectEqual(tokens.bg_err_soft, (try findCellAtText(gpa, &h.vx.screen, err_tool, "grep")).?.style.bg);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, err_tool, "exit 2")) != null);
-    const run_tool = (try findRowContaining(gpa, &h.vx.screen, "⠸ ✚ write new.zig")).?;
+    const run_tool = (try findRowContaining(gpa, &h.vx.screen, "⠸ ← write new.zig")).?;
     try std.testing.expectEqual(tokens.bg_card, (try findCellAtText(gpa, &h.vx.screen, run_tool, "write")).?.style.bg);
 }
 
@@ -3934,12 +3934,12 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     try h.render();
 
     const run_prompt = h.vx.screen.readCell(1, 21).?;
-    try std.testing.expectEqualStrings(render.BRAILLE_SPINNER_FRAMES[4], run_prompt.char.grapheme);
+    try std.testing.expectEqualStrings(md_mod.braille_spinner_frames[4], run_prompt.char.grapheme);
     try std.testing.expectEqual(tokens.accent, run_prompt.style.fg);
 
     const status_row = try extractRowText(gpa, &h.vx.screen, 23);
     defer gpa.free(status_row);
-    try std.testing.expect(std.mem.indexOf(u8, status_row, render.BRAILLE_SPINNER_FRAMES[4]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, md_mod.braille_spinner_frames[4]) != null);
     try std.testing.expect(std.mem.indexOf(u8, status_row, "[ASK]") != null);
     try std.testing.expect(std.mem.indexOf(u8, status_row, "▓░░░ 24%") != null);
     try std.testing.expect(std.mem.indexOf(u8, status_row, "cache 98%") != null);
@@ -3960,7 +3960,7 @@ test "renderComposerCard & renderStatusBar degrade cleanly with zero overlap at 
 
     const status_row = try extractRowText(gpa, &h.vx.screen, 23);
     defer gpa.free(status_row);
-    try std.testing.expect(std.mem.indexOf(u8, status_row, render.BRAILLE_SPINNER_FRAMES[0]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, md_mod.braille_spinner_frames[0]) != null);
     try std.testing.expect(std.mem.indexOf(u8, status_row, "24%") != null);
     try std.testing.expect(utf8DisplayWidth(std.mem.trimEnd(u8, status_row, " ")) <= 40);
 }
@@ -4094,19 +4094,19 @@ test "flat tool row transitions smoothly from live spinner to collapsed tool che
     try h.state.md.appendUserMessage(gpa, "run checks");
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"ls -la\"}}");
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "⌘ bash ls -la")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "$ bash ls -la")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Activity"));
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "ran 1 cmd"));
 
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"ls -la\",\"is_error\":false,\"content\":\"ok\"}}");
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ⌘ bash ls -la")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ $ bash ls -la")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "ran 1 cmd"));
 
     try h.state.md.feedText(gpa, "All clean.\n");
     h.state.is_running = false;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ⌘ bash ls -la")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ $ bash ls -la")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Activity"));
 }
 
@@ -4254,7 +4254,7 @@ test "thinking and tool fold blocks render continuous thin tree rail with bg_car
     try std.testing.expectEqual(tokens.bg_surface, think_bot.style.bg);
 
     // Expanded Tool block: header on bg_card with thin ╭; outputs recessed on bg_surface with continuous │ -> ╰ at col 0 (= 2) and text at col 4 (= 6)
-    const exp_tool_hdr = (try findRowContaining(gpa, &h.vx.screen, "▾ ⌘ bash echo ok")).?;
+    const exp_tool_hdr = (try findRowContaining(gpa, &h.vx.screen, "▾ $ bash echo ok")).?;
     const tool_top = h.vx.screen.readCell(2, exp_tool_hdr).?;
     try std.testing.expectEqualStrings("╭", tool_top.char.grapheme);
     try std.testing.expectEqual(tokens.border_focus, tool_top.style.fg);

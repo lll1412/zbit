@@ -113,7 +113,7 @@ def _title(label: str) -> Callable[[str], bool]:
 REVIEW = _full_rec(_all(_has(r"Diff · \S"), _has(r"←→ Change")))
 
 # `aa01287` subagent session tree switcher (`/agents`) & `/reconcile` (list + confirm).
-AGENTS_MODAL = _full_rec(_has(r"◈ Agents(?: ·|\s)"))
+AGENTS_MODAL = _full_rec(_has(r"^[│ ]*Agents · Session Tree"))
 RECONCILE = _full_rec(
     _all(
         _has(r"Review unresolved calls|1/\d+\s+\S"),
@@ -220,8 +220,8 @@ F_PICK_PROVIDERS = _focus_card_rec(_all(F_PROVIDERS_TITLE, _not(_has(r"Test & re
 # ───────────────────────────── provider setup wizard (both layouts) ─────────────────────────────
 
 _FIELDS = _all(_has(r"\bBase URL\b"), _has(r"\bAPI key\b"))
-_FOCUSED_URL = _has(r"▸\s+Base URL\b")
-_FOCUSED_KEY = _has(r"▸\s+API key\b")
+_FOCUSED_URL = _has(r"›\s+Base URL\b")
+_FOCUSED_KEY = _has(r"›\s+API key\b")
 _UNFOCUSED_FIELDS = _all(_FIELDS, _not(_FOCUSED_URL), _not(_FOCUSED_KEY))
 
 _SETUP_CARDS: dict[str, Callable[[str], bool]] = {

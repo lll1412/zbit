@@ -1179,6 +1179,55 @@ pub const ListViewport = struct {
     }
 };
 
+/// Single-cell, text-presentation symbols. Values are immutable_shared.
+/// Separators, tree rails, swatches and the wordmark are layout, not icons.
+pub const Glyph = struct {
+    pub const cursor = "›";
+    pub const enter = "→";
+    pub const done = "✓";
+    pub const failed = "×";
+    pub const stopped = "⊘";
+    pub const active = "●";
+    pub const waiting = "○";
+    pub const warning = "!";
+    pub const queued = "↳";
+    pub const plan = "≡";
+    pub const favorite = "★";
+    pub const steer = "↑";
+    pub const speed = "↯";
+    pub const context = "◔";
+    pub const cache = "↻";
+    pub const read = "→";
+    pub const write = "←";
+    pub const change = "±";
+    pub const added = "+";
+    pub const image = "▧";
+    pub const rewind = "↺";
+    pub const restore = "↩";
+    pub const command = "$";
+    pub const background = "&";
+    pub const search = "*";
+    pub const directory = "/";
+    pub const question = "?";
+    pub const web = "@";
+    pub const agent = "↳";
+    pub const other = "·";
+
+    /// Immutable_shared. A row reserves the same slot when unselected.
+    pub fn selection(selected: bool) []const u8 {
+        return if (selected) " " ++ cursor ++ " " else "   ";
+    }
+
+    /// Immutable_shared. Preserve the fill level when color is disabled.
+    pub fn contextGauge(known: bool, percent: u64) []const u8 {
+        if (!known or percent < 13) return waiting;
+        if (percent < 38) return context;
+        if (percent < 63) return "◑";
+        if (percent < 88) return "◕";
+        return active;
+    }
+};
+
 pub const Layout = struct {
     pub const min_width: u16 = 20;
     pub const min_height: u16 = 4;
@@ -1222,6 +1271,8 @@ pub const Layout = struct {
     pub const settings_width: u16 = 82;
     // Two three-cell click targets at the right edge of a settings row.
     pub const setting_controls_width: u16 = 6;
+    pub const panel_text_x: u16 = 3;
+    pub const panel_inset: u16 = 2;
     pub const settings_height: u16 = 16;
     pub const panel_border_rows: u16 = 2;
     pub const slash_popup_max_rows: usize = 6;

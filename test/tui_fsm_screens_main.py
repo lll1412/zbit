@@ -98,11 +98,11 @@ class Screen:
         if self.layout == "focus":
             row = None
             for i, ln in enumerate(self.lines):
-                if re.match(r"^\s*❯(?: |$)", ln):
+                if i and _RULE.match(self.lines[i - 1]) and re.match(r"^\s*›(?: |$)", ln):
                     row = i
             if row is None:
                 return None, None
-            parts = [re.sub(r"^\s*❯ ?", "", self.lines[row])]
+            parts = [re.sub(r"^\s*› ?", "", self.lines[row])]
             for ln in self.lines[row + 1 :]:
                 if _RULE.match(ln):
                     break
@@ -152,6 +152,8 @@ class Screen:
     # session surface --------------------------------------------------------
     @property
     def header(self) -> bool:
+        if self.layout == "focus":
+            return bool(self.lines and re.match(r"^  zbit(?:\s|$)", self.lines[0]))
         return bool(re.search(r"◈ zbit", self.text))
 
     @property
@@ -221,7 +223,7 @@ class Screen:
         if self.layout == "focus":
             return (
                 bool(re.search(r"^\s*Queue · .*\d+/\d+\s*$", self.text, re.M))
-                and bool(re.search(r"▸ #\d", self.text))
+                and bool(re.search(r"› #\d", self.text))
             ) or bool(re.search(r"^\s*Q(?:ueue)?\s+\d+/\d+\s+(?:Queue|Steer|Drop)\b", self.text, re.M))
         return bool(re.search(r"^\s*Q\[\d+\] \(", self.text, re.M))
 
@@ -268,7 +270,7 @@ class Screen:
 
     @property
     def child_view(self) -> bool:
-        return bool(re.search(r"👁 READ-ONLY", self.text))
+        return bool(re.search(r"(?m)^\s*READ-ONLY\b", self.text))
 
     @property
     def other_modal(self) -> bool:

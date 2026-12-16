@@ -892,7 +892,7 @@ fn appendDisplayRows(
         if (it != .object) continue;
         const txt = if (it.object.get("text")) |tv| (if (tv == .string) tv.string else "") else "";
         const st = if (it.object.get("status")) |sv| (if (sv == .string) sv.string else "") else "";
-        const glyph: []const u8 = if (std.mem.eql(u8, st, "done")) "☑" else if (std.mem.eql(u8, st, "in_progress")) "◐" else "☐";
+        const glyph: []const u8 = if (std.mem.eql(u8, st, "done")) theme.Glyph.done else if (std.mem.eql(u8, st, "in_progress")) theme.Glyph.active else theme.Glyph.waiting;
         const clean = try theme.sanitizeTerminalText(ca, txt);
         try rows.append(ca, .{
             .vkind = .tool_output,
@@ -1762,7 +1762,7 @@ fn appendTurnRows(
                 if (state.focus_layout) {
                     const action = md_mod.toolAction(state.language(), running_tool_name);
                     const target = if (std.mem.eql(u8, running_tool_name, "todo")) "" else running_tool_target;
-                    break :blk try state.language().print(ca, "{s} · {d} steps  {s}", "{s} · {d} 步  {s}", .{ action.label, grouped_count, target });
+                    break :blk try state.language().print(ca, "{s} · {d} steps  {s}", "{s} · {d} 步  {s}", .{ action, grouped_count, target });
                 }
                 if (running_tool_target.len > 0) {
                     break :blk try ca.print("◐ {s} {s} · {d} steps", .{ running_tool_name, running_tool_target, grouped_count });

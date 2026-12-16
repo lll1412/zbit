@@ -30,19 +30,19 @@ pub const PillPlan = struct {
 };
 
 /// Plans the one-row pill above the composer. Degrades by width like the status bar:
-/// queue ` ⧗ N queued · Ctrl+Q ` → ` ⧗ N queued ` → ` ⧗ N ` → hidden; todo item text is truncated, then ` ☑ d/t ` stays.
+/// queue ` ↳ N queued · Ctrl+Q ` → ` ↳ N queued ` → ` ↳ N ` → hidden; todo item text is truncated, then ` ≡ d/t ` stays.
 /// Returned slices are allocated in `fa` (frame arena).
 pub fn planPill(fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total: usize, current: ?[]const u8, queued: usize) !PillPlan {
     return planPillFor(false, fa, width, todo_done, todo_total, current, queued);
 }
 fn planPillFor(focus: bool, fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total: usize, current: ?[]const u8, queued: usize) !PillPlan {
     const w: usize = width;
-    const badge: []const u8 = if (todo_total > 0) try fa.print(" ☑ {d}/{d} ", .{ todo_done, todo_total }) else "";
+    const badge: []const u8 = if (todo_total > 0) try fa.print(" " ++ theme.Glyph.plan ++ " {d}/{d} ", .{ todo_done, todo_total }) else "";
     const badge_w = utf8DisplayWidth(badge);
     const rights = [_][]const u8{
-        if (queued > 0 and focus) try fa.print(" ⧗ 待发 {d} · Ctrl+Q ", .{queued}) else if (queued > 0) try fa.print(" ⧗ {d} queued · Ctrl+Q ", .{queued}) else "",
-        if (queued > 0 and focus) try fa.print(" ⧗ 待发 {d} ", .{queued}) else if (queued > 0) try fa.print(" ⧗ {d} queued ", .{queued}) else "",
-        if (queued > 0) try fa.print(" ⧗ {d} ", .{queued}) else "",
+        if (queued > 0 and focus) try fa.print(" " ++ theme.Glyph.queued ++ " 待发 {d} · Ctrl+Q ", .{queued}) else if (queued > 0) try fa.print(" " ++ theme.Glyph.queued ++ " {d} queued · Ctrl+Q ", .{queued}) else "",
+        if (queued > 0 and focus) try fa.print(" " ++ theme.Glyph.queued ++ " 待发 {d} ", .{queued}) else if (queued > 0) try fa.print(" " ++ theme.Glyph.queued ++ " {d} queued ", .{queued}) else "",
+        if (queued > 0) try fa.print(" " ++ theme.Glyph.queued ++ " {d} ", .{queued}) else "",
         "",
     };
     for (rights) |r| {
@@ -135,9 +135,9 @@ pub fn withPlan(fa: std.mem.Allocator, state: *const TuiAppState, status_lines: 
     try out.append(fa, if (state.language() == .zh) try fa.print("  ── 计划 ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }) else try fa.print("  ── Plan ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }));
     for (todos) |it| {
         const mark: []const u8 = switch (it.status) {
-            .done => "☑",
-            .in_progress => "▸",
-            .pending => "☐",
+            .done => theme.Glyph.done,
+            .in_progress => theme.Glyph.active,
+            .pending => theme.Glyph.waiting,
         };
         try out.append(fa, try fa.print("  {s} {s}", .{ mark, it.text }));
     }
@@ -773,10 +773,10 @@ test "planPill degrades by width and never overflows" {
         }
     }
     const wide = try planPill(fa, 120, 2, 5, "build it", 3);
-    try std.testing.expectEqualStrings(" ☑ 2/5 · build it", wide.left);
-    try std.testing.expectEqualStrings(" ⧗ 3 queued · Ctrl+Q ", wide.right);
+    try std.testing.expectEqualStrings(" ≡ 2/5 · build it", wide.left);
+    try std.testing.expectEqualStrings(" ↳ 3 queued · Ctrl+Q ", wide.right);
     const narrow = try planPill(fa, 24, 2, 5, "build it", 3);
-    try std.testing.expect(std.mem.startsWith(u8, narrow.left, " ☑ 2/5"));
+    try std.testing.expect(std.mem.startsWith(u8, narrow.left, " ≡ 2/5"));
     try std.testing.expect(narrow.right.len > 0 and !std.mem.containsAtLeast(u8, narrow.right, 1, "Ctrl"));
 }
 
@@ -786,9 +786,9 @@ test "planPill queue only and todo only" {
     const fa = arena.allocator();
     const q = try planPill(fa, 40, 0, 0, null, 2);
     try std.testing.expectEqualStrings("", q.left);
-    try std.testing.expectEqualStrings(" ⧗ 2 queued · Ctrl+Q ", q.right);
+    try std.testing.expectEqualStrings(" ↳ 2 queued · Ctrl+Q ", q.right);
     const t = try planPill(fa, 40, 1, 2, "x", 0);
-    try std.testing.expectEqualStrings(" ☑ 1/2 · x", t.left);
+    try std.testing.expectEqualStrings(" ≡ 1/2 · x", t.left);
     try std.testing.expectEqualStrings("", t.right);
 }
 

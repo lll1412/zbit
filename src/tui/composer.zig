@@ -693,9 +693,9 @@ pub const QueueItemMode = enum {
 
     pub fn badge(self: QueueItemMode) []const u8 {
         return switch (self) {
-            .follow_up => "↳ follow_up",
-            .steer => "⚡ steer",
-            .cancel => "✕ cancel",
+            .follow_up => theme.Glyph.queued ++ " follow_up",
+            .steer => theme.Glyph.steer ++ " steer",
+            .cancel => theme.Glyph.failed ++ " cancel",
         };
     }
 };

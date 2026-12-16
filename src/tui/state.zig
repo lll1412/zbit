@@ -2190,30 +2190,43 @@ pub const TuiAppState = struct {
     }
 
     pub fn activityMark(self: *const TuiAppState) []const u8 {
-        if (self.pending_approval != null or self.pending_question != null) return "◇";
-        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else "●";
+        if (self.pending_approval != null or self.pending_question != null) return theme.Glyph.question;
+        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else theme.Glyph.active;
+    }
+
+    /// The transcript, agents list and sidebar share one immutable_shared mark.
+    pub fn agentMark(self: *const TuiAppState, status: SubagentStatus) []const u8 {
+        const Glyph = theme.Glyph;
+        return switch (status) {
+            .spawned, .running => if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else Glyph.active,
+            .waiting => Glyph.waiting,
+            .completed => Glyph.done,
+            .interrupted => Glyph.stopped,
+            .failed => Glyph.failed,
+            .needs_reconciliation => Glyph.warning,
+        };
     }
 
     // Background telemetry polls stay silent. Only explicit user operations
     // get a progress indicator, and only while their request is outstanding.
-    pub fn pendingAction(self: *const TuiAppState) ?md_mod.Action {
+    pub fn pendingAction(self: *const TuiAppState) ?[]const u8 {
         if (!self.focus_layout or self.is_running) return null;
-        if (self.req_session_compact != null) return .{ .icon = "⇥", .label = self.language().text("Compacting", "压缩上下文") };
-        if (self.req_session_rewind != null) return .{ .icon = "↺", .label = self.language().text("Rewinding", "回退会话") };
-        if (self.req_session_resume != null) return .{ .icon = "↩", .label = self.language().text("Resuming", "恢复会话") };
-        if (self.req_session_new != null) return .{ .icon = "+", .label = self.language().text("New session", "新建会话") };
-        if (self.req_models_refresh != null) return .{ .icon = "↻", .label = self.language().text("Refreshing", "刷新模型") };
-        if (self.req_model_select != null) return .{ .icon = "⇄", .label = self.language().text("Model", "切换模型") };
-        if (self.req_provider_select != null) return .{ .icon = "⇄", .label = self.language().text("Provider", "切换服务商") };
-        if (self.req_mcp_status != null) return .{ .icon = "↻", .label = self.language().text("Reading MCP status", "读取 MCP 状态") };
-        if (self.req_ext_reload != null) return .{ .icon = "↻", .label = self.language().text("Reloading", "刷新扩展") };
-        if (self.req_outcome_reconcile != null) return .{ .icon = "↻", .label = self.language().text("Checking", "核对工具结果") };
+        if (self.req_session_compact != null) return self.language().text("Compacting", "压缩上下文");
+        if (self.req_session_rewind != null) return self.language().text("Rewinding", "回退会话");
+        if (self.req_session_resume != null) return self.language().text("Resuming", "恢复会话");
+        if (self.req_session_new != null) return self.language().text("New session", "新建会话");
+        if (self.req_models_refresh != null) return self.language().text("Refreshing", "刷新模型");
+        if (self.req_model_select != null) return self.language().text("Model", "切换模型");
+        if (self.req_provider_select != null) return self.language().text("Provider", "切换服务商");
+        if (self.req_mcp_status != null) return self.language().text("Reading MCP status", "读取 MCP 状态");
+        if (self.req_ext_reload != null) return self.language().text("Reloading", "刷新扩展");
+        if (self.req_outcome_reconcile != null) return self.language().text("Checking", "核对工具结果");
         return null;
     }
 
-    pub fn currentAction(self: *const TuiAppState) ?md_mod.Action {
-        if (self.pending_approval != null) return .{ .icon = "!", .label = self.language().text("Approval", "等待授权") };
-        if (self.pending_question != null) return .{ .icon = "?", .label = self.language().text("Question", "等待回答") };
+    pub fn currentAction(self: *const TuiAppState) ?[]const u8 {
+        if (self.pending_approval != null) return self.language().text("Approval", "等待授权");
+        if (self.pending_question != null) return self.language().text("Question", "等待回答");
         const active = self.md.active_tools.items;
         if (active.len > 0) {
             const i = active[active.len - 1].line_idx;
@@ -2222,8 +2235,8 @@ pub const TuiAppState = struct {
         if (self.md.active_thinking_seg != null) return md_mod.thinking(self.language());
         if (!self.is_running) return self.pendingAction();
         if (self.focus_layout) return null; // The transcript already shows progress.
-        if (self.decode_start_ms != null) return .{ .icon = "≡", .label = self.language().text("Replying", "生成回复") };
-        return .{ .icon = "◷", .label = self.language().text("Waiting", "等待响应") };
+        if (self.decode_start_ms != null) return self.language().text("Replying", "生成回复");
+        return self.language().text("Waiting", "等待响应");
     }
 
     pub fn settingsOverlay(self: *const TuiAppState) bool {
