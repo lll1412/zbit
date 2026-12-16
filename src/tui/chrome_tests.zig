@@ -3641,6 +3641,87 @@ test "friendly errors: every mapped name has a short status text and a sentence,
     }
 }
 
+fn expectTurnGap(h: *Harness, before: []const u8, after: []const u8) !void {
+    const top = (try locate(h, before)).row;
+    try std.testing.expectEqual(top + 2, (try locate(h, after)).row);
+    for (h.state.visible_body_x0..h.state.visible_body_x1) |x| {
+        const cell = h.vx.screen.readCell(@intCast(x), top + 1).?;
+        try std.testing.expect(std.mem.trim(u8, cell.char.grapheme, " ").len == 0);
+    }
+}
+
+test "workbench turn spacing survives a file summary, streamed whitespace and the next turn" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 86, 35);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    h.state.is_running = true;
+    h.state.shimmer_enabled = false;
+    try h.state.md.appendUserMessage(gpa, "检查配置");
+    try h.state.md.feedThinking(gpa, "核对路径");
+    try h.state.md.appendToolStartWithTarget(gpa, "w", "write", "config.zig");
+    try h.state.md.appendToolEndWithTarget(gpa, "w", "write", "config.zig", false, "saved");
+    try h.state.md.feedText(gpa, "\n\n  \n已保存");
+    try h.render();
+    try expectTurnGap(&h, "检查配置", "已完成 2 步");
+    try expectTurnGap(&h, "已完成 2 步", "已保存");
+    try expectTurnGap(&h, "已保存", "• config.zig");
+    const answer = try locate(&h, "已保存");
+    const summary = try locate(&h, "• config.zig");
+    try h.state.md.feedText(gpa, "\n\n \n\n");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expectEqual(answer, try locate(&h, "已保存"));
+    try std.testing.expectEqual(summary, try locate(&h, "• config.zig"));
+    try h.state.md.appendUserMessage(gpa, "下一个问题");
+    h.state.is_running = true;
+    try h.render();
+    try std.testing.expectEqual(summary, try locate(&h, "• config.zig"));
+    try expectTurnGap(&h, "• config.zig", "下一个问题");
+    const pending = try locate(&h, "●");
+    try h.state.md.feedText(gpa, "\n\n");
+    try h.render();
+    try std.testing.expectEqual(pending, try locate(&h, "●"));
+    try h.state.md.feedText(gpa, "直接答复\n\n\n第二段\n\n");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expectEqual(pending.row, (try locate(&h, "直接答复")).row);
+    try expectTurnGap(&h, "下一个问题", "直接答复");
+    try expectTurnGap(&h, "直接答复", "第二段");
+    try h.state.md.appendUserMessage(gpa, "第三问");
+    try h.render();
+    try expectTurnGap(&h, "第二段", "第三问");
+}
+
+test "workbench turn spacing at a cached boundary keeps tool blocks apart and code whitespace intact" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 42);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    try h.state.md.appendUserMessage(gpa, "检查入口");
+    for (0..15) |_| try h.state.md.feedText(gpa, "内容\n");
+    try h.state.md.feedText(gpa, "先查文件\n");
+    try h.render();
+    try std.testing.expect(h.state.row_cache.stable_valid);
+    try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "main.zig");
+    try h.render();
+    try expectTurnGap(&h, "先查文件", "读取文件");
+    try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "main.zig", false, "ok");
+    try h.state.md.feedText(gpa, "\n\n## 结果");
+    try h.render();
+    const title = try locate(&h, "结果");
+    try expectTurnGap(&h, "读取文件", "结果");
+    try h.state.md.feedText(gpa, "\n\n- 正常\n\n```zig\nalpha\n\nbeta\n```\n");
+    try h.render();
+    try std.testing.expectEqual(title, try locate(&h, "结果"));
+    try std.testing.expectEqual(title.row + 1, (try locate(&h, "正常")).row);
+    try std.testing.expectEqual((try locate(&h, "alpha")).row + 2, (try locate(&h, "beta")).row);
+    try std.testing.expect(h.state.row_cache.stable_hits > 0);
+}
+
 test "workbench keeps one anchored status through first token, thinking, text and completion" {
     const gpa = std.testing.allocator;
     for ([_]u16{ 24, 40, 84, 120 }) |cols| {
@@ -3653,7 +3734,7 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try h.render();
         const prompt = try locate(&h, "问题");
         const mark = try locate(&h, "⠋");
-        try std.testing.expectEqual(prompt.row + 1, mark.row);
+        try std.testing.expectEqual(prompt.row + 2, mark.row);
         try std.testing.expectEqual(prompt.col, mark.col + 2);
         try std.testing.expect(!try h.screenHas("等待响应"));
         try std.testing.expect(!try h.screenHas("思考中"));
@@ -3674,7 +3755,7 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try std.testing.expect(!try h.screenHas("◇"));
         try std.testing.expect(!try h.screenHas("生成回复"));
         const answer = try locate(&h, "正文");
-        try std.testing.expectEqual(mark.row + 1, answer.row);
+        try std.testing.expectEqual(mark.row + 2, answer.row);
         try std.testing.expectEqual(prompt.col, answer.col);
         try h.state.md.feedText(gpa, "开始\n");
         h.state.shimmer_phase = 3;
@@ -3688,7 +3769,8 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try clickAt(&h, mark.col, mark.row);
         try h.render();
         try std.testing.expectEqual(mark, try locate(&h, "✓ 思考完成"));
-        try std.testing.expect(try h.screenHas("first line"));
+        try std.testing.expectEqual(mark.row + 1, (try locate(&h, "first line")).row);
+        try expectTurnGap(&h, "more", "正文开始");
         try clickAt(&h, mark.col, mark.row);
         try h.render();
         try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
@@ -3709,6 +3791,7 @@ test "workbench uses the same text column for the prompt, direct answer, heading
         const pending = try locate(&h, "●");
         try h.state.md.feedText(gpa, "介绍");
         try h.render();
+        try std.testing.expectEqual(sent.row + 2, pending.row);
         try std.testing.expectEqual(pending.row, (try locate(&h, "介绍")).row);
         try std.testing.expect(!try h.screenHas("思考完成"));
         try h.state.md.feedText(gpa, "内容\n\n# 标题\n## 子标题\n- **项目** 一\n- 读文件");
@@ -3763,7 +3846,7 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     try h.state.md.feedText(gpa, "读完");
     try h.render();
     const answer = try locate(&h, "读完");
-    try std.testing.expectEqual(mark.row + 1, answer.row);
+    try std.testing.expectEqual(mark.row + 2, answer.row);
     try h.state.md.feedText(gpa, "了。\n");
     h.state.is_running = false;
     try h.render();
@@ -3774,7 +3857,7 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     const second = try locate(&h, "继续");
     try std.testing.expectEqual(answer.row + 2, second.row);
     try std.testing.expectEqual(answer.col, second.col);
-    try std.testing.expectEqual(second.row + 1, (try locate(&h, "●")).row);
+    try std.testing.expectEqual(second.row + 2, (try locate(&h, "●")).row);
 }
 
 test "workbench preserves wrapped list and quote alignment when streaming commits the line" {
@@ -3789,7 +3872,7 @@ test "workbench preserves wrapped list and quote alignment when streaming commit
     const first = try locate(&h, "说明");
     const wrapped = try locate(&h, "换行");
     try std.testing.expectEqual(first.col, wrapped.col);
-    try std.testing.expectEqual(first.row + 2, wrapped.row);
+    try std.testing.expectEqual(first.row + 3, wrapped.row);
     try h.state.md.feedText(gpa, "\n> 引用段落");
     try h.render();
     const quoted = try locate(&h, "引用段落");

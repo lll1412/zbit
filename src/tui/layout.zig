@@ -1491,6 +1491,35 @@ fn prefixedWidth(focus: bool, prose_w: usize, prefix_w: usize) usize {
     return @max(8, prose_w -| (prefix_w -| margin));
 }
 
+fn blankParagraph(line: *const RenderedLine) bool {
+    return line.kind == .paragraph and std.mem.trimStart(u8, line.text, " \t\r").len == 0;
+}
+
+fn lastKind(rows: []const VisualRow, fallback: ?VisualRowKind) ?VisualRowKind {
+    return if (rows.len == 0) fallback else rows[rows.len - 1].vkind;
+}
+
+// A gap belongs to the next visible block. Never store trailing model
+// whitespace in the previous block: it may be followed by a footer, a
+// collapsed group, another turn or a live line in a different cache.
+fn startWorkbenchBlock(
+    alloc: std.mem.Allocator,
+    rows: *std.ArrayList(VisualRow),
+    fallback: ?VisualRowKind,
+    turn: usize,
+    next: enum { activity, answer },
+    preceding: []const RenderedLine,
+) !void {
+    const previous = lastKind(rows.items, fallback) orelse return;
+    const needs_gap = switch (previous) {
+        .blank => false,
+        .user_message => true,
+        .activity_summary, .thinking_header, .thinking_line, .tool_header, .tool_output, .diff_row, .subagent_card, .subagent_detail => next == .answer,
+        else => next == .activity or (previous != .heading and preceding.len > 0 and blankParagraph(&preceding[preceding.len - 1])),
+    };
+    if (needs_gap) try rows.append(alloc, .{ .vkind = .blank, .turn_num = turn });
+}
+
 fn appendTurnRows(
     l0: std.mem.Allocator,
     ca: std.mem.Allocator,
@@ -1599,6 +1628,8 @@ fn appendTurnRows(
                 li = sp0.end_li;
                 continue;
             }
+
+            if (state.focus_layout) try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, .activity, lines_slice[0..li]);
 
             if (res0.placement == .separate) {
                 if (sp0.is_think) {
@@ -1875,6 +1906,14 @@ fn appendTurnRows(
             continue;
         }
 
+        if (state.focus_layout and ln.kind != .user_message and ln.kind != .tool_output) {
+            if (blankParagraph(ln)) {
+                li += 1;
+                continue;
+            }
+            try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, .answer, lines_slice[0..li]);
+        }
+
         // Group B: contiguous .table_row block -> aligned Unicode table with full inline Markdown
         if (ln.kind == .table_row) {
             var run_end = li + 1;
@@ -2116,16 +2155,6 @@ fn appendTurnRows(
             },
             .paragraph => {
                 if (ln.text.len == 0) {
-                    // The stream inserts a separator after each prompt. Keeping
-                    // it until the first activity arrives would move that row.
-                    const prev = if (visual_rows.items.len > 0) visual_rows.items[visual_rows.items.len - 1].vkind else range.prev_vkind;
-                    const turn_gap = li == t.user_end_li or (t.turn_num < total_turns and li + 1 == t.end_li);
-                    if (state.focus_layout and (turn_gap or prev == .heading or prev == .blank or
-                        prev == .thinking_header or prev == .tool_header or prev == .activity_summary))
-                    {
-                        li += 1;
-                        continue;
-                    }
                     try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num, .source_id = lineStableId(ln, li), .source_offset = 0 });
                 } else {
                     const p_owned = try ca.dupe(u8, ln.text);
@@ -2148,6 +2177,7 @@ fn appendTurnRows(
                 (t.turn_num == 1 and !has_pre_turn and sub.turn_num == 0) or
                 (t.turn_num == total_turns and sub.turn_num > total_turns);
             if (belongs) {
+                if (state.focus_layout) try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, .activity, lines_slice[0..t.end_li]);
                 try emitSubagentCard(ca, state, sub, t.turn_num, card_w, visual_rows, has_active_shimmer);
             }
         }
@@ -2397,7 +2427,7 @@ fn advanceStableRows(
             .start_li = from,
             .stop_li = boundary,
             .header = !resumed,
-            .prev_vkind = if (before > 0) rc.stable_rows.items[before - 1].vkind else null,
+            .prev_vkind = lastKind(rc.stable_rows.items[0..before], null),
         },
     );
     // Segments are chosen so no animation or pending state can appear; if one does, give up on caching this turn.
@@ -2642,7 +2672,7 @@ pub fn rebuildVisualRowCacheFor(
                 .start_li = rc.stable_end_li,
                 .stop_li = last_t.end_li,
                 .header = false,
-                .prev_vkind = if (rc.stable_rows.items.len > 0) rc.stable_rows.items[rc.stable_rows.items.len - 1].vkind else null,
+                .prev_vkind = lastKind(rc.stable_rows.items, null),
             };
             rc.stable_hits += 1;
         } else if (range.stop_li -| range.start_li > 8 and !turnIsFolded(state, last_t, total_turns)) {
@@ -2693,6 +2723,7 @@ pub fn rebuildVisualRowCacheFor(
             const live_thought = if (state.focus_layout) "" else std.mem.trim(u8, raw_p, " \t\r\n");
             const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, p_stats, folded_think, true, live_thought, body_text_w, state.focus_layout);
             const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
+            if (state.focus_layout) try startWorkbenchBlock(ca, &visual_rows, range.prev_vkind, total_turns, .activity, lines_slice);
             try visual_rows.append(ca, .{
                 .vkind = .thinking_header,
                 .turn_num = total_turns,
@@ -2894,13 +2925,16 @@ pub fn rebuildTailRowsFor(
         return;
     }
 
-    if (md.line_buf.items.len == 0 or row_cache.last_turn_folded) {
+    const previous = lastKind(row_cache.rows, lastKind(stableRowsOf(row_cache), null));
+    const empty_tail = md.line_buf.items.len == 0 or
+        (state.focus_layout and pend_kind == .paragraph and std.mem.trimStart(u8, md.line_buf.items, " \t\r").len == 0);
+    if (empty_tail or row_cache.last_turn_folded) {
         // A newline in an active answer is not a new wait for the model.
         const lines = md.lines.items;
-        const awaiting_response = lines.len > 0 and switch (lines[lines.len - 1].kind) {
+        const awaiting_response = if (state.focus_layout) previous == .user_message else lines.len > 0 and switch (lines[lines.len - 1].kind) {
             .paragraph => lines.len >= 2 and lines[lines.len - 2].kind == .user_message and lines[lines.len - 1].text.len == 0,
             .user_message => true,
-            .tool_ok, .tool_err, .tool_output, .thinking => !state.focus_layout,
+            .tool_ok, .tool_err, .tool_output, .thinking => true,
             else => false,
         };
         if (is_running and awaiting_response and pend_kind != .thinking and !row_cache.last_turn_folded and !row_cache.has_active_shimmer) {
@@ -2930,6 +2964,7 @@ pub fn rebuildTailRowsFor(
                 break :blk try truncateUtf8ToWidth(ta, raw, body_text_w);
             };
             var tail_list: std.ArrayList(VisualRow) = .empty;
+            if (state.focus_layout) try startWorkbenchBlock(ta, &tail_list, previous, row_cache.total_turns, .activity, lines);
             try tail_list.append(ta, .{
                 .vkind = .thinking_header,
                 .turn_num = row_cache.total_turns,
@@ -2966,6 +3001,8 @@ pub fn rebuildTailRowsFor(
     const ta = row_cache.tail_arena.?.allocator();
     const total_turns = row_cache.total_turns;
     var tail_list: std.ArrayList(VisualRow) = .empty;
+    if (state.focus_layout) try startWorkbenchBlock(ta, &tail_list, previous, total_turns, .answer, md.lines.items);
+    const gap_len = tail_list.items.len;
     const bounded_buf = boundUtf8PrefixBytes(md.line_buf.items, max_tail_preview_bytes);
     const prose_w = proseWidth(state.focus_layout, card_w, body_text_w);
 
@@ -3091,7 +3128,8 @@ pub fn rebuildTailRowsFor(
         },
     }
 
-    row_cache.tail_rows = tail_list.items;
+    // Partial Markdown markers may not produce a visible row yet.
+    row_cache.tail_rows = if (tail_list.items.len == gap_len) &.{} else tail_list.items;
     row_cache.tail_generation = md.content_generation;
     row_cache.tail_body_w = body_text_w;
     row_cache.tail_card_w = card_w;

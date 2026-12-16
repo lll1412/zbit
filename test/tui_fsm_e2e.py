@@ -456,7 +456,8 @@ def sc_turn_anchor(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None
         p.wait_for(lambda s: any(g in s.full_text() for g in spinners), desc="pending marker")
         prompt = next(i for i in range(rows) if "ctl anchor" in p.screen.row_text(i))
         col = p.screen.row_text(prompt).index("ctl anchor")
-        status = prompt + 1
+        status = prompt + 2
+        assert not p.screen.row_text(prompt + 1).strip(), txt(p)
         line = p.screen.row_text(status)
         assert col >= 2 and len(line.strip()) == 1 and line[col - 2] in spinners, txt(p)
         mock.push("think", "first thought")
@@ -466,15 +467,66 @@ def sc_turn_anchor(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None
         mock.push("text", "First line")
         see(p, "First line")
         assert p.screen.row_text(status)[col - 2:].strip() == "✓ Thought", txt(p)
-        assert p.screen.row_text(status + 1).index("First line") == col, txt(p)
+        assert not p.screen.row_text(status + 1).strip(), txt(p)
+        assert p.screen.row_text(status + 2).index("First line") == col, txt(p)
         mock.push("text", "\n\n# Title\n- Bullet\n")
         see(p, "Bullet")
         mock.push("done")
         wait_idle(p)
         assert p.screen.row_text(status)[col - 2:].strip() == "✓ Thought", txt(p)
-        assert p.screen.row_text(status + 1).index("First line") == col, txt(p)
+        assert not p.screen.row_text(status + 1).strip(), txt(p)
+        assert p.screen.row_text(status + 2).index("First line") == col, txt(p)
         for text in ("Title", "Bullet"):
             assert next(line for line in txt(p).splitlines() if text in line).index(text) == col, txt(p)
+
+
+def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    """Keep exactly one empty row between blocks, including across a turn boundary."""
+    mock.hold_chat = True
+    with h.session(cols, rows) as p:
+        def row(label: str) -> int:
+            for i in range(rows):
+                if label in p.screen.row_text(i):
+                    return i
+            raise AssertionError(f"missing {label!r} in frame:\n{txt(p)}")
+
+        def gap(before: str, after: str) -> None:
+            r = row(before)
+            assert row(after) == r + 2 and not p.screen.row_text(r + 1).strip(), txt(p)
+
+        wait_ready(p)
+        send(p, "Inspect file")
+        wait_until(lambda: mock.ctl_open == 1, desc="first request")
+        mock.push("think", "Looking for file")
+        see(p, "Thinking")
+        mock.push("tool", "read", {"path": "a.txt"})
+        wait_until(lambda: mock.ctl_requests == 2, desc="tool result")
+        mock.push("text", "Found contents")
+        see(p, "Found contents")
+        gap("Inspect file", "Completed 2 steps")
+        gap("Completed 2 steps", "Found contents")
+        mock.push("text", "\n\n\n")
+        mock.push("done")
+        wait_idle(p)
+        p.write(b"\x0f")
+        see(p, "initial line")
+        gap("Inspect file", "Completed 2 steps")
+        assert row("initial line") == row("Read a.txt") + 1, txt(p)
+        gap("initial line", "Found contents")
+        p.write(b"\x0f")
+        not_see(p, "initial line")
+        gap("Completed 2 steps", "Found contents")
+        send(p, "Another question")
+        wait_until(lambda: mock.ctl_requests == 3, desc="follow-up")
+        see(p, "Another question")
+        gap("Found contents", "Another question")
+        mock.push("text", "\n\nDirect response")
+        see(p, "Direct response")
+        gap("Another question", "Direct response")
+        mock.push("done")
+        wait_idle(p)
+        gap("Found contents", "Another question")
+        gap("Another question", "Direct response")
 
 
 def sc_double_ctrl_c_exit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
@@ -497,7 +549,7 @@ SCENARIOS = [
     sc_queue_while_running, sc_queue_returned_on_error, sc_resize_storm_idle, sc_resize_during_stream,
     sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
     sc_tool_approve, sc_tool_deny, sc_tool_deny_note, sc_question_other, sc_diff_review,
-    sc_overlays, sc_scroll_big, sc_thinking, sc_turn_anchor, sc_double_ctrl_c_exit, sc_unicode_input,
+    sc_overlays, sc_scroll_big, sc_thinking, sc_turn_anchor, sc_turn_spacing, sc_double_ctrl_c_exit, sc_unicode_input,
 ]
 
 
