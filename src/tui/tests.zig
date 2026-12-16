@@ -884,7 +884,15 @@ test "wrapTextToWidth handles full-width word separator, indentation, long words
     try expectWrappedLines(gpa, "\n   x", 1, &.{ "\n", " ", " ", "x" }, true);
     try expectWrappedLines(gpa, "a\u{0301} b", 1, &.{ "a\u{0301}", "b" }, true);
     try expectWrappedLines(gpa, " \u{0301} x", 1, &.{ " \u{0301}", " ", "x" }, true);
-    try expectWrappedLines(gpa, "你 好", 1, &.{ "你", "好" }, false);
+    try expectWrappedLines(gpa, "你 好", 1, &.{ "你", " ", "好" }, false);
+    try expectWrappedLines(gpa, "你 好", 2, &.{ "你", "好" }, true);
+    try expectWrappedLines(gpa, "你 好", 3, &.{ "你", "好" }, true);
+    try expectWrappedLines(gpa, "你  好", 1, &.{ "你", " ", " ", "好" }, false);
+    try expectWrappedLines(gpa, "你 ", 1, &.{ "你", " " }, false);
+    try expectWrappedLines(gpa, "你好 世界", 1, &.{ "你", "好", " ", "世", "界" }, false);
+    try expectWrappedLines(gpa, "🚀 x", 1, &.{ "🚀", " ", "x" }, false);
+    try expectWrappedLines(gpa, "🚀 x", 2, &.{ "🚀", "x" }, true);
+    try expectWrappedLines(gpa, "a 你 好", 1, &.{ "a", "你", " ", "好" }, false);
     try expectWrappedLines(gpa, "", 5, &.{""}, true);
     try expectWrappedLines(gpa, "hello world", 0, &.{"hello world"}, false);
 }

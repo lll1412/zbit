@@ -1570,8 +1570,8 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
         const w = ch.width;
 
         if (line_cols + w > max_cols and i > line_start) {
-            // Consume a single word-separator space only after visible word content on the line.
-            if (text[i] == ' ' and line_has_word and (last_space_end == null or last_space_end.? != i)) {
+            // Consume a single word-separator space only when visible word content fills the line to max_cols.
+            if (text[i] == ' ' and line_cols == max_cols and line_has_word and (last_space_end == null or last_space_end.? != i)) {
                 try out.append(alloc, text[line_start..i]);
                 line_start = next_i;
                 line_cols = 0;
