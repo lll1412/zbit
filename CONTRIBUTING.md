@@ -87,7 +87,8 @@ PR 合入 `main` 前，`ci.yml` 的 `pr-lint` 作业会自动校验 PR 标题格
 2. [src/main.zig](src/main.zig)（`ZBIT_VERSION`）
 3. [src/ext.zig](src/ext.zig)（`ZBIT_VERSION`）
 4. [src/tui/render.zig](src/tui/render.zig)（fallback `version` / Status 面板版本展示）
-5. [README.md](README.md)（文档示例 tag，发版时同步检查更新）
+
+[README](README.md) 链接到[发布页](https://github.com/lll1412/zbit/releases)。示例需要指定版本时，在发版前核对示例是否仍适用。
 
 ### PR 合并 vs Release 发布决策标准
 
@@ -146,7 +147,7 @@ sh scripts/check-pr-ready.sh <PR_NUMBER>
 
 发版标准步骤：
 1. 新建发布分支 `git checkout -b release/vX.Y.Z`；
-2. 更新上述 4 处源码版本号（及 [README.md](README.md) 示例 tag），并运行 `./scripts/check-version.sh vX.Y.Z` 验证；
+2. 更新上述源码版本号，运行 `./scripts/check-version.sh vX.Y.Z` 验证。
 3. 提交 PR 并合并至 `main`，等待 `CI` 全绿；
 4. 拉取最新 `main` 并打附注标签推送（或在 GitHub Actions 手动触发 `Release` 工作流）：
    ```bash

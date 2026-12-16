@@ -22,21 +22,21 @@ Use `session/children` to list delegated sessions. See the [RPC method table](..
 
 Wait for `done` and finish or stop background jobs and delegated work, including work in child sessions. A successful `session/new` or `session/resume` clears transient state, completed jobs, subscriptions and retry receipts. Repeat the connection steps to load the new transcript and subscribe again. A failed switch keeps the active session.
 
-## Recover from a disconnect or retry
+## Handle expired events and retries
 
-The event replay buffer and the retry response cache each hold up to 4,096 entries or 8 MiB of payload, whichever limit comes first. These limits apply to transient data. The conversation remains in its session log.
+Events and retry receipts can expire while the conversation remains in the session log.
 
 | Error | Next step |
 | --- | --- |
 | `-32010` · Event cursor expired | Repeat `initialize`, refresh `session/messages` and subscribe from the new `snapshot_at_seq`. |
-| `-32012` · Receipt expired or the session reached its 65,536-ID limit | Inspect the operation's outcome before issuing another request. Use a distinct `client_op_id` for each new operation and reuse it only when retrying the same operation. |
+| `-32012` · Receipt expired or the session reached its operation ID limit | Inspect the operation's outcome before issuing another request. Use a distinct `client_op_id` for each new operation and reuse it only when retrying the same operation. |
 
 ## Track and cancel jobs
 
-Each session retains all live jobs and the 64 most recently completed jobs. A job completes when the process exits and both output streams drain. Expired IDs disappear from `job` and `jobs/list`. Job IDs keep increasing across session switches.
+Each session keeps live jobs and a limited history of completed jobs. A job completes when the process exits and both output streams drain. Expired IDs disappear from `job` and `jobs/list`. Job IDs keep increasing across session switches.
 
-`jobs/kill` returns `killed: true` only after a termination signal ends the job and both streams drain. The `job` tool reports `JOB_ALREADY_EXITED` if the process had already exited. If the 400 ms drain window expires, `JOB_CANCEL_PENDING` leaves the job available for `tail` and `wait`.
+`jobs/kill` returns `killed: true` only after a termination signal ends the job and both streams drain. The `job` tool reports `JOB_ALREADY_EXITED` if the process had already exited. If cancellation cannot be confirmed in time, `JOB_CANCEL_PENDING` leaves the job available for `tail` and `wait`.
 
-On Linux, cancellation also checks up to 64 descendants for separate process groups using procfs and temporary pidfds. Detached or inaccessible processes can survive. Other platforms signal the original process group.
+On Linux, cancellation also checks for descendants in separate process groups. Detached or inaccessible processes can survive. Other platforms signal the original process group.
 
-[Session boundary tests](../test/session_rpc.py) · [Terminal session recovery](USAGE.md#sessions-and-recovery)
+[Session boundary tests](../test/session_rpc.py) · [Terminal session recovery](USAGE.md#resume-a-session)
