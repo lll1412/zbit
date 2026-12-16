@@ -3334,17 +3334,21 @@ test "A8 provider picker never changes provider on Left/Right" {
     try std.testing.expectEqualStrings("shimmer: off", state.notice());
 }
 
-test "A5 bracketed paste keys accumulate into one marker" {
+test "A5 split bracketed paste reaches the composer as one marker" {
     const gpa = std.testing.allocator;
     var state = TuiAppState.init(false);
     defer state.deinit(gpa);
-    state.in_paste = true;
-    var i: usize = 0;
-    while (i < 12) : (i += 1) {
-        try state_mod.accumulatePasteKey(gpa, &state, .{ .codepoint = 'a', .text = "a" });
-        try state_mod.accumulatePasteKey(gpa, &state, .{ .codepoint = vaxis.Key.enter });
+    var parser: vaxis.Parser = .{};
+    defer parser.deinit();
+    for ([_][]const u8{ "\x1b[200~", "a\r", "\na\na\na\na\na\na\na\na\na\na\na\n" }) |chunk| {
+        const part = try parser.parse(chunk, gpa);
+        try std.testing.expectEqual(chunk.len, part.n);
+        try std.testing.expect(part.event == null);
     }
-    try state_mod.insertPastedText(gpa, &state, state.paste_buf.items);
+    const end = try parser.parse("\x1b[201~", gpa);
+    const text = end.event.?.paste;
+    defer gpa.free(text);
+    try state_mod.insertPastedText(gpa, &state, text);
     try std.testing.expectEqualStrings("[paste #1 +12 lines]", state.composer.items);
     try std.testing.expectEqual(@as(usize, 1), state.pastes.items.len);
 }
@@ -6461,15 +6465,7 @@ test "bracketed paste preserves LF, CRLF and CR without duplicating newlines" {
     const alloc = std.testing.allocator;
     var state = TuiAppState.init(false);
     defer state.deinit(alloc);
-    for ("a\nb\r\nc\rd") |b| {
-        const key: vaxis.Key = switch (b) {
-            '\r' => .{ .codepoint = vaxis.Key.enter },
-            '\n' => .{ .codepoint = 'j', .mods = .{ .ctrl = true } },
-            else => .{ .codepoint = b },
-        };
-        try state_mod.accumulatePasteKey(alloc, &state, key);
-    }
-    try state_mod.insertPastedText(alloc, &state, state.paste_buf.items);
+    try state_mod.insertPastedText(alloc, &state, "a\nb\r\nc\rd");
     try std.testing.expectEqualStrings("a\nb\nc\nd", state.composer.items);
 }
 
