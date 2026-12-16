@@ -329,7 +329,7 @@ pub const FileHeader = struct {
 };
 
 pub const Row = union(enum) {
-    /// File header bar (`± path  +A −R  [t] split/unified`).
+    /// File header bar (`✎ path  +A −R  [t] split/unified`).
     file_header: FileHeader,
     /// Hunk separator, e.g. `@@ -10,3 +10,4 @@`.
     hunk: []const u8,
@@ -363,7 +363,7 @@ pub const Options = struct {
     split: bool = false,
     /// Max rows before the `… N more lines` row; 0 = unlimited.
     max_rows: usize = 0,
-    /// Prepend a `bg_card_header` file header bar (`± path  +A −R`).
+    /// Prepend a `bg_card_header` file header bar (`✎ path  +A −R`).
     include_file_header: bool = false,
     /// Show `[t] split/unified` toggle hint on the file header bar.
     show_toggle_hint: bool = false,
@@ -818,7 +818,7 @@ fn printBounded(win: vaxis.Window, text: []const u8, style: vaxis.Style, col: us
     return col + used;
 }
 
-/// Draw `bg_card_header` file header bar (`± path  +A −R  [t] split/unified`).
+/// Draw `bg_card_header` file header bar (`✎ path  +A −R  [t] split/unified`).
 /// `fh` is borrowed_in_cb; allocates nothing.
 pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) void {
     const bg = t.bg_card_header;
@@ -1189,7 +1189,7 @@ test "draw file header bar and intra-line word wash tokens" {
     const t = theme.themeTokens(.dark);
     _ = draw(testWin(&screen), t, lay, 0);
     const hdr = try screenRow(a, &screen, 0);
-    try std.testing.expect(std.mem.indexOf(u8, hdr, "± src/a.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "✎ src/a.zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "+2") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "−1") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "[t] split/unified") != null);

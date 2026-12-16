@@ -502,7 +502,8 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                 # Real input, a transient notice, overlays and Esc must all
                 # preserve the editor rules, model row and telemetry columns.
                 identity = session.screen.row_text(30)
-                speed_col = session.screen.grid[31].index("↯")
+                speed_col = session.screen.grid[31].index("▸")
+                assert session.screen.grid[31][speed_col:speed_col+2] == ["▸", "▸"]
                 for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "› 模型"),
                                     (b"\x1b[B" * 4, "Enter 预览"), (b"\x1b[B", "Enter 布局"),
                                     (b"\r", "时间线宽度"), (esc, "Enter 布局"),
@@ -511,7 +512,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                     session.write(keys)
                     wait(label)
                     assert session.screen.row_text(30) == identity
-                    assert session.screen.grid[31].index("↯") == speed_col
+                    assert session.screen.grid[31][speed_col:speed_col+2] == ["▸", "▸"]
                     assert session.screen.row_text(27) == session.screen.row_text(29) == "─" * width
                 session.write(clear)
                 session.drain(.1)
@@ -788,7 +789,7 @@ def main() -> int:
                               timeout=8, desc="default composer")
                 assert "MODEL & CONTEXT" not in dock.screen.full_text()
                 assert "Ctrl+P" in dock.screen.row_text(entry_row+4)
-                assert "↯" not in dock.screen.full_text()
+                assert "▸▸" not in dock.screen.full_text()
                 assert dock.screen.row_text(entry_row).index("›") == dock.screen.row_text(entry_row - 1).index("─") == entry_col - 2
                 # Both completion lists grow above the centered card. Its model, path
                 # and editable line stay in their original cells even for a single result.
@@ -1000,7 +1001,7 @@ def main() -> int:
                 dock.wait_for(lambda s: anchored(s) and "Settings" in s.row_text(top + 1) and
                               "English" in s.full_text() and "Saved" in s.full_text(),
                               timeout=4, desc="live English settings")
-                assert anchored(dock.screen) and "↯" not in dock.screen.row_text(rows-1)
+                assert anchored(dock.screen) and "▸▸" not in dock.screen.row_text(rows-1)
                 assert "中文" not in dock.screen.full_text()
                 dock.write(previous_option)
                 dock.wait_for(lambda s: "界面语言" in s.full_text() and "简体中文" in s.full_text()
