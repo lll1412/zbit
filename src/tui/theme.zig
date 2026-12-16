@@ -1534,6 +1534,16 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
         const w = codepointDisplayWidth(cp);
 
         if (line_cols + w > max_cols and i > line_start) {
+            // Consume a single word-separator space when the line already fills max_cols.
+            if (text[i] == ' ' and (last_space_end == null or last_space_end.? != i)) {
+                try out.append(alloc, text[line_start..i]);
+                line_start = next_i;
+                line_cols = 0;
+                last_space_start = null;
+                last_space_end = null;
+                i = next_i;
+                continue;
+            }
             if (last_space_start) |sp_start| {
                 if (sp_start > line_start) {
                     try out.append(alloc, text[line_start..sp_start]);
@@ -1569,7 +1579,7 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
         i = next_i;
     }
 
-    if (line_start <= text.len) {
+    if (line_start < text.len) {
         try out.append(alloc, text[line_start..]);
     }
     return out.toOwnedSlice(alloc);

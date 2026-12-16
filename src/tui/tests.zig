@@ -802,6 +802,76 @@ test "parseInlineMarkdown and CJK wrapTextToWidth preserve UTF-8 boundaries and 
     }
 }
 
+fn expectWrappedLines(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    max_cols: usize,
+    expected: []const []const u8,
+    enforce_col_limit: bool,
+) !void {
+    const wrapped = try wrapTextToWidth(alloc, text, max_cols);
+    defer alloc.free(wrapped);
+
+    const common = @min(expected.len, wrapped.len);
+    for (0..common) |idx| {
+        try std.testing.expectEqualStrings(expected[idx], wrapped[idx]);
+    }
+    try std.testing.expectEqual(expected.len, wrapped.len);
+
+    for (wrapped) |line| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+        if (enforce_col_limit and max_cols > 0) {
+            try std.testing.expect(utf8DisplayWidth(line) <= max_cols);
+        }
+    }
+}
+
+test "wrapTextToWidth handles full-width word separator, indentation, long words, and UTF-8 boundaries" {
+    const gpa = std.testing.allocator;
+
+    // Issue #66: exact-width word followed by a single separator space
+    try expectWrappedLines(gpa, "hello world", 5, &.{ "hello", "world" }, true);
+    try expectWrappedLines(gpa, "你好 世界", 4, &.{ "你好", "世界" }, true);
+    // Controls with spare width on first line
+    try expectWrappedLines(gpa, "hello world", 6, &.{ "hello", "world" }, true);
+    try expectWrappedLines(gpa, "你好 世界", 5, &.{ "你好", "世界" }, true);
+
+    // Consecutive full-width words and trailing space after full-width word
+    try expectWrappedLines(gpa, "hello world hello", 5, &.{ "hello", "world", "hello" }, true);
+    try expectWrappedLines(gpa, "你好 世界 你好", 4, &.{ "你好", "世界", "你好" }, true);
+    try expectWrappedLines(gpa, "hello ", 5, &.{"hello"}, true);
+    try expectWrappedLines(gpa, "你好 ", 4, &.{"你好"}, true);
+
+    // Multiple consecutive spaces: only one separator space is consumed at the wrap boundary
+    try expectWrappedLines(gpa, "hello  hi", 5, &.{ "hello", " hi" }, true);
+    try expectWrappedLines(gpa, "hello  world", 5, &.{ "hello", " worl", "d" }, true);
+    try expectWrappedLines(gpa, "ab cd ef", 5, &.{ "ab cd", "ef" }, true);
+
+    // Leading indentation and indentation after explicit newline
+    try expectWrappedLines(gpa, "  hello", 10, &.{"  hello"}, true);
+    try expectWrappedLines(gpa, "  hello world", 10, &.{ "  hello", "world" }, true);
+    try expectWrappedLines(gpa, "  hello world", 7, &.{ "  hello", "world" }, true);
+    try expectWrappedLines(gpa, "\n  hello", 10, &.{"\n  hello"}, true);
+    try expectWrappedLines(gpa, "hi\n  hello", 12, &.{"hi\n  hello"}, true);
+    try expectWrappedLines(gpa, "\n  hello world", 7, &.{ "\n  hello", "world" }, true);
+    try expectWrappedLines(gpa, "a\n  bc def", 8, &.{ "a\n  bc", "def" }, true);
+
+    // Long word splitting across ASCII, CJK, and mixed multi-byte UTF-8 boundaries
+    try expectWrappedLines(gpa, "abcdefghij", 4, &.{ "abcd", "efgh", "ij" }, true);
+    try expectWrappedLines(gpa, "hello abcdefg", 5, &.{ "hello", "abcde", "fg" }, true);
+    try expectWrappedLines(gpa, "hi abcdefg", 5, &.{ "hi", "abcde", "fg" }, true);
+    try expectWrappedLines(gpa, "你好世界测试", 5, &.{ "你好", "世界", "测试" }, true);
+    try expectWrappedLines(gpa, "你好世界测试", 4, &.{ "你好", "世界", "测试" }, true);
+    try expectWrappedLines(gpa, "a你b好🚀c", 4, &.{ "a你b", "好🚀", "c" }, true);
+    try expectWrappedLines(gpa, "a你🚀 world", 5, &.{ "a你🚀", "world" }, true);
+
+    // Narrow width (1 col), width 0, and empty text edge cases
+    try expectWrappedLines(gpa, "a b", 1, &.{ "a", "b" }, true);
+    try expectWrappedLines(gpa, "你 好", 1, &.{ "你", "好" }, false);
+    try expectWrappedLines(gpa, "", 5, &.{""}, true);
+    try expectWrappedLines(gpa, "hello world", 0, &.{"hello world"}, false);
+}
+
 test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts, and approval" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
