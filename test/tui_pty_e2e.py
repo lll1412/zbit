@@ -622,6 +622,88 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             session.proc.wait(timeout=5)
 
 
+class BackgroundScreen(VirtualScreen):
+    """Track the separate SGR sequences emitted by vaxis, including wide-cell tails."""
+
+    def __init__(self, cols: int, rows: int):
+        super().__init__(cols, rows)
+        self.bg = None
+        self.backgrounds = [[None] * cols for _ in range(rows)]
+
+    def _handle_csi(self, params_raw: bytes, final: int, reply_fn) -> None:
+        if final == ord("m"):
+            if params_raw in (b"", b"0", b"49"):
+                self.bg = None
+            elif params_raw.startswith(b"48;2;"):
+                self.bg = tuple(map(int, params_raw.split(b";")[2:]))
+            elif params_raw.startswith(b"48;5;"):
+                self.bg = int(params_raw.split(b";")[2])
+        else:
+            super()._handle_csi(params_raw, final, reply_fn)
+
+    def _put_char(self, ch: str) -> None:
+        start = self.c
+        super()._put_char(ch)
+        if ord(ch) >= 32:
+            for col in range(start, self.c):
+                self.backgrounds[self.r][col] = self.bg
+
+
+def check_apple_terminal(root: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
+    for indexed in (False, True):
+        ws = root / ("apple-256" if indexed else "apple-rgb")
+        cfg = ws / "config"
+        cfg.mkdir(parents=True)
+        local = dict(env, HOME=str(ws), ZBIT_CONFIG_DIR=str(cfg), TERM_PROGRAM="Apple_Terminal")
+        local.pop("ZBIT_FOCUS", None)
+        if indexed:
+            local.pop("COLORTERM", None)
+        (cfg / "config.json").write_text(json.dumps({
+            "provider": "fixture", "model": "fixture-vision",
+            "providers": {"fixture": {"base_url": f"http://127.0.0.1:{port}/focus"}},
+            "tui": {"theme": "dark", "smooth_timeline": False, "shimmer": False},
+        }))
+        with PtySession(ws, local, 120, 30) as session:
+            screen = BackgroundScreen(120, 30)
+            session.screen = screen
+            session.wait_for(lambda s: "fixture-vision" in s.full_text(), desc="Apple Terminal home")
+            # Real 16-bit channels need not repeat the high byte. The low bytes
+            # below would turn a neutral blue-grey terminal into a vivid blue.
+            session.write(b"\x1b]11;rgb:2e40/3444/40e6\x1b\\")
+            session.write(b"\x1b]12;rgb:12ff/3400/5680\x1b\\")
+            end = f"END_{len(mock.focus_requests) + 1}"
+            session.write("你好\r".encode())
+            session.wait_for(lambda s: end in s.full_text() and b"8;;assets/chart.png" in s.raw_bytes,
+                             desc="Markdown link on Apple Terminal")
+            baseline = [row[:] for row in screen.backgrounds]
+            assert b"\x1b[4m" in screen.raw_bytes
+            assert b"\x1b[58" not in screen.raw_bytes, "underline color can reset the canvas at a link"
+            assert all(c is not None for row in baseline for c in row), "gap in the dark canvas"
+            assert baseline[0][0] == (233 if indexed else (20, 19, 18))
+            session.write(b"\x10")
+            session.wait_for(lambda s: "模型与上下文" in s.full_text(), desc="Apple Terminal settings")
+            assert screen.backgrounds != baseline
+            session.write(b"\x1b")
+            session.wait_for(lambda s: "模型与上下文" not in s.full_text(), desc="close settings")
+            assert screen.backgrounds == baseline, "settings backdrop survived dismissal"
+
+            session.write(b"/theme\r")
+            session.wait_for(lambda s: "设置 / 主题" in s.full_text(), desc="theme preview")
+            for arrow, label in ((b"A", "终端默认"), (b"B", "深色"), (b"B", "浅色"), (b"A", "深色")):
+                session.write(b"\x1b[" + arrow)
+                session.wait_for(lambda s: any("▸" in line and label in line for line in s.full_text().splitlines()),
+                                 desc=f"preview {label}")
+                if label == "终端默认" and not indexed:
+                    assert screen.backgrounds[0][0] == (34, 39, 48), screen.backgrounds[0][0]
+            session.write(b"\x1b")
+            session.wait_for(lambda s: "设置 / 主题" not in s.full_text(), desc="cancel theme preview")
+            assert screen.backgrounds == baseline, "theme preview did not restore the canvas"
+        assert b"\x1b]12;rgb:1212/3434/5656" in screen.raw_bytes
+        if indexed:
+            assert b"48;5;" in screen.raw_bytes and b"38;5;" in screen.raw_bytes
+            assert not re.search(rb"(?:38|48|58)[;:]2[;:]", screen.raw_bytes), "truecolor in indexed session"
+
+
 def main() -> int:
     assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run zig build first"
 
@@ -1377,6 +1459,7 @@ def main() -> int:
             raise
 
         check_focus_content(tmp_root, env, port, mock_state)
+        check_apple_terminal(tmp_root, env, port, mock_state)
         check_subagent_e2e(tmp_root, env, port, mock_state)
         print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")
         return 0
