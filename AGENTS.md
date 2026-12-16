@@ -1,6 +1,6 @@
 # zbit Local Engineering Handbook (AGENTS.md)
 
-This directory contains `zbit`, a high-performance Zig `0.17.1` coding agent harness.
+Zbit is a terminal coding agent. See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions and toolchain requirements.
 All changes MUST obey the architectural invariants below, enforced mechanically by `zig build check-arch`.
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture specification, protocol contracts, and confirmed ADRs.
 
@@ -37,14 +37,14 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 
 ## 2. File Layout, AST Arch Gate & `pub` Boundary
 
-- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`25` registered modules: 10 top-level + 15 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
+- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` against its module registry, failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
 - Every top-level file in `src/` starts with a module boundary header and organizes sections with:
   `// ════════════════ § 1 公共 API ════════════════`
   `// ════════════════ § 2 ... ════════════════`
 - In top-level `src/*.zig` files, top-level `pub ` declarations are **ONLY** allowed in `§ 1 公共 API`. No top-level `pub ` may appear after `§ 2` begins.
 - Every cross-module slice or pointer parameter/return must document ownership (`borrowed_in_cb`, `copied_by_callee`, `owned_transfer`, or `immutable_shared`).
 
-## 3. Zig 0.17.1 & 5-Tier Memory Rules
+## 3. Memory ownership, I/O and resource lifetimes
 
 - Entry point: `pub fn main(init: std.process.Init) !void`. Pass `io: std.Io` and `std.mem.Allocator` explicitly.
 - Containers: `std.ArrayList(T) = .empty`; allocation formatting via `gpa.print(...)`; leak checks via `std.heap.SafeAllocator` / `std.testing.allocator`.

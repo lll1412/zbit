@@ -1,30 +1,26 @@
-# zbit：Zig 高性能 Coding Agent 架构设计与实施规格
+# Zbit 架构设计与实现
 
 > [!NOTE]
 > 本文记录 v12 架构基线、目标协议和后续 ADR。查当前主线入口、能力边界和测试依据请先看 [功能清单](CAPABILITIES.md)，查构建约束见 [AGENTS.md](../AGENTS.md)。设计中的阶段 2 目标按模块逐步交付，接口示意不代表已开放。
 
 ## 目标
 
-`zbit` 是一个用 Zig 编写的高性能 coding agent，对接本机或远端 OpenAI 兼容 Chat Completions 后端。它的**核心与入口分离**：终端 TUI 只是入口之一，无头 CLI、以后的 WebUI、GUI 和编辑器都通过同一套前端协议接入，见 §3.8。
+Zbit 通过 OpenAI 兼容的 Chat Completions 接口使用本地或远端模型。终端界面、无头命令和外部 RPC 客户端共用 `serve.zig` 的会话协议，见第 3.8 节。
 
-设计原则：**保持简单、追求极致性能、大文件组织但职责边界清晰**。
+性能评估优先看从提交请求到任务完成的总耗时，再看框架自身开销和并发会话吞吐。
 
-衡量指标：端到端任务墙时（主要）> 框架自身开销 > 并发会话吞吐。
-
-已确认的架构决定（v12 基线，部分交互与策略演进见 [§ 十](#十v12-之后的已确认架构演进adr与当前实现状态)）：
+下表记录 v12 的架构决定。后续调整见[架构演进](#十v12-之后的已确认架构演进adr与当前实现状态)。
 
 | 项 | 决定 |
 |---|---|
-| 名称 / 位置 | `zbit`，`/home/l/AI/apps/zbit/` |
 | 上下文 | 默认只追加，到阈值时压缩；策略做成可配置，首版只实现这一种 |
 | 工具 | 9 个正交内置工具（`read`/`edit`/`write`/`grep`/`find`/`bash`/`job`/`todo`/`ask_user_question`），另提供 `--tools minimal`（`bash` + `job`）；`grep`/`find` 首版采用 `rg` 基线 + 进程内 SIMD 字面量快路径（无 `rg` 时降级进程内遍历） |
-| 传输层 (`net.zig`) | 封装 Zig 0.17.1 `std.http.Client`（TLS/分块流/Socket 超时）建立正确性基线；阶段 1 实测演进为默认短连接 `.keep_alive = false` + 断流回滚重试（详见 §10.3） |
+| 传输层 (`net.zig`) | 封装 `std.http.Client` 处理 TLS、分块传输和超时。短连接及断流重试策略见第 10.3 节。 |
 | 流式提前分发 | 默认**关闭**（阶段 1 保留 `ToolSlot` 与批内并发 `joinAll`；边 decode 边投机提前分发延至阶段 2 消融实验） |
 | 内存预算 | `ArenaAllocator` 固定在堆上，使用 `.retain_with_limit` 防大轮次高水位永久锁死；跨模块切片显式声明所有权 |
-| TUI | `libvaxis`（v0.6.0，Zig 0.17.1 兼容） |
+| TUI | 由 `libvaxis` 处理终端输入和渲染。 |
 | 兼容格式 | 不兼容 Pi / Freehand 格式 |
 | 后端 | 只支持 OpenAI 兼容接口（动态拉取 `/v1/models` 并叠加本地 Profile 默认值） |
-| `ai` 命令 | 暂不接入 |
 | 配置与会话 | 全部放在 `~/.config/zbit/`；分全局级和项目级（`<repo>/.zbit/`），高危配置项（`provider`/`providers`/`llm.*`/`permission_mode`/`sandbox`/`deny`/`wal.fsync_mode`）在 `.zbit/config.json` 中永久锁死，见 §3.7 |
 | Skill | 采用开放的 `SKILL.md` 格式，默认把 `~/.agents/skills` 和项目里的 `.agents/skills` 加入搜索路径 |
 | 扩展形态 | 已支持技能、命令、规则钩子和 MCP `2025-11-25` 本地客户端。插件打包和 `2026-07-28` 协议适配属于后续设计，见 §3.6 |
@@ -37,18 +33,18 @@
 | Durable 与回退 | 精细化分层 WAL（`branch → turn → step → attempt → call`）+ 跨进程独占锁 + `outcome_unknown` 暂停对账 + 不可变分支 `rewind`（`branch_generation` 围栏），见 §3.9 |
 | 2026 能力收敛 | 核心只留最小原语（独立 `cwd`、钩子点、透传字段、多前端可重连），Worktree/Auto Memory/LSP 等全部通过扩展实现，见 §3.10 |
 
-优先级排序依据本机已有 Freehand / Basalt 实测耗时拆解（共 584 秒基准任务中：模型 HTTP 224 秒占 ~38%，工具执行 357 秒占 ~61%，框架其余开销仅 2.8 秒占 ~0.5%）；此外实际运行中还观察到会匹配自身 shell 的 `pgrep -f` 挂起 600 秒，以及一次 201363 token、cache0 的 69 秒整段重 prefill。因此性能主战场在挂起治理、KV 前缀稳定、工具并发与进程内工具，Zig 的微秒级优势主要负责把框架开销压到接近 0 并支撑高并发会话。
+分析慢请求时，分别记录模型响应、工具执行和框架调度耗时。工具等待过长时先排查进程挂起和超时。长对话首字变慢时检查前缀缓存命中情况。测量方法见[基准说明](../bench/README.md)。
 
 > [!NOTE]
-> **工具链基线与测试护栏**：
-> - 固定使用全局 Zig **`0.17.1`**（`/home/l/.local/bin/zig`）与 `rockorager/libvaxis` v0.6.0（commit `b18c13187bc6ead8d2c48d31f72012a840d2d71f` + `uucode`）。
-> - **对真实 Basalt 的验收只发少量短请求**：不切换、不启停或重配置当前已加载模型，仅发少量短请求验证端到端协议与 KV 口径。
+> **构建和测试**
+> - 编译器要求及构建步骤见[贡献指南](../CONTRIBUTING.md)。依赖来源与校验值见 [build.zig.zon](../build.zig.zon)。
+> - 日常回归使用模拟服务。在已获授权的模型服务上只发少量短请求验证协议和缓存统计，保持现有模型及服务配置不变。
 
 ---
 
 ## 一、源码组织：大文件、清晰边界
 
-`src/` 有 10 个顶层模块，另有 14 个模块封装在 `tui.zig` 之后。依赖严格单向，模块内使用固定的分区标题。注册表见 [check_arch.zig](../check_arch.zig)。
+`src/` 的顶层模块按单向依赖组织。终端内部模块由 `tui.zig` 统一对外提供接口。模块清单与依赖约束见 [check_arch.zig](../check_arch.zig)。
 
 结构说明：
 - **内存态与持久态分离**。`mem.zig` 提供 L0–L4 分配、`SegmentStore`、`RingBuffer`、`BoundedOutput` 和 `CountingAllocator`。WAL、Blob、持久化顺序及进程锁归 `store.zig` 管理。`mem.zig` 另有显式启用的 `ZBIT_TRACE_FILE` 诊断输出，不参与会话恢复。
@@ -115,9 +111,7 @@ flowchart TD
 - 每个文件只导出 `§ 1 公共 API` 里列出的类型和函数，其余一律不加 `pub`（由 `check_arch.zig` 机械检查）。
 - `llm.zig`、`tools.zig`、`ext.zig` 三者互不引用，只经由 `agent.zig` 交换数据（Delta → 工具调用 → 结果片段）。外部工具也一样：`tools.zig` 调度到外部工具时，回调 `agent` 注入的 `ExternalDispatch`，由 `agent` 转交给 `ext`。
 - `tui.zig` 禁止直接引用 `agent.zig`、`llm.zig`、`tools.zig`、`ext.zig`、`store.zig`、`net.zig`，只能通过 `serve.Client` 收发 JSON-RPC 事件/命令，确保 TUI 与未来的 WebUI/GUI 走同一套协议契约。
-- **Zig 工具链与依赖基线（实机已验 `zig 0.17.1`）**：
-  - 本机工具链 `/home/l/.local/bin/zig` = **`0.17.1`**；`build.zig.zon` 强制锁定 `.minimum_zig_version = "0.17.1"` 与兼容 Zig 0.17 `std.Io` 接口的 `libvaxis` / `uucode` hash（不盲追踪浮动 `HEAD`）。
-  - 严格遵守 Zig 0.17.x API 约定：`main.zig` 使用 `pub fn main(init: std.process.Init) !void`；凡涉及文件/网络/子进程 I/O 的库函数一律显式接收 `std.Io` 与 `std.mem.Allocator`（不使用旧版 `std.fs` 隐式全局 I/O）；容器统一 `std.ArrayList(T) = .empty`，测试优先使用 `std.testing.io` 与 `std.testing.allocator`。
+- **I/O 和内存分配**。入口使用 `pub fn main(init: std.process.Init) !void`。涉及文件、网络和子进程的库函数显式接收 `std.Io` 和 `std.mem.Allocator`。容器使用 `std.ArrayList(T) = .empty`，测试优先使用 `std.testing.io` 和 `std.testing.allocator`。
 - 策略点用 `enum` 加 `switch` 实现，不用 vtable，例如 `ContextPolicy = enum { append_compact }`。以后增加策略时只需加一个分支。
 
 ### 1.1 各文件 `§ 1 公共 API` 合同（供多模型协作或分步实施对齐）
@@ -125,7 +119,7 @@ flowchart TD
 下面是各文件必须导出的核心类型与函数签名（阶段 1 已编译通过并由 `check_arch.zig` 约束，阶段 2 预留字段以注释标明）。所有内部实现细节禁止加 `pub`。
 
 > [!NOTE]
-> **Zig 0.17.1 标准库 API 与生命周期约定**（已实测源码核对）：
+> **标准库 API 与资源生命周期**
 > - 摒弃已废弃的旧 Unmanaged `ArrayList` 命名，统一使用 `std.ArrayList(T) = .empty`（传 `allocator` 方法如 `.append(gpa, item)`）；
 > - 入口签名采用 `pub fn main(init: std.process.Init) !void`，通过 `init.minimal.args`、`init.minimal.environ`、`init.gpa`、`init.io` 获取运行时依赖；所有需要做 I/O 的公共 API 显式传入 `io: std.Io`；
 > - Linux 底层系统调用（`writev`、`socketpair`、`pidfd_open`、`pidfd_send_signal`、`flock`、`setsockopt`）位于 `std.os.linux`，而非 `std.posix`。特别注意：`std.Io.net.Socket.createPair` 仅支持 IPv4/IPv6，**默认 TUI 必须显式封装 `std.os.linux.socketpair(AF.UNIX, SOCK.STREAM | SOCK.CLOEXEC, 0, &fds)`** 并解码 Linux `usize` errno；
@@ -367,7 +361,7 @@ pub const SegmentStore = struct {
 
 ### 3.1 挂起治理与资源预算（`tools.zig`）
 
-- **独立进程组与信号梯队**：进程使用 `std.process.spawn(io, .{ .pgid = 0, ... })`（Zig 0.17.1 实测支持在 `exec` 前建组），并配合 `std.os.linux.pidfd_open` 管理；**严禁使用只向单个 PID 发信号的 `Threaded.Child.kill()`**，而是由独立于 L2 轮次的 `JobManager` 统一向 `-pgid` 发送 `SIGTERM → 宽限期 → SIGKILL`，同时并行排空 stdout/stderr 管道防阻塞。
+- **独立进程组与信号梯队**：进程使用 `std.process.spawn(io, .{ .pgid = 0, ... })` 在 `exec` 前建立进程组，并配合 `std.os.linux.pidfd_open` 管理；**严禁使用只向单个 PID 发信号的 `Threaded.Child.kill()`**，而是由独立于 L2 轮次的 `JobManager` 统一向 `-pgid` 发送 `SIGTERM → 宽限期 → SIGKILL`，同时并行排空 stdout/stderr 管道防阻塞。
 - **双超时与低频 CPU 采样**：
   - `idle_timeout`（默认 30 秒，可配置）：`pidfd` 可读只表示进程退出，不代表 CPU 进展，因此以低频定时器采样 `/proc/<pid>/stat` 及子进程 CPU 时间配合输出字节数判断；无输出且 CPU 不增长超过 `idle_timeout` 时返回“疑似挂起”诊断，进程保留在 `JobManager` 中由模型通过 `job(action="wait"|"tail"|"kill")` 处置。
   - `hard_timeout`（默认 120 秒，受信配置设硬上限，模型可在上限内显式指定）：在空闲返回后继续计时，到期发组信号终止并等待回收退出后才释放作业槽位。
@@ -617,7 +611,7 @@ flowchart LR
 - **无头 / 无人审批默认行为**：无头模式（`zbit run`）遇到 `ask` 审批或全局 `deny` 时直接拒绝并返回退出码 `77`（除非显式 `--permission-mode auto|full-access` / `--dangerously-bypass-approvals`）。
 - **恢复策略关系**：`--resume` 恢复历史会话时，**历史冻结上下文（系统提示、工具 schema、模型参数）从 WAL 重建，但活动配置与权限策略强制采用当前实时规则**。
 
-**Skill 搜索路径**（默认，可通过 `skills.paths` 修改）：`<repo>/.zbit/skills` → `<repo>/.agents/skills` → `~/.config/zbit/skills` → `~/.agents/skills` → 插件里的 skills。同名时排在前面的生效。在 `/home/l/AI` 下运行时，会自动包含 `/home/l/AI/.agents/skills`。
+**Skill 搜索路径**（默认，可通过 `skills.paths` 修改）：`<repo>/.zbit/skills` → `<repo>/.agents/skills` → `~/.config/zbit/skills` → `~/.agents/skills` → 插件里的 skills。同名时排在前面的生效。
 
 **上下文文件**：读取 `AGENTS.md`，范围是从 `<repo>` 向上的父目录链，加上全局的 `~/.config/zbit/AGENTS.md`，在会话开始时冻结进系统提示。
 
@@ -1139,7 +1133,7 @@ sequenceDiagram
 
 | 步骤 | 内容 |
 |---|---|
-| 1 | 实测全局 `zig`（0.17.1）编译 `libvaxis`（v0.6.0 + `uucode`）含输入、渲染与终端恢复 |
+| 1 | 编译 `libvaxis` 并验证终端输入、渲染和退出后的终端恢复。 |
 | 2 | 搭项目骨架：`build.zig`、10 个文件的边界与 `§1` API 骨架；写入 [AGENTS.md](../AGENTS.md) 与 **`zig build check-arch`** 机械架构门禁（[check_arch.zig](../check_arch.zig)） |
 | 2b | **Tracer Bullet（曳光弹垂直切片）**：端到端闭环（`main → UnixSocketPair → serve → agent → llm → mock SSE → tool → store WAL 落盘 → tui`） |
 | 3 | `mem.zig`（`Segment { buf, len }`、堆固定 `ArenaPool`、`retain_with_limit`、`CountingAllocator`）+ `store.zig`（`FlockGuard`、`BlobStore`、`WalWriter/Reader` 规范 IR + CRC32 + Group-Commit + `torn_tail/mid_corrupt`） |
@@ -1161,12 +1155,12 @@ sequenceDiagram
 ## 六、项目文件结构
 
 ```
-apps/zbit/
+zbit/
 ├── build.zig            # 目标: check-arch, run, mock, bench, bench-suite, test, test-e2e, test-dst, test-golden, test-pty, test-sandbox, test-all；默认 Debug（发布传 -Doptimize=ReleaseFast）
-├── build.zig.zon        # 固定 Zig 0.17.1、libvaxis v0.6.0 与 uucode hash
-├── check_arch.zig       # AST 级机械架构门禁：std.zig.Ast @import 单向图、pub 边界、禁用 API 与 src/ 递归覆盖（24 模块）
+├── build.zig.zon        # 最低编译器版本、依赖来源与校验值
+├── check_arch.zig       # AST 级机械架构门禁：std.zig.Ast @import 单向图、pub 边界、禁用 API 与 src/ 递归覆盖
 ├── AGENTS.md            # 本地工程约束、禁忌清单与门禁命令
-├── README.md            # 项目概览与构建命令
+├── README.md            # 安装、首次连接与常用操作
 ├── docs/
 │   ├── DESIGN.md        # 架构基线、目标协议与演进 ADR
 │   ├── CAPABILITIES.md  # 主线入口、边界和回归依据
@@ -1205,7 +1199,7 @@ apps/zbit/
     ├── BASELINE_REPORT.md / FX_COMPARISON.md
 ```
 
-严格隔离原则：除 `/home/l/AI/apps/zbit/` 与按规范读写的 `~/.config/zbit/` 运行态目录外，不触碰外部 `ai`、`ai-llm`、Nginx 网关或模型部署目录。
+在独立工作目录和临时配置目录中测试。保留用户配置，不修改其他项目、网关或模型服务。
 
 ---
 
@@ -1226,16 +1220,16 @@ apps/zbit/
 ### 自动化测试与验证命令
 
 ```bash
-cd /home/l/AI/apps/zbit
-/home/l/.local/bin/zig build check-arch                   # 机械架构门禁：@import 单向图、pub 边界、禁用 API 静态扫描
-/home/l/.local/bin/zig build test -Doptimize=Debug        # 单元测试、Memory/UAF 与 LoopGuard/Compaction/Markdown 检查
-/home/l/.local/bin/zig build test-dst -Doptimize=Debug    # 跨模块 DST 状态机回归
-/home/l/.local/bin/zig build test-golden -Doptimize=Debug # Golden Traces 与负控金丝雀
-/home/l/.local/bin/zig build test-e2e -Doptimize=Debug    # 端到端 mock 服务器闭环
-/home/l/.local/bin/zig build test-pty                     # 真实 PTY TUI 回归
-/home/l/.local/bin/zig build test-sandbox                 # 当前宿主平台的沙箱回归
-/home/l/.local/bin/zig build test-all -Doptimize=Debug    # 上述全部测试组合
-/home/l/.local/bin/zig build -Doptimize=ReleaseFast       # 生产构建
+# 在仓库根目录运行
+zig build check-arch                   # 机械架构门禁：@import 单向图、pub 边界、禁用 API 静态扫描
+zig build test -Doptimize=Debug        # 单元测试、Memory/UAF 与 LoopGuard/Compaction/Markdown 检查
+zig build test-dst -Doptimize=Debug    # 跨模块 DST 状态机回归
+zig build test-golden -Doptimize=Debug # Golden Traces 与负控金丝雀
+zig build test-e2e -Doptimize=Debug    # 端到端 mock 服务器闭环
+zig build test-pty                     # 真实 PTY TUI 回归
+zig build test-sandbox                 # 当前宿主平台的沙箱回归
+zig build test-all -Doptimize=Debug    # 上述全部测试组合
+zig build -Doptimize=ReleaseFast       # 生产构建
 ```
 
 **Golden Traces（版本化黄金轨迹）、Compaction Probe Eval 与 Negative Controls（负控金丝雀）**：
@@ -1274,8 +1268,8 @@ cd /home/l/AI/apps/zbit
 
 | 风险 | 缓解措施 |
 |---|---|
-| `std.Io` API 在 Zig 0.17 仍在演进 | 固定 0.17.1；I/O 通过参数显式注入并集中封装在 `net.zig`/`tools.zig`，并发严格用 `std.Io.Group.concurrent` |
-| `libvaxis` 与 Zig 0.17.1 实际可用性 | 已固定 v0.6.0 commit + `uucode` 并通过真实 PTY 回归 |
+| 标准库 I/O 接口变化 | 显式传入 `std.Io`，将网络和进程操作集中在 `net.zig` 和 `tools.zig`。并发任务使用 `std.Io.Group.concurrent`。 |
+| 终端依赖升级影响输入和渲染 | 在依赖清单中固定 `libvaxis` 来源和校验值，升级时运行 PTY 回归测试。 |
 | `std.http.Client` 连接复用与定制请求体流写摩擦 | 首版关闭 Keep-Alive + 断流回滚重试确保零 `HttpConnectionClosing`，请求体零拷贝直写列为 §10.7 技术债按需演进 |
 | 自研正则与工作区遍历边界多 | 首版直接使用 `rg` 基线 + 进程内 SIMD 字面量快路径，确保语义严格对齐 |
 | 活动工作区文件被外部截短/修改 | `read` 对活动工作区分块读（禁止 `mmap` 防 `SIGBUS`），`edit` 校验版本摘要 |
@@ -1285,7 +1279,7 @@ cd /home/l/AI/apps/zbit
 
 ## 九、工程实施铁律
 
-1. **工具链与环境隔离**：直接使用全局已安装的 `zig`（`/home/l/.local/bin/zig`，0.17.1）。严禁擅自修改 `ai`、`ai-llm`、Nginx 网关、模型文件或现有其他 `apps/` 目录。
+1. **环境隔离**。按[贡献指南](../CONTRIBUTING.md)选用工具链。未经授权不得修改网关、模型、其他项目或宿主机上的服务。
 2. **文件边界与单向依赖**：严格保持 10 个源文件的单向依赖树（禁止循环引用）。除 `§ 1 公共 API` 外不加 `pub`；每个跨模块切片必须标明所有权标签；内部按固定 `// ════════════════ § N ...` 分区组织；每个里程碑提交前必须运行 `zig build check-arch && zig build test-all` 全绿。
 3. **五层内存与持久化纪律**：SSE 热循环保持零分配；`ArenaAllocator` 堆固定并采用 `retain_with_limit`；先停生产并 join 全部 worker 再 reset；`Segment` 按有效 `len` 发送；`blob → dir → wal` 显式 `fsync`，并用 `CountingAllocator` + `SafeAllocator` 在 Debug/ReleaseSafe 测试强制校验。WAL 坚持存规范内部 IR 与 `schema_ver` 前向兼容。
 4. **实事求是与硬件保护**：
@@ -1341,7 +1335,7 @@ cd /home/l/AI/apps/zbit
 | **阶段 2 命令隔离与 MCP** | 已交付基础能力 | 受限命令隔离、可信 MCP 注册表、本地发现与调用。协议范围与后续目标见第五节。 |
 | **阶段 2 子代理** | 部分实现 | 已支持运行时委派与子会话日志。会话树恢复和界面需联合验收。 |
 | **阶段 2 多端与扩展** | 规划 | 常驻宿主、远程接入、ACP、插件及独立会话分叉。 |
-| **技术债 TD-1：`tui.zig` 体量膨胀** | 已拆分 | [TUI 门面](../src/tui.zig) 与 14 个内部模块的边界由 [架构门禁](../check_arch.zig) 检查。 |
+| **技术债 TD-1：`tui.zig` 体量膨胀** | 已拆分 | [TUI 门面](../src/tui.zig) 与内部模块的边界由 [架构门禁](../check_arch.zig) 检查。 |
 | **技术债 TD-2：请求体零拷贝直写** | 📝 **已登记（按 §8 缓解策略延期）** | `src/llm.zig:assembleRequestJson` 目前在 L2 turn arena 组装完整 JSON body（每轮 `retain_with_limit` 回收），尚未实现由 `SegmentStore` 切片直接 `writev`/`iovec` 分段写出到 HTTP socket；实测阶段框架 CPU 开销已满足目标，列为后续极端大上下文优化项 |
 
 ### 10.8 ADR-7：统一存储派生、清理空壳命令与鼠标配置联动（`src/main.zig` + `src/agent.zig` + `src/serve.zig` + `src/tui.zig`）
@@ -1453,4 +1447,7 @@ cd /home/l/AI/apps/zbit
 
 ### 10.14 阶段 2 OS 沙箱与 MCP 客户端架构定稿
 
-基于 `main @ f169af2` 逐行代码审计与 Zig `0.17.1` / Linux Landlock / macOS Seatbelt / MCP 规范核验，锁定阶段 2 **Track 1（跨平台 OS 沙箱）** 与 **Track 2（MCP 客户端 Phase 2A）** 架构（ADR-21 ~ ADR-30）：严守 10 文件核心 / 24 模块门禁（不新增 `src/sandbox.zig` / `src/mcp.zig`），采取**「共享基础加固串行（PR C）→ 引擎双轨并行（PR A `src/tools.zig` ∥ PR B `src/ext.zig`）→ 集成与跨平台验收串行（PR D / PR E）」**交付顺序；明确补齐 `Registry.freeze()` 与 `tid >= builtin_count` 错配、缺失 `HOME` `.zbit` 信任提权、`--sandbox` 断链、会话级 `cwd`、`CancelScope`/`JobManager` 泄漏、`host_op_id` 及 `outcome_unknown` 等 7 项 P0 基础陷阱；Track 1 锁定 Linux `zbit --internal-sandbox` self-reexec（最低 Landlock ABI 3 含 `TRUNCATE`）+ macOS 固定经审计 Seatbelt profile（含非 SIP 负控）+ `SandboxEnforcement`（禁 `auto` 静默降级）与不可变单次 `Grant`；Track 2 锁定用户级可信 `mcp.json`、`2025-11-25` stdio NDJSON（预留 `2026-07-28` 适配器边界）、静态冻结 `mcp_search`/`mcp_call`（`refresh=true` 消解懒发现悖论）、9 元组缓存键、实时 Schema 失配拒执行、`readOnlyHint` 零授权效力及强制 WAL（`--no-save` 拒绝）。完整规格、PR 路线与安全/性能门禁见 [docs/SANDBOX_MCP_DESIGN.md](SANDBOX_MCP_DESIGN.md)。
+[沙箱与 MCP 客户端设计](SANDBOX_MCP_DESIGN.md) 记录了 ADR-21 至 ADR-30 的约束、交付顺序和验收条件。
+
+- `tools.zig` 负责命令隔离。Linux 使用 Landlock，macOS 使用 Seatbelt。隔离不可用时，`auto` 需要用户明确同意本次执行。
+- `ext.zig` 从可信用户配置加载 MCP 服务器。工具调用前校验实时 Schema 和授权。`readOnlyHint` 不授予权限，`--no-save` 模式拒绝需要持久日志的调用。

@@ -1,6 +1,16 @@
 # zbit 工程开发与发布规范（CONTRIBUTING）
 
-本文档定义 `zbit` 的日常开发分支模型、提交规范、版本管理、本地门禁及 GitHub Actions CI/CD 自动化发布流程。
+## 从源码构建
+
+使用发布包无需安装 Zig。从源码构建时，查看 [build.zig.zon](build.zig.zon) 的 `.minimum_zig_version` 确认最低版本。复现 CI 时，使用 [CI 工作流](.github/workflows/ci.yml) 选用的编译器。在仓库根目录运行以下命令。
+
+```sh
+zig version
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/zbit -v
+```
+
+本地构建产物位于 `zig-out/bin/`。运行 `./zig-out/bin/zbit` 即可体验当前分支。
 
 ---
 
