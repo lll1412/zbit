@@ -677,7 +677,7 @@ def check_apple_terminal(root: Path, env: dict[str, str], port: int, mock: MockO
                              desc="Markdown link on Apple Terminal")
             baseline = [row[:] for row in screen.backgrounds]
             assert b"\x1b[4m" in screen.raw_bytes
-            assert b"\x1b[58" not in screen.raw_bytes, "underline color can reset the canvas at a link"
+            assert not re.search(rb"\x1b\[58[:;]", screen.raw_bytes), "underline color can reset the canvas at a link"
             assert all(c is not None for row in baseline for c in row), "gap in the dark canvas"
             assert baseline[0][0] == (233 if indexed else (20, 19, 18))
             session.write(b"\x10")
@@ -687,17 +687,35 @@ def check_apple_terminal(root: Path, env: dict[str, str], port: int, mock: MockO
             session.wait_for(lambda s: "模型与上下文" not in s.full_text(), desc="close settings")
             assert screen.backgrounds == baseline, "settings backdrop survived dismissal"
 
-            session.write(b"/theme\r")
-            session.wait_for(lambda s: "设置 / 主题" in s.full_text(), desc="theme preview")
-            for arrow, label in ((b"A", "终端默认"), (b"B", "深色"), (b"B", "浅色"), (b"A", "深色")):
-                session.write(b"\x1b[" + arrow)
+            def preview(arrows: bytes, label: str) -> None:
+                session.write(b"/theme\r")
+                session.wait_for(lambda s: "设置 / 主题" in s.full_text(), desc="open theme preview")
+                session.write(arrows)
                 session.wait_for(lambda s: any("▸" in line and label in line for line in s.full_text().splitlines()),
                                  desc=f"preview {label}")
-                if label == "终端默认" and not indexed:
-                    assert screen.backgrounds[0][0] == (34, 39, 48), screen.backgrounds[0][0]
-            session.write(b"\x1b")
-            session.wait_for(lambda s: "设置 / 主题" not in s.full_text(), desc="cancel theme preview")
-            assert screen.backgrounds == baseline, "theme preview did not restore the canvas"
+
+            def dismiss(key: bytes) -> None:
+                session.write(key)
+                session.wait_for(lambda s: "设置 / 主题" not in s.full_text(), desc="dismiss theme picker")
+
+            up, down = b"\x1b[A", b"\x1b[B"
+            preview(up, "终端默认")
+            if not indexed:
+                assert screen.backgrounds[0][0] == (34, 39, 48), screen.backgrounds[0][0]
+            assert all(c is not None for row in screen.backgrounds for c in row), "canvas leaked through preview"
+            dismiss(b"\x1b")
+            assert screen.backgrounds == baseline, "cancelled preview did not restore the canvas"
+
+            preview(down, "浅色")
+            dismiss(b"\r")
+            assert screen.backgrounds[0][0] == (255 if indexed else (245, 242, 235))
+            assert all(c != baseline[0][0] for row in screen.backgrounds for c in row), "dark blocks on light theme"
+            preview(up * 2, "终端默认")
+            dismiss(b"\r")
+            assert screen.backgrounds[0][0] is None and screen.backgrounds[-1][-1] is None
+            preview(down, "深色")
+            dismiss(b"\r")
+            assert screen.backgrounds == baseline, "switching themes left stale colors"
         assert b"\x1b]12;rgb:1212/3434/5656" in screen.raw_bytes
         if indexed:
             assert b"48;5;" in screen.raw_bytes and b"38;5;" in screen.raw_bytes
