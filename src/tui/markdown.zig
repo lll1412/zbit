@@ -2081,6 +2081,7 @@ pub fn toolAction(lang: theme.Language, name: []const u8) []const u8 {
         .{ "read", lang.text("Read", "读取文件") },
         .{ "edit", lang.text("Edit", "修改文件") },
         .{ "write", lang.text("Write", "写入文件") },
+        .{ "apply_patch", lang.text("Apply patch", "应用补丁") },
         .{ "grep", lang.text("Grep", "搜索内容") },
         .{ "find", lang.text("Find", "查找文件") },
         .{ "glob", lang.text("Glob", "匹配路径") },
@@ -2103,8 +2104,8 @@ pub fn toolSemanticIcon(name: []const u8) []const u8 {
     const Glyph = theme.Glyph;
     const icons = .{
         .{ "bash", Glyph.command },   .{ "shell", Glyph.command },              .{ "exec", Glyph.command },
-        .{ "job", Glyph.background }, .{ "read", Glyph.read },                  .{ "write", Glyph.write },
-        .{ "edit", Glyph.change },    .{ "apply_patch", Glyph.change },         .{ "grep", Glyph.search },
+        .{ "job", Glyph.background }, .{ "read", Glyph.dot },                   .{ "write", Glyph.dot },
+        .{ "edit", Glyph.dot },       .{ "apply_patch", Glyph.dot },            .{ "grep", Glyph.search },
         .{ "find", Glyph.search },    .{ "glob", Glyph.search },                .{ "search", Glyph.search },
         .{ "ls", Glyph.directory },   .{ "todo", Glyph.plan },                  .{ "task", Glyph.agent },
         .{ "ask", Glyph.question },   .{ "ask_user_question", Glyph.question }, .{ "question", Glyph.question },

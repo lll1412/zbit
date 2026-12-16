@@ -1179,7 +1179,7 @@ pub const ListViewport = struct {
     }
 };
 
-/// Text-presentation symbols composed of single-cell glyphs (immutable_shared).
+/// Single-cell, text-presentation symbols. Values are immutable_shared.
 /// Separators, tree rails, swatches and the wordmark are layout, not icons.
 pub const Glyph = struct {
     pub const cursor = "›";
@@ -1194,12 +1194,8 @@ pub const Glyph = struct {
     pub const plan = "≡";
     pub const favorite = "★";
     pub const steer = "↑";
-    pub const speed = "▸▸";
     pub const context = "◔";
-    pub const cache = "◎";
-    pub const read = "▤";
-    pub const write = "↧";
-    pub const change = "✎";
+    pub const dot = "•";
     pub const added = "+";
     pub const image = "▧";
     pub const rewind = "↺";

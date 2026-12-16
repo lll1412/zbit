@@ -330,7 +330,7 @@ fn renderWorkbenchActivity(body: vaxis.Window, tokens: ThemeTokens, state: *cons
     const win = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(row), .width = width, .height = 1 });
     const col: u16 = if (vr.in_group) Layout.timeline_col_offset else 0;
     // Expanded groups keep the live spinner on the parent only.
-    const glyph: []const u8 = if (vr.is_active) (if (vr.in_group) "•" else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
+    const glyph: []const u8 = if (vr.is_active) (if (vr.in_group) Glyph.dot else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
     const fg = if (vr.level == 2) tokens.err else if (vr.is_active) tokens.accent else tokens.fg_secondary;
     const style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = vr.is_active };
     _ = win.printSegment(.{ .text = glyph, .style = style }, .{ .col_offset = col, .wrap = .none });
@@ -500,9 +500,8 @@ fn toolCategoryIconColor(tool_name: []const u8, level: u8, tokens: ThemeTokens) 
     if (level == 3) return tokens.fg_muted;
     if (level == 0) return tokens.accent;
     if (std.mem.eql(u8, tool_name, "bash") or std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "exec") or std.mem.eql(u8, tool_name, "run") or std.mem.eql(u8, tool_name, "job")) return tokens.accent;
-    if (std.mem.eql(u8, tool_name, "read") or std.mem.eql(u8, tool_name, "view") or std.mem.eql(u8, tool_name, "open") or std.mem.eql(u8, tool_name, "glob") or std.mem.eql(u8, tool_name, "ls") or std.mem.eql(u8, tool_name, "list")) return tokens.link;
-    if (std.mem.eql(u8, tool_name, "write")) return tokens.ok;
-    if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "apply_patch") or std.mem.eql(u8, tool_name, "patch") or std.mem.eql(u8, tool_name, "replace")) return tokens.warn;
+    if (std.mem.eql(u8, tool_name, "view") or std.mem.eql(u8, tool_name, "open") or std.mem.eql(u8, tool_name, "glob") or std.mem.eql(u8, tool_name, "ls") or std.mem.eql(u8, tool_name, "list")) return tokens.link;
+    if (std.mem.eql(u8, tool_name, "patch") or std.mem.eql(u8, tool_name, "replace")) return tokens.warn;
     if (std.mem.eql(u8, tool_name, "grep") or std.mem.eql(u8, tool_name, "search") or std.mem.eql(u8, tool_name, "find") or std.mem.eql(u8, tool_name, "web_search") or std.mem.eql(u8, tool_name, "fetch")) return tokens.accent_alt;
     return tokens.ok;
 }
@@ -1718,7 +1717,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
                     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = row_bg } });
                     const st: vaxis.Style = .{ .fg = if (state.focus_layout) tokens.link else tokens.fg_secondary, .bg = row_bg, .bold = state.focus_layout, .ul_style = if (reviewable) .single else .off };
-                    _ = row_win.printSegment(.{ .text = if (state.focus_layout) Glyph.change ++ " " else " " ++ Glyph.change ++ " ", .style = .{ .fg = if (state.focus_layout) tokens.accent else tokens.warn, .bg = row_bg, .bold = true } }, .{ .col_offset = 0 });
+                    _ = row_win.printSegment(.{ .text = if (state.focus_layout) Glyph.dot ++ " " else " " ++ Glyph.dot ++ " ", .style = .{ .fg = if (state.focus_layout) tokens.accent else tokens.warn, .bg = row_bg, .bold = true } }, .{ .col_offset = 0 });
                     const hint = reviewable and marked_w >= 52;
                     const end = marked_w -| @as(u16, if (hint) 19 else 1);
                     var col: u16 = if (state.focus_layout) 2 else 3;
@@ -3586,14 +3585,13 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const hints = focusHints(state);
     const priority = notice.len > 0 or state.queue.focused or state.focus_key != null or state.popup_rect.active;
     const action = if (activity_visible or state.isModalOpen()) null else state.currentAction();
-    // Reserve the longer localized cache label in either language. Below
-    // 64 columns the compact meter leaves room for completion shortcuts.
-    const cache_label_cols: u16 = if (w >= 64) 5 else 0;
+    // Keep five cells for the rate (including ~) and the same label
+    // width for "命中" and "Hit", even when only the short unit fits.
     const compact = w >= 36 and w < 52;
-    const speed_cols: u16 = if (compact) 13 else 15;
+    const speed_cols: u16 = if (compact) 10 else 13;
     const context_cols: u16 = if (w >= 100) 14 else 8;
     const right_pad: u16 = if (compact) 1 else 2;
-    const cache_cols = 6 + cache_label_cols + right_pad;
+    const cache_cols = 5 + 4 + right_pad;
     const width = if (w < 36) speed_cols else speed_cols + context_cols + cache_cols;
     const x = w -| width;
     const end = x -| 1;
@@ -3647,10 +3645,8 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     state.metrics_rect = .{ .active = true, .x0 = x, .x1 = w, .y0 = y, .y1 = y + 1 };
     const full = w >= 100;
     const icon: vaxis.Style = .{ .fg = tokens.link, .bg = tokens.bg_surface, .bold = true };
-    // Keep the unit still when the live estimate (~1000) settles (1000).
-    const speed_end = x + 8;
+    const speed_end = x + 5;
     const rate_w = bar.gwidth(rate);
-    try drawField(fa, bar, 0, x, x + 2, Glyph.speed, icon);
     try drawField(fa, bar, 0, speed_end - rate_w, speed_end, rate, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true });
     try drawField(fa, bar, 0, speed_end + 1, x + speed_cols - 1, if (compact) "t/s" else "tok/s", secondary);
     if (w < 36) return overflow;
@@ -3666,9 +3662,8 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const ctx_icon = Glyph.contextGauge(used > 0 and capacity > 0, pct);
     try drawField(fa, bar, 0, ctx, ctx + 2, ctx_icon, if (pct >= 80) .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true } else icon);
     try drawField(fa, bar, 0, ctx + 2, hit - 1, usage, if (pct >= 80) .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true } else plain);
-    try drawField(fa, bar, 0, hit, hit + 2, Glyph.cache, icon);
-    const value_x = hit + 2 + cache_label_cols;
-    if (cache_label_cols > 0) try drawField(fa, bar, 0, hit + 2, value_x, state.language().text("Hit", "命中"), secondary);
+    const value_x = hit + 5;
+    try drawField(fa, bar, 0, hit, value_x, state.language().text("Hit", "命中"), secondary);
     try drawField(fa, bar, 0, value_x, w - right_pad, cache, plain);
     return overflow;
 }
@@ -4274,7 +4269,7 @@ fn renderApprovalPreviewHeader(
     }
     var col: u16 = 0;
     const base_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = if (tokens.workbench) tokens.link else tokens.fg_primary, .bg = bg, .bold = true };
-    const path_txt = try fa.print(Glyph.change ++ " {s}  ", .{if (b.path.len > 0) b.path else "(file)"});
+    const path_txt = try fa.print(Glyph.dot ++ " {s}  ", .{if (b.path.len > 0) b.path else "(file)"});
     const add_txt = try fa.print("+{d} ", .{b.added});
     const rem_txt = try fa.print("−{d}", .{b.removed});
     const mode_hint = if (b.split) (if (focus) "[t] 并排    " else "[t] split   ") else (if (focus) "[t] 统一    " else "[t] unified ");
@@ -4312,7 +4307,7 @@ fn buildApprovalPreviewBlock(
             dd.* = d.*;
             const split = diff_mod.chooseSplit(width, split_toggled);
             const lay = try diff_mod.layoutRows(fa, dd, .{ .split = split, .max_rows = if (max_rows > 1) max_rows - 1 else max_rows });
-            const header = try fa.print(Glyph.change ++ " {s}  +{d} −{d}{s}", .{
+            const header = try fa.print(Glyph.dot ++ " {s}  +{d} −{d}{s}", .{
                 if (d.path.len > 0) d.path else "(file)",
                 d.added,
                 d.removed,
@@ -6124,9 +6119,9 @@ fn renderFocusContext(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
         "";
     const stats = [_]struct { name: []const u8, value: []const u8 = "" }{
         .{ .name = title },
-        .{ .name = state.language().text(Glyph.speed ++ " Turn decode", Glyph.speed ++ " 本轮解码"), .value = try usageRate(fa, turn_rate, turn_detail) },
-        .{ .name = state.language().text(Glyph.context ++ "  Context", Glyph.context ++ "  上下文"), .value = if (turn.prompt > 0) try fa.print("{s}{d} / {d} tokens", .{ if (turn.prompt_estimated) "~" else "", turn.prompt, turn.window }) else if (latest) fmt_prompt else "—" },
-        .{ .name = state.language().text(Glyph.cache ++ "  Cache hit", Glyph.cache ++ "  缓存命中"), .value = if (turn.cache_inputs > 0) try state.language().print(fa, "{d:>3}%   {d} / {d} tokens reused", "{d:>3}%   复用 {d} / {d} tokens", .{ turn.cache_hits *| 100 / turn.cache_inputs, turn.cache_hits, turn.cache_inputs }) else if (latest and cache_known) try state.language().print(fa, "{d:>3}%   {d} / {d} tokens reused", "{d:>3}%   复用 {d} / {d} tokens", .{ state.kv_pct, state.cached_tokens, prompt }) else "—" },
+        .{ .name = state.language().text("Turn decode", "本轮解码"), .value = try usageRate(fa, turn_rate, turn_detail) },
+        .{ .name = state.language().text("Context", "上下文"), .value = if (turn.prompt > 0) try fa.print("{s}{d} / {d} tokens", .{ if (turn.prompt_estimated) "~" else "", turn.prompt, turn.window }) else if (latest) fmt_prompt else "—" },
+        .{ .name = state.language().text("Cache hit", "缓存命中"), .value = if (turn.cache_inputs > 0) try state.language().print(fa, "{d:>3}%   {d} / {d} tokens reused", "{d:>3}%   复用 {d} / {d} tokens", .{ turn.cache_hits *| 100 / turn.cache_inputs, turn.cache_hits, turn.cache_inputs }) else if (latest and cache_known) try state.language().print(fa, "{d:>3}%   {d} / {d} tokens reused", "{d:>3}%   复用 {d} / {d} tokens", .{ state.kv_pct, state.cached_tokens, prompt }) else "—" },
         .{ .name = if (latest and active) state.language().text("Current call", "当前调用") else state.language().text("Last call", "最近调用"), .value = if (latest) try usageRate(fa, rate, call_detail) else if (turn.last_rate > 0) try usageRate(fa, try rateLabel(fa, turn.last_rate, false), "") else "—" },
         .{ .name = state.language().text("First delta", "首个增量"), .value = if (turn.first_delta_ms) |ms| try fa.print("{d} ms", .{ms}) else "—" },
         .{ .name = state.language().text("Tool time", "工具累计"), .value = if (turn.tool_ms) |ms| try fa.print("{d} ms", .{ms}) else "—" },

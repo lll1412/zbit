@@ -661,7 +661,8 @@ test "workbench keeps model, effort, rules and meters anchored during feedback" 
             try std.testing.expect(!try h.screenHas("Ctrl+P"));
             const editor = h.state.composer_rect;
             const model = try locate(&h, "test-model");
-            const rate = try locate(&h, "▸▸");
+            const unit = if (cols < 52) "t/s" else "tok/s";
+            const rate = try locate(&h, unit);
             try std.testing.expectEqual(@as(u16, 23), rate.row);
             try std.testing.expectEqual(@as(u16, if (cols < 90) 22 else 23), model.row);
             for ([_][]const u8{ "draft", "/", "@", "" }, 0..) |text, step| {
@@ -672,7 +673,7 @@ test "workbench keeps model, effort, rules and meters anchored during feedback" 
                 h.state.ctrl_c_armed = step == 3;
                 try h.render();
                 try std.testing.expectEqual(model, try locate(&h, "test-model"));
-                try std.testing.expectEqual(rate, try locate(&h, "▸▸"));
+                try std.testing.expectEqual(rate, try locate(&h, unit));
                 try std.testing.expectEqual(editor, h.state.composer_rect);
             }
             try std.testing.expect(try h.screenHas(h.state.language().text("Ctrl+C again to quit", "再按 Ctrl+C 退出")));
@@ -686,7 +687,7 @@ test "workbench keeps model, effort, rules and meters anchored during feedback" 
             try h.render();
             try std.testing.expectEqual(head, try locate(&h, "model-"));
             try std.testing.expectEqual(tail, try locate(&h, "35B ·"));
-            try std.testing.expectEqual(rate, try locate(&h, "▸▸"));
+            try std.testing.expectEqual(rate, try locate(&h, unit));
         }
     }
 }
@@ -1486,7 +1487,7 @@ test "focus turn footer: live first delta clock, per-call rates, cache coverage 
     );
     try h.render();
     try std.testing.expectEqual(speed, try locate(&h, "tok/s"));
-    try std.testing.expect(try h.screenHas("◎ 命中 50%"));
+    try std.testing.expect(try h.screenHas("命中 50%"));
     h.state.md.clock_override_ms = 80000;
     state_mod.updateLiveStreamTps(&h.state, 10);
     h.state.md.clock_override_ms = 80100;
@@ -1499,7 +1500,7 @@ test "focus turn footer: live first delta clock, per-call rates, cache coverage 
     try h.render();
     try std.testing.expect(try h.screenHas("200 tok/s"));
     try std.testing.expect(!try h.screenHas("~200 tok/s"));
-    try std.testing.expect(try h.screenHas("◎ 命中 75%"));
+    try std.testing.expect(try h.screenHas("命中 75%"));
     try std.testing.expectEqual(400, h.state.md.currentMetrics().?.output);
     try h.state.md.appendUserMessage(gpa, "Second question");
     h.state.beginMetrics();
@@ -1507,7 +1508,7 @@ test "focus turn footer: live first delta clock, per-call rates, cache coverage 
         \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_stats","prompt_tokens":480,"cached_tokens":0,"cache_reported":false,"completion_tokens":100,"completion_estimated":true,"tok_per_sec":160}}
     );
     try h.render();
-    try std.testing.expect(try h.screenHas("◎ 命中 —"));
+    try std.testing.expect(try h.screenHas("命中 —"));
     try std.testing.expect(try h.screenHas("~160 tok/s"));
     try std.testing.expect(!try h.screenHas("200 tok/s"));
     try std.testing.expectEqual(400, h.state.session_cache_inputs);
@@ -1528,7 +1529,7 @@ test "focus turn footer: live first delta clock, per-call rates, cache coverage 
         \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_stats","prompt_tokens":500,"cached_tokens":0,"completion_tokens":1,"tok_per_sec":22}}
     );
     try h.render();
-    try std.testing.expect(try h.screenHas("◎ 命中 0%"));
+    try std.testing.expect(try h.screenHas("命中 0%"));
     try std.testing.expectEqual(900, h.state.session_cache_inputs);
     h.state.md.reset(gpa);
     try std.testing.expect(h.state.md.currentMetrics() == null);
@@ -1873,11 +1874,11 @@ test "workbench keeps the transcript anchored while opening settings and shows r
     try h.state.md.feedText(gpa, "first-answer\n");
     try h.render();
     const pos = try locate(&h, "first-message");
-    const foot = try locate(&h, "◎");
+    const foot = try locate(&h, "命中");
     try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
     try h.render();
     try std.testing.expectEqual(pos, try locate(&h, "first-message"));
-    try std.testing.expectEqual(foot, try locate(&h, "◎"));
+    try std.testing.expectEqual(foot, try locate(&h, "命中"));
     try press(&h, .{ .codepoint = vaxis.Key.escape });
     try press(&h, .{ .codepoint = 'b', .mods = .{ .ctrl = true } });
     try h.render();
@@ -1889,7 +1890,7 @@ test "workbench keeps the transcript anchored while opening settings and shows r
     try std.testing.expect(try h.screenHas("src/real.zig"));
     try std.testing.expect(try h.screenHas("+15 −3"));
     try std.testing.expect(try h.screenHas("● test"));
-    try std.testing.expectEqual(foot, try locate(&h, "◎"));
+    try std.testing.expectEqual(foot, try locate(&h, "命中"));
 }
 
 test "workbench uses one action marker with a reduced motion fallback" {
@@ -1914,7 +1915,8 @@ test "workbench uses one action marker with a reduced motion fallback" {
     try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
     h.state.is_running = false;
     try h.render();
-    try std.testing.expectEqual(start, try locate(&h, "▤ 读取文件"));
+    try std.testing.expectEqual(start, try locate(&h, "• 读取文件"));
+    try std.testing.expectEqual(h.state.tokens().ok, h.vx.screen.readCell(start.col, start.row).?.style.fg);
 }
 
 test "workbench only animates pending actions until their response or error" {
@@ -1964,9 +1966,10 @@ test "workbench language redraws cached turns and keeps original messages and us
         try std.testing.expectEqual(position, try locate(&h, "222 tok/s"));
         try std.testing.expect(!try h.screenHas("Turn #1"));
         try std.testing.expect(!try h.screenHas("第 1 轮"));
-        for ([_][]const u8{ "▸▸", "○", "◎" }) |icon| try std.testing.expectEqual(position.row, (try locate(&h, icon)).row);
-        try std.testing.expectEqual(opt == 1, try h.screenHas("▤ Read"));
-        try std.testing.expectEqual(opt == 0, try h.screenHas("▤ 读取文件"));
+        try std.testing.expectEqual(position.row, (try locate(&h, "○")).row);
+        try std.testing.expectEqual(position.row, (try locate(&h, if (opt == 1) "Hit  80%" else "命中 80%")).row);
+        try std.testing.expectEqual(opt == 1, try h.screenHas("• Read"));
+        try std.testing.expectEqual(opt == 0, try h.screenHas("• 读取文件"));
     }
 }
 
@@ -1986,7 +1989,7 @@ test "workbench modals separate the panel from the canvas without relying on ter
 
         try std.testing.expectEqual((try locate(&h, "Heading")).row + 1, (try locate(&h, "Paragraph")).row);
         try std.testing.expect(try h.screenHas("╭─ zig"));
-        for ([_][]const u8{ "Heading", "Paragraph", "const n", "▸▸" }) |text| {
+        for ([_][]const u8{ "Heading", "Paragraph", "const n", "tok/s" }) |text| {
             const pos = try locate(&h, text);
             try std.testing.expectEqual(t.bg_canvas, h.vx.screen.readCell(pos.col, pos.row).?.style.bg);
         }
@@ -2390,7 +2393,7 @@ test "file summary advertises only available diffs and click schedules a frame w
         });
         try h.state.md.feedText(alloc, "done\n");
         try h.render();
-        const row = try locate(&h, "✎ src/main.zig");
+        const row = try locate(&h, "• src/main.zig");
         try std.testing.expectEqual(available, try h.screenHas("Ctrl+D"));
         try mouseAt(&h, row.col + 3, row.row, .motion);
         try h.render();
@@ -2930,7 +2933,7 @@ fn uxHasEscVerb(row: []const u8) bool {
         rest = std.mem.trimStart(u8, rest, " ");
         if (rest.len == 0) continue;
         const c = rest[0];
-        if (c >= 0xE3 or std.ascii.isAlphabetic(c)) return true; // ASCII verb or CJK verb; not `▸▸`
+        if (c >= 0xE3 or std.ascii.isAlphabetic(c)) return true; // ASCII or CJK verb.
     }
     return false;
 }
@@ -3745,7 +3748,7 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     try clickAt(&h, mark.col, mark.row);
     try h.render();
     try std.testing.expectEqual(mark, try locate(&h, "● 读取文件"));
-    try std.testing.expect(try h.screenHas("▤ 读取文件"));
+    try std.testing.expect(try h.screenHas("• 读取文件"));
     var active: usize = 0;
     for (h.vx.screen.buf) |cell| {
         if (std.mem.eql(u8, cell.char.grapheme, "●")) active += 1;
@@ -3809,9 +3812,10 @@ test "workbench meters stay anchored with compact gaps at every breakpoint" {
         const origin = try locate(&h, "问");
         const prompt = try locate(&h, "›");
         try std.testing.expectEqual(@as(u16, 0), prompt.col);
-        const speed = try locate(&h, "▸▸");
+        try std.testing.expect(!try h.screenHas("▸▸"));
+        try std.testing.expect(!try h.screenHas("◎"));
         const usage = try locate(&h, "○");
-        const cache = try locate(&h, "◎");
+        const cache = try locate(&h, "命中 —");
         const unit = try locate(&h, if (width < 52) "t/s" else "tok/s");
         for ([_]u32{ 7, 84, 214, 1000 }) |rate| {
             const m = h.state.md.currentMetrics().?;
@@ -3819,17 +3823,18 @@ test "workbench meters stay anchored with compact gaps at every breakpoint" {
             m.record(3200, 16000, false, 1600, 3000, false, rate);
             try h.render();
             try std.testing.expectEqual(origin, try locate(&h, "问"));
-            try std.testing.expectEqual(speed, try locate(&h, "▸▸"));
             try std.testing.expectEqual(usage, try locate(&h, "◔"));
-            try std.testing.expectEqual(cache, try locate(&h, if (width >= 64) "◎ 命中 50%" else "◎ 50%"));
+            try std.testing.expectEqual(cache, try locate(&h, "命中 50%"));
+            try std.testing.expect(h.state.metricsAt(@intCast(unit.row), @intCast(unit.col)));
+            try std.testing.expect(h.state.metricsAt(@intCast(cache.row), @intCast(cache.col)));
             try std.testing.expectEqual(unit, try locate(&h, if (width < 52) "t/s" else "tok/s"));
         }
-        try std.testing.expectEqual(speed, try locate(&h, "▸▸  1000 "));
+        try std.testing.expectEqual(unit.col - 5, (try locate(&h, "1000 ")).col);
         h.state.panel.fieldPtr(.language).selected_opt = 1;
         state_mod.syncLocalStateFromPanelField(&h.state, .language);
         try h.render();
-        try std.testing.expectEqual(speed, try locate(&h, "▸▸  1000 "));
-        try std.testing.expectEqual(cache, try locate(&h, if (width >= 64) "◎ Hit  50%" else "◎ 50%"));
+        try std.testing.expectEqual(unit.col - 5, (try locate(&h, "1000 ")).col);
+        try std.testing.expectEqual(cache, try locate(&h, "Hit  50%"));
         h.state.md.currentMetrics().?.live_rate = 1000;
         try h.render();
         try std.testing.expectEqual(unit, try locate(&h, if (width < 52) "t/s" else "tok/s"));
@@ -3849,7 +3854,7 @@ test "workbench group headings start at their first label and share a divider" {
     h.state.focus_layout = true;
     const cases = .{
         .{ '1', "模型与上下文", "模型 " },
-        .{ '2', "暂无回合记录", "▸▸ 本轮解码" },
+        .{ '2', "暂无回合记录", "本轮解码" },
         .{ '4', "当前会话", "工作区" },
         .{ '5', "输入", "Enter " },
         .{ '6', "显示详细度", "预设" },
@@ -3874,16 +3879,15 @@ test "workbench group headings start at their first label and share a divider" {
     }
 }
 
-test "workbench icons and animated frames fit their reserved terminal cells" {
+test "workbench icons and animated frames occupy exactly one terminal cell" {
     var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
     defer h.deinit();
     const win = h.vx.window();
     inline for (@typeInfo(theme.Glyph).@"struct".decl_names) |name| {
         const mark = @field(theme.Glyph, name);
         if (@typeInfo(@TypeOf(mark)) == .pointer) {
-            const cells: u16 = if (std.mem.eql(u8, name, "speed")) 2 else 1;
-            try std.testing.expectEqual(cells, win.gwidth(mark));
-            try std.testing.expectEqual(cells, theme.utf8DisplayWidth(mark));
+            try std.testing.expectEqual(1, win.gwidth(mark));
+            try std.testing.expectEqual(1, theme.utf8DisplayWidth(mark));
         }
     }
     h.state.shimmer_enabled = true;
