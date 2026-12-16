@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import quality_e2e as q
-import tui_pty_e2e as pty
+import tui_e2e_lib as pty
 
 
 class Routing(unittest.TestCase):
@@ -116,6 +116,7 @@ class Routing(unittest.TestCase):
         self.env.update(TERM="xterm-256color", COLORTERM="truecolor", LC_ALL="en_US.UTF-8")
         self.cli("config", "set", "model", "fixture-text")
         self.cli("config", "set", "tui.theme", "dark")
+        # Patch the module where PtySession resolves ZBIT_BIN, even before zig-out exists.
         with patch.object(pty, "ZBIT_BIN", binary):
             session = pty.PtySession(self.ws, self.env, cols=110, rows=32, extra_args=list(args))
         try:
