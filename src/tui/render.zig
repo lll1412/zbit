@@ -130,6 +130,19 @@ fn syncCursorColor(vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState,
     state.applied_cursor_color = rgb;
 }
 
+// Resolve to terminal colors only after composing the whole frame. Theme
+// blending, contrast and modal layout need RGB. The diff cache needs the
+// same colors that the terminal actually received.
+fn presentFrame(vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, indexed: bool) !void {
+    if (indexed) {
+        for (vx.screen.buf) |*cell| {
+            cell.style.fg = theme.indexedColor(cell.style.fg);
+            cell.style.bg = theme.indexedColor(cell.style.bg);
+        }
+    }
+    try vx.render(tty_w);
+}
+
 pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
     // 全部每帧临时切片在 frame_arena 上分配，保证借用至 vx.render() 完结（消除 UAF）
     if (state.frame_arena == null) {
@@ -1094,7 +1107,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const lang = state.language();
             renderTinyTerminalNotice(win, tokens, if (state.panel.open) lang.text("Resize to 20x6", "请放大至 20x6") else lang.text("Resize to 20x4", "请放大至 20x4"));
         }
-        try vx.render(tty_w);
+        try presentFrame(vx, tty_w, state.indexed_colors);
         return;
     }
 
@@ -1146,7 +1159,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         if (floating) try renderCenteredPanel(fa, win, tokens, state);
         try renderImagePreview(fa, win, state, tokens);
         state_mod.recomputeHoverAtLastMousePos(vx, state);
-        try vx.render(tty_w);
+        try presentFrame(vx, tty_w, state.indexed_colors);
         return;
     }
 
@@ -2034,7 +2047,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     state.presented_approval_seq = rendered_approval_seq;
 
     state_mod.recomputeHoverAtLastMousePos(vx, state);
-    try vx.render(tty_w);
+    try presentFrame(vx, tty_w, state.indexed_colors);
 }
 
 // All modals cover the root viewport. Tint the exposed cells once, including
@@ -5177,11 +5190,12 @@ pub fn renderTextWithDetectedLinks(
         if (lk.byte_end > lk.byte_start and lk.byte_end <= text.len) {
             const seg = clipSliceToCols(win, text[lk.byte_start..lk.byte_end], max_width -| col);
             if (seg.len > 0) {
+                // A plain underline inherits the link ink. An explicit color makes
+                // vaxis emit SGR 58:2:: even in legacy mode, which can reset the background.
                 const link_style: vaxis.Style = .{
                     .fg = accent_fg,
                     .bg = base_style.bg,
                     .bold = base_style.bold,
-                    .ul = accent_fg,
                     .ul_style = .single,
                 };
                 _ = win.printSegment(.{
@@ -5232,13 +5246,12 @@ pub fn renderWrappedSpansRow(
             .italic = is_italic,
             .strikethrough = is_strike,
         } else switch (sp.kind) {
-            .link_label => .{ .fg = tokens.link, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike, .ul = tokens.link, .ul_style = .single },
+            .link_label => .{ .fg = tokens.link, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike, .ul_style = .single },
             .link_url => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike },
             .strike => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = true },
             else => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike },
         };
         if (sp.uri.len > 0 and is_code) {
-            style.ul = tokens.link;
             style.ul_style = .single;
         }
         const raw_txt = if (sp.kind == .link_url and std.mem.eql(u8, sp.text, sp.uri))
