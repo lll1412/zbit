@@ -1,7 +1,7 @@
 # zbit 阶段 2 跨平台 OS 沙箱与 MCP 客户端架构设计（ADR-21 ~ ADR-30）
 
-> **基线**：`main @ f169af2`（`v0.4.0` / Zig `0.17.1` / 10 文件无环核心 & 24 模块 AST 架构门禁）。  
-> **核心结论**：Track 1（跨平台 OS 沙箱）与 Track 2（MCP 客户端 Phase 2A）均 **GO（带前置条件）**，但采取**「共享基础先行 → 引擎双轨并行 → 集成与验收串行」**路线；严守既有 24 模块门禁，**不新增 `src/sandbox.zig` 或 `src/mcp.zig`**，并先修复现网 `main` 上已暴露的 7 项 P0 基础陷阱，再开放默认启用。
+> 本文记录 [f169af2](https://github.com/lll1412/zbit/tree/f169af2e143f606db701073bac7222ad4536cb40) 时的设计和代码位置。当前可用功能见[功能清单](CAPABILITIES.md)。
+> 先解决共享的权限、会话和资源管理问题，再分别在 `tools.zig` 和 `ext.zig` 中实现沙箱与 MCP 客户端，最后进行跨平台联合验收。保持现有模块边界。
 
 ---
 
@@ -74,11 +74,11 @@
 
 ## 三、Track 1：跨平台 OS 沙箱（Linux Landlock + macOS Seatbelt）
 
-### 3.1 子进程边界与 Zig 0.17.1 启动架构
+### 3.1 子进程边界与启动方式
 
 `src/tools.zig:1462–1469` 统一通过 `std.process.spawn` 启动 `/bin/sh -c <command>` 并设置 `.pgid = 0`；`job` 仅管理由 `bash` 派生的任务，无独立 spawn 路径。因此，在 `executeBash` 建立单一受控启动边界即可同时覆盖前台与后台 shell（不自动覆盖 MCP 服务器、进程内文件工具或 `main.zig:3314` 的 updater）。
 
-经核查已安装的 Zig `0.17.1` 标准库源码（`process.zig:383–459`、`Io/Threaded.zig:15366–15554,15976–16024,17417–17677`、`process.zig:321–326`）：
+设计时检查了[该提交所用工具链](https://github.com/lll1412/zbit/blob/f169af2e143f606db701073bac7222ad4536cb40/build.zig.zon)中的 `process.zig` 和 `Io/Threaded.zig`。以下两点决定了子进程的启动方式。
 - `std.process.SpawnOptions` **无 pre-exec 回调**，没有在子进程 `execve` 前插入 Landlock 系统调用的公开挂钩；
 - `zbit` 为多线程进程，Zig 自身在 `Io/Threaded.zig:15433–15441` 明确警示多线程 `fork` 后的分配器死锁风险，且 `process.zig:321–326` 禁止在 fork 子进程调用 `std.process.replace`。**MVP 明确拒绝自维护第二套多线程 post-fork raw-syscall 启动器**。
 
@@ -109,9 +109,9 @@ agent.Session
 
 ### 3.2 Linux Landlock 系统调用与最低 ABI 3 基线
 
-Zig `0.17.1` 已内置架构相关的 `std.os.linux.SYS` 枚举（`os/linux/syscalls.zig` 已核实 `X64` 与 `Arm64` 均为 `444/445/446`），但无高层 Landlock 封装。全部 Linux 实现须以 `comptime builtin.os.tag == .linux` 隔离：
+该工具链提供架构相关的 `std.os.linux.SYS` 枚举（`os/linux/syscalls.zig` 已核实 `X64` 与 `Arm64` 均为 `444/445/446`），但无高层 Landlock 封装。全部 Linux 实现须以 `comptime builtin.os.tag == .linux` 隔离。
 
-| 操作 | Zig 0.17.1 原语 | 关键约束 |
+| 操作 | 标准库原语 | 关键约束 |
 |---|---|---|
 | 探测 ABI / 创建 ruleset | `std.os.linux.syscall3(.landlock_create_ruleset, ...)` | 统一使用符号标签，**禁止硬编码系统调用号** |
 | 添加路径规则 | `std.os.linux.syscall4(.landlock_add_rule, ...)` | 规则类型 `LANDLOCK_RULE_PATH_BENEATH = 1` |
