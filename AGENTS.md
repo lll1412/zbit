@@ -1,6 +1,6 @@
 # zbit Local Engineering Handbook (AGENTS.md)
 
-This directory contains `zbit`, a high-performance Zig `0.17.1` coding agent harness.
+Zbit is a terminal coding agent. See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions and toolchain requirements.
 All changes MUST obey the architectural invariants below, enforced mechanically by `zig build check-arch`.
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture specification, protocol contracts, and confirmed ADRs.
 
@@ -37,14 +37,14 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 
 ## 2. File Layout, AST Arch Gate & `pub` Boundary
 
-- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`25` registered modules: 10 top-level + 15 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
+- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` against its module registry, failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
 - Every top-level file in `src/` starts with a module boundary header and organizes sections with:
   `// ════════════════ § 1 公共 API ════════════════`
   `// ════════════════ § 2 ... ════════════════`
 - In top-level `src/*.zig` files, top-level `pub ` declarations are **ONLY** allowed in `§ 1 公共 API`. No top-level `pub ` may appear after `§ 2` begins.
 - Every cross-module slice or pointer parameter/return must document ownership (`borrowed_in_cb`, `copied_by_callee`, `owned_transfer`, or `immutable_shared`).
 
-## 3. Zig 0.17.1 & 5-Tier Memory Rules
+## 3. Memory ownership, I/O and resource lifetimes
 
 - Entry point: `pub fn main(init: std.process.Init) !void`. Pass `io: std.Io` and `std.mem.Allocator` explicitly.
 - Containers: `std.ArrayList(T) = .empty`; allocation formatting via `gpa.print(...)`; leak checks via `std.heap.SafeAllocator` / `std.testing.allocator`.
@@ -69,6 +69,6 @@ Use `zig build <step> -Doptimize=Debug` to run a specific check during developme
 - Before merging ANY PR into `main`, MUST run `sh scripts/check-pr-ready.sh <PR_NUMBER>` and observe exit code `0` (confirms all CI checks are green, Codex review completed on the latest `HEAD` commit, and 0 unresolved findings/threads remain). After merge, verify the resulting `main` push CI run passes cleanly.
 - Follow Conventional Commits (`<type>(<scope>)[!]: <summary>`) and SemVer `0.y.z` versioning.
 - Keep Git Author/Committer strictly set to the current human developer (e.g. `lll1412 <920595557ljz@gmail.com>`; never set AI/agent/placeholder names like `zbit-integrator` or `*@local` as `user.name`/`user.email`). When crediting AI collaboration via `Co-authored-by:`, attribute the actual collaborating tool/agent (never unify all tools to a single name) and prefer each tool's native/default trailer format when supported.
-- Keep versions synchronized across `build.zig.zon`, `src/main.zig`, `src/ext.zig`, and `src/tui/render.zig` (checked by `./scripts/check-version.sh`), plus example tags in [README.md](README.md).
+- Keep versions synchronized across `build.zig.zon`, `src/main.zig`, `src/ext.zig`, and `src/tui/render.zig` (checked by `./scripts/check-version.sh`). Link the [README](README.md) to the latest release. If an example requires a specific release tag, check it during release preparation.
 - Merge PRs per logical change; only cut a `release/vX.Y.Z` tag for user-facing milestones or hotfixes (never for docs/tests/CI/refactor-only PRs, and never without user approval).
 - Full branching, hooks, CI, PR-vs-release policy, and automated release workflow rules live in [CONTRIBUTING.md](CONTRIBUTING.md).
