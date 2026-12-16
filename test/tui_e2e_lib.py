@@ -942,7 +942,7 @@ class ScenarioMock:
         self.models_gate.set()
 
     def push(self, *action) -> None:
-        """Queue an action for the held-open ctl stream: ("text", s) | ("tool", name, args) | ("done",) | ("drop",)."""
+        """Queue an action for the held-open ctl stream: ("think", s) | ("text", s) | ("tool", name, args) | ("done",) | ("drop",)."""
         self.ctl.put(action)
 
     def start(self) -> None:
@@ -1058,6 +1058,8 @@ class ScenarioMock:
                         kind = act[0]
                         if kind == "text":
                             self._emit({"content": act[1]})
+                        elif kind == "think":
+                            self._emit({"reasoning_content": act[1]})
                         elif kind == "tool":
                             self._emit({"tool_calls": [{"index": 0, "id": f"call_{mock.ctl_requests}", "type": "function",
                                                         "function": {"name": act[1], "arguments": json.dumps(act[2])}}]},

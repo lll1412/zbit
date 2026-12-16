@@ -217,8 +217,8 @@ fn renderTimelineUserBubble(
         .text = if (focus and !vaxis.Color.eql(sent.bg, tokens.bg_canvas)) " " else "┃",
         .style = .{ .fg = if (focus) tokens.fg_secondary else tokens.accent, .bg = sent.bg, .bold = true },
     }, .{ .col_offset = 0 });
-    _ = row_win.printSegment(.{
-        .text = if (focus and std.mem.eql(u8, vr.prefix, "> ")) "  " else vr.prefix,
+    if (!focus) _ = row_win.printSegment(.{
+        .text = vr.prefix,
         .style = .{ .fg = if (focus) tokens.fg_secondary else tokens.accent, .bg = sent.bg, .bold = true },
     }, .{ .col_offset = 1 });
 
@@ -246,7 +246,7 @@ fn renderTimelineUserBubble(
         .{ .fg = tokens.fg_primary, .bg = sent.bg, .bold = true },
         if (focus) tokens.fg_primary else tokens.link,
         0,
-        3,
+        if (focus) Layout.timeline_col_offset else 3,
         text_limit,
         @intCast(@max(@as(i17, 0), row_win.x_off)),
         hit_opt,
@@ -272,7 +272,7 @@ fn paintFoldBandBackground(
         tokens.bg_canvas;
     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = row_bg } });
-    const rail_fg: vaxis.Color = if (state.focus_layout and vr.level != 2) tokens.border else if (vr.in_group)
+    const rail_fg: vaxis.Color = if (vr.in_group)
         tokens.border_focus
     else if (vr.vkind == .thinking_header)
         (if (vr.is_active and state.shimmer_enabled and tokens.mode != .no_color)
@@ -285,7 +285,7 @@ fn paintFoldBandBackground(
         tokens.err
     else
         tokens.border_focus;
-    if (card_w > 0 and !state.focus_layout) {
+    if (card_w > 0) {
         if (vr.in_group) {
             const outer_glyph: []const u8 = if (vr.outer_rail == .bottom) "╰" else "│";
             _ = row_win.printSegment(.{
@@ -312,18 +312,33 @@ fn paintFoldBandBackground(
 // character cell, including nested tool output, diffs and continuation rows.
 fn paintFoldTree(body: vaxis.Window, tokens: ThemeTokens, vr: VisualRow, row: u16, x: u16, width: u16) void {
     const rail = if (vr.in_group) vr.outer_rail else vr.fold_rail;
-    if (width == 0 or (rail == .none and !vr.in_group)) return;
+    // The header owns the marker cell even when details are open.
+    if (width == 0 or rail == .top or (!vr.in_group and rail == .none)) return;
     const branch = vr.in_group and (vr.vkind == .tool_header or vr.vkind == .thinking_header);
     const glyph: []const u8 = switch (rail) {
-        .top => "╭",
         .bottom, .footer => "╰",
         else => if (branch) "├" else "│",
     };
     const style: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas };
     body.writeCell(x, row, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = style });
-    if (width > 1 and (branch or rail == .top or rail == .bottom or rail == .footer)) {
+    if (width > 1 and branch) {
         body.writeCell(x + 1, row, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
     }
+}
+
+// Pending, thinking and grouped actions share one marker cell. The label
+// always starts in the prose column, even on the first and last frames.
+fn renderWorkbenchActivity(body: vaxis.Window, tokens: ThemeTokens, state: *const TuiAppState, vr: VisualRow, row: u16, x: u16, width: u16) void {
+    const win = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(row), .width = width, .height = 1 });
+    const col: u16 = if (vr.in_group) Layout.timeline_col_offset else 0;
+    // Expanded groups keep the live spinner on the parent only.
+    const glyph: []const u8 = if (vr.is_active) (if (vr.in_group) "•" else state.activityMark()) else if (vr.level == 2) "✕" else "○";
+    const fg = if (vr.level == 2) tokens.err else if (vr.is_active) tokens.accent else tokens.fg_secondary;
+    const style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = vr.is_active };
+    _ = win.printSegment(.{ .text = glyph, .style = style }, .{ .col_offset = col, .wrap = .none });
+    if (vr.text.len == 0) return;
+    const text_x = col + Layout.timeline_col_offset;
+    _ = win.printSegment(.{ .text = clipSliceToCols(win, vr.text, width -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
 }
 
 fn renderTimelineActivityBar(
@@ -336,12 +351,13 @@ fn renderTimelineActivityBar(
     card_x: u16,
     card_w: u16,
 ) !void {
+    if (state.focus_layout) return renderWorkbenchActivity(body, tokens, state, vr, row, card_x, card_w);
     const at = state.row_cache.active_thinking;
     const base_txt: []const u8 = if (vr.is_active and at.grouped_header_active) blk: {
         if (state.md.activeThinkingElapsedMs()) |ems| {
             const live_dur: u64 = at.grouped_base_dur_ms + @as(u64, @intCast(@max(@as(i64, 0), ems)));
             var dbuf: [32]u8 = undefined;
-            const raw_live = if (state.focus_layout) try state.language().print(fa, "◐ ◇ Thinking · {s} · {d} steps", "◐ ◇ 思考中 · {s} · {d} 步", .{ formatDurationCompact(&dbuf, live_dur), at.grouped_steps }) else try fa.print("◐ Thinking · {s} · {d} steps", .{
+            const raw_live = try fa.print("◐ Thinking · {s} · {d} steps", .{
                 formatDurationCompact(&dbuf, live_dur),
                 at.grouped_steps,
             });
@@ -351,16 +367,16 @@ fn renderTimelineActivityBar(
     } else vr.text;
 
     const shown_txt: []const u8 = if (vr.is_active and std.mem.startsWith(u8, base_txt, "◐"))
-        try fa.print("{s}{s}", .{ if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase), base_txt[3..] })
+        try fa.print("{s}{s}", .{ md_mod.brailleSpinner(state.shimmer_phase), base_txt[3..] })
     else
         base_txt;
 
     const band = paintFoldBandBackground(body, tokens, state, vr, row, card_x, card_w);
-    const left_pad: u16 = if (vr.in_group) 4 else if (state.focus_layout) 3 else 2;
+    const left_pad: u16 = if (vr.in_group) 4 else 2;
     const text_budget: u16 = card_w -| left_pad;
 
     if (vr.is_active) {
-        const base_st: vaxis.Style = .{ .fg = if (state.focus_layout and state.pending_approval == null) tokens.accent else tokens.fg_secondary, .bg = band.bg, .italic = !state.focus_layout };
+        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = true };
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
         renderShimmerText(band.row_win, clipped, base_st, tokens, state.motion(), state.shimmer_phase, 0, left_pad);
     } else if (std.mem.startsWith(u8, shown_txt, "▸ ") or
@@ -369,7 +385,7 @@ fn renderTimelineActivityBar(
     {
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
         var col: u16 = left_pad;
-        const lead_fg = if (vr.level == 2) tokens.err else if (state.focus_layout) tokens.fg_muted else tokens.fg_secondary;
+        const lead_fg = if (vr.level == 2) tokens.err else tokens.fg_secondary;
         const glyph_len = @min(@as(usize, 4), clipped.len); // 3-byte indicator + space
         const pfx = clipped[0..glyph_len];
         _ = band.row_win.printSegment(.{ .text = pfx, .style = .{ .fg = lead_fg, .bg = band.bg, .bold = true } }, .{ .row_offset = 0, .col_offset = col });
@@ -389,7 +405,7 @@ fn renderTimelineActivityBar(
                 else if (sidx == 0)
                     .{ .fg = if (vr.level == 2) tokens.err else tokens.fg_secondary, .bg = band.bg }
                 else
-                    .{ .fg = tokens.fg_muted, .bg = band.bg, .italic = !state.focus_layout };
+                    .{ .fg = tokens.fg_muted, .bg = band.bg, .italic = true };
                 _ = band.row_win.printSegment(.{ .text = seg, .style = seg_st }, .{ .row_offset = 0, .col_offset = col });
                 col +|= band.row_win.gwidth(seg);
             }
@@ -397,7 +413,7 @@ fn renderTimelineActivityBar(
     } else {
         const st_fg = if (vr.level == 2) tokens.err else tokens.fg_muted;
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
-        _ = band.row_win.printSegment(.{ .text = clipped, .style = .{ .fg = st_fg, .bg = band.bg, .italic = !state.focus_layout } }, .{ .row_offset = 0, .col_offset = left_pad });
+        _ = band.row_win.printSegment(.{ .text = clipped, .style = .{ .fg = st_fg, .bg = band.bg, .italic = true } }, .{ .row_offset = 0, .col_offset = left_pad });
     }
 }
 
@@ -411,11 +427,12 @@ fn renderTimelineThinkingHeader(
     card_x: u16,
     card_w: u16,
 ) !void {
+    if (state.focus_layout) return renderWorkbenchActivity(body, tokens, state, vr, row, card_x, card_w);
     // Transient pre-token "Working · 0.xs" uses clean canvas shimmer without a fold strip
     if (vr.fold_key == null) {
-        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas, .italic = !state.focus_layout };
+        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas, .italic = true };
         const shown_txt: []const u8 = if (std.mem.indexOf(u8, vr.text, "◐")) |idx|
-            try fa.print("{s}{s}{s}", .{ vr.text[0..idx], if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase), vr.text[idx + 3 ..] })
+            try fa.print("{s}{s}{s}", .{ vr.text[0..idx], md_mod.brailleSpinner(state.shimmer_phase), vr.text[idx + 3 ..] })
         else
             vr.text;
         renderShimmerText(body, shown_txt, base_st, tokens, state.motion(), state.shimmer_phase, row, card_x);
@@ -423,7 +440,7 @@ fn renderTimelineThinkingHeader(
     }
 
     const band = paintFoldBandBackground(body, tokens, state, vr, row, card_x, card_w);
-    const left_pad: u16 = if (vr.in_group) (if (!state.focus_layout and vr.fold_rail == .top) @as(u16, 6) else @as(u16, 4)) else if (state.focus_layout) 3 else 2;
+    const left_pad: u16 = if (vr.in_group) (if (vr.fold_rail == .top) @as(u16, 6) else @as(u16, 4)) else 2;
     const at = state.row_cache.active_thinking;
     const base_txt: []const u8 = if (vr.is_active and at.kind == .standalone and vr.fold_key != null and vr.fold_key.? == at.think_fk) blk: {
         if (state.md.activeThinkingElapsedMs()) |ems| {
@@ -440,36 +457,16 @@ fn renderTimelineThinkingHeader(
                 (if (li < state.md.lines.items.len) std.mem.trim(u8, state.md.lines.items[li].text, " \t\r\n") else "")
             else
                 "";
-            const raw_live = try md_mod.formatThinkingHeaderBounded(state.language(), fa, live_stats, at.fold_is_folded, false, live_thought, at.hdr_budget, state.focus_layout);
+            const raw_live = try md_mod.formatThinkingHeaderBounded(state.language(), fa, live_stats, at.fold_is_folded, false, live_thought, at.hdr_budget, false);
             break :blk try truncateUtf8ToWidth(fa, raw_live, at.hdr_budget);
         }
         break :blk vr.text;
     } else vr.text;
 
     const text_budget: u16 = card_w -| left_pad;
-    // The spinner is the live disclosure marker. Keep the preview fixed and
-    // animate only that single cell, leaving the reasoning text still.
-    if (state.focus_layout and vr.is_active and text_budget >= 24) {
-        const label = state.language().text("Thinking", "思考中");
-        const mark_style: vaxis.Style = .{ .fg = tokens.accent, .bg = band.bg, .bold = true };
-        const meta_style: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = band.bg };
-        var col = left_pad;
-        printSegAdv(band.row_win, if (state.motion()) state.activityMark() else "◇", mark_style, 0, &col, card_w);
-        col +|= 2;
-        printSegAdv(band.row_win, label, mark_style, 0, &col, card_w);
-        const meta = std.mem.indexOf(u8, base_txt, " · ") orelse return;
-        const tail = base_txt[meta + " · ".len ..];
-        const sep = std.mem.indexOf(u8, tail, " — ") orelse tail.len;
-        const time_x = left_pad + @as(u16, if (state.language() == .zh) 11 else 13);
-        try drawField(fa, band.row_win, 0, time_x, time_x + 8, tail[0..sep], meta_style);
-        if (sep < tail.len and text_budget >= 34) {
-            try drawField(fa, band.row_win, 0, time_x + 9, card_w, tail[sep + " — ".len ..], .{ .fg = tokens.fg_secondary, .bg = band.bg });
-        }
-        return;
-    }
     const raw_shown: []const u8 = if (vr.is_active)
         if (std.mem.indexOf(u8, base_txt, "◐")) |idx|
-            try fa.print("{s}{s}{s}", .{ base_txt[0..idx], if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase), base_txt[idx + 3 ..] })
+            try fa.print("{s}{s}{s}", .{ base_txt[0..idx], md_mod.brailleSpinner(state.shimmer_phase), base_txt[idx + 3 ..] })
         else
             base_txt
     else
@@ -477,7 +474,7 @@ fn renderTimelineThinkingHeader(
     const shown_txt = try truncateUtf8ToWidth(fa, raw_shown, text_budget);
 
     if (vr.is_active) {
-        const base_st: vaxis.Style = .{ .fg = if (state.focus_layout and state.pending_approval == null) tokens.accent else tokens.fg_secondary, .bg = band.bg, .italic = !state.focus_layout };
+        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = true };
         renderShimmerText(band.row_win, shown_txt, base_st, tokens, state.motion(), state.shimmer_phase, 0, left_pad);
     } else if (std.mem.indexOf(u8, shown_txt, "◇")) |dia| {
         var col: u16 = left_pad;
@@ -491,12 +488,12 @@ fn renderTimelineThinkingHeader(
             const lbl = rest[0..sep];
             _ = band.row_win.printSegment(.{ .text = lbl, .style = .{ .fg = tokens.fg_primary, .bg = band.bg } }, .{ .row_offset = 0, .col_offset = col });
             col +|= band.row_win.gwidth(lbl);
-            _ = band.row_win.printSegment(.{ .text = rest[sep..], .style = .{ .fg = tokens.fg_muted, .bg = band.bg, .italic = !state.focus_layout } }, .{ .row_offset = 0, .col_offset = col });
+            _ = band.row_win.printSegment(.{ .text = rest[sep..], .style = .{ .fg = tokens.fg_muted, .bg = band.bg, .italic = true } }, .{ .row_offset = 0, .col_offset = col });
         } else {
             _ = band.row_win.printSegment(.{ .text = rest, .style = .{ .fg = tokens.fg_primary, .bg = band.bg } }, .{ .row_offset = 0, .col_offset = col });
         }
     } else {
-        _ = band.row_win.printSegment(.{ .text = shown_txt, .style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = !state.focus_layout } }, .{ .row_offset = 0, .col_offset = left_pad });
+        _ = band.row_win.printSegment(.{ .text = shown_txt, .style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = true } }, .{ .row_offset = 0, .col_offset = left_pad });
     }
 }
 
@@ -545,33 +542,37 @@ fn renderTimelineSubagentCard(
     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = card_bg } });
 
     var col: u16 = 0;
-    if (state.focus_layout) {
-        col = 3;
-    } else if (card_w >= 2) {
-        const rail_fg: vaxis.Color = if (is_err) tokens.err else if (is_warn) tokens.warn else tokens.border_focus;
-        const top_rail: []const u8 = if (vr.fold_rail == .top) "╭ " else "  ";
-        _ = row_win.printSegment(.{ .text = top_rail, .style = .{ .fg = rail_fg, .bg = card_bg } }, .{ .col_offset = col });
-        col = 2;
-    }
+    if (!state.focus_layout) {
+        if (card_w >= 2) {
+            const rail_fg: vaxis.Color = if (is_err) tokens.err else if (is_warn) tokens.warn else tokens.border_focus;
+            const top_rail: []const u8 = if (vr.fold_rail == .top) "╭ " else "  ";
+            _ = row_win.printSegment(.{ .text = top_rail, .style = .{ .fg = rail_fg, .bg = card_bg } }, .{ .col_offset = col });
+            col = 2;
+        }
 
-    const fold_txt: []const u8 = if (vr.fold_key != null)
-        (if (vr.fold_is_folded) "▸ " else "▾ ")
-    else
-        "  ";
-    _ = row_win.printSegment(.{ .text = fold_txt, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
-    col +|= row_win.gwidth(fold_txt);
+        const fold_txt: []const u8 = if (vr.fold_key != null)
+            (if (vr.fold_is_folded) "▸ " else "▾ ")
+        else
+            "  ";
+        _ = row_win.printSegment(.{ .text = fold_txt, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+        col +|= row_win.gwidth(fold_txt);
+    }
 
     const status_glyph: []const u8 = if (is_running)
         (if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase))
     else
         meta.status.glyph();
     _ = row_win.printSegment(.{ .text = status_glyph, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
-    col +|= row_win.gwidth(status_glyph);
-    _ = row_win.printSegment(.{ .text = " ◈ ", .style = .{ .fg = tokens.accent_alt, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
-    col +|= 3;
+    if (state.focus_layout) {
+        col = Layout.timeline_col_offset;
+    } else {
+        col +|= row_win.gwidth(status_glyph);
+        _ = row_win.printSegment(.{ .text = " ◈ ", .style = .{ .fg = tokens.accent_alt, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+        col +|= 3;
+    }
 
     const role_raw = if (meta.role.len > 0) meta.role else "subagent";
-    const role_pill = try fa.print(" {s} ", .{role_raw});
+    const role_pill = if (state.focus_layout) role_raw else try fa.print(" {s} ", .{role_raw});
     const status_lbl = meta.status.shortLabel();
     const status_pill = try fa.print(" {s} ", .{status_lbl});
     const role_w = row_win.gwidth(role_pill);
@@ -624,7 +625,7 @@ fn renderTimelineSubagentCard(
         if (budget > 0) {
             const shown = try truncateUtf8ToWidth(fa, body_text, budget);
             const txt_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = card_bg, .bold = is_running };
-            if (is_running) {
+            if (is_running and !state.focus_layout) {
                 renderShimmerText(row_win, shown, txt_st, tokens, state.motion(), state.shimmer_phase, 0, col);
             } else {
                 _ = row_win.printSegment(.{ .text = shown, .style = txt_st }, .{ .col_offset = col });
@@ -682,7 +683,7 @@ fn renderTimelineToolCard(
 
     var col: u16 = 0;
     if (state.focus_layout) {
-        col = if (vr.in_group) 4 else 3;
+        col = if (vr.in_group) Layout.timeline_col_offset else 0;
     } else if (vr.in_group) {
         if (card_w >= 4) {
             const outer_txt: []const u8 = if (vr.outer_rail == .bottom) "╰   " else "│   ";
@@ -700,27 +701,34 @@ fn renderTimelineToolCard(
     }
 
     const meta = vr.tool_meta orelse state_mod.ToolRowMeta{ .tool_name = vr.text };
-    const fold_txt: []const u8 = if (vr.level == 0)
-        try fa.print("{s} ", .{if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase)})
-    else if (state.focus_layout and vr.level == 2) "✕ " else if (vr.fold_key != null)
-        (if (vr.fold_is_folded) "▸ " else "▾ ")
-    else
-        "  ";
-    _ = row_win.printSegment(.{ .text = fold_txt, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
-    col +|= row_win.gwidth(fold_txt);
+    if (state.focus_layout) {
+        const icon = if (meta.cancelled) "⊘" else if (vr.level == 0 and !vr.in_group) state.activityMark() else if (vr.level == 2) "✕" else md_mod.toolSemanticIcon(meta.tool_name);
+        const fg = if (meta.cancelled) tokens.warn else if (vr.level == 1) toolCategoryIconColor(meta.tool_name, vr.level, tokens) else state_fg;
+        _ = row_win.printSegment(.{ .text = icon, .style = .{ .fg = fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+        col +|= Layout.timeline_col_offset;
+    } else {
+        const fold_txt: []const u8 = if (vr.level == 0)
+            try fa.print("{s} ", .{md_mod.brailleSpinner(state.shimmer_phase)})
+        else if (vr.fold_key != null)
+            (if (vr.fold_is_folded) "▸ " else "▾ ")
+        else
+            "  ";
+        _ = row_win.printSegment(.{ .text = fold_txt, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+        col +|= row_win.gwidth(fold_txt);
 
-    {
-        const sem_icon = md_mod.toolSemanticIcon(meta.tool_name);
-        const icon_fg = toolCategoryIconColor(meta.tool_name, vr.level, tokens);
-        _ = row_win.printSegment(.{ .text = sem_icon, .style = .{ .fg = icon_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
-        col +|= row_win.gwidth(sem_icon);
-        _ = row_win.printSegment(.{ .text = " ", .style = .{ .fg = icon_fg, .bg = card_bg } }, .{ .col_offset = col });
-        col +|= 1;
-    }
+        {
+            const sem_icon = md_mod.toolSemanticIcon(meta.tool_name);
+            const icon_fg = toolCategoryIconColor(meta.tool_name, vr.level, tokens);
+            _ = row_win.printSegment(.{ .text = sem_icon, .style = .{ .fg = icon_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+            col +|= row_win.gwidth(sem_icon);
+            _ = row_win.printSegment(.{ .text = " ", .style = .{ .fg = icon_fg, .bg = card_bg } }, .{ .col_offset = col });
+            col +|= 1;
+        }
 
-    if (meta.cancelled) {
-        _ = row_win.printSegment(.{ .text = "⊘ ", .style = .{ .fg = tokens.warn, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
-        col +|= 2;
+        if (meta.cancelled) {
+            _ = row_win.printSegment(.{ .text = "⊘ ", .style = .{ .fg = tokens.warn, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+            col +|= 2;
+        }
     }
 
     var dur_txt: []const u8 = "";
@@ -755,7 +763,7 @@ fn renderTimelineToolCard(
 
     const hdr_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = card_bg, .bold = true };
     const name_shown = try truncateUtf8ToWidth(fa, if (state.focus_layout) md_mod.toolAction(state.language(), meta.tool_name).label else meta.tool_name, @max(@as(usize, 1), left_budget));
-    if (vr.level == 0) {
+    if (vr.level == 0 and !state.focus_layout) {
         const running_name = if (meta.target.len == 0) try fa.print("{s}…", .{name_shown}) else name_shown;
         renderShimmerText(row_win, running_name, hdr_st, tokens, state.motion(), state.shimmer_phase, 0, col);
         col +|= row_win.gwidth(running_name);
@@ -1118,7 +1126,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const top_hdr_rows: u16 = if ((state.child_view.active or !chrome.welcomeVisible(state)) and win.height >= 8) 1 else 0;
 
     // The transcript shares space with the sidebar. The workbench dock spans both.
-    const base_margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.composer_margin_x else 0;
+    const base_margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.timeline_col_offset else 0;
     const avail_tl_w: u16 = main_w -| (base_margin_x * 2);
     const max_tl_w: u16 = switch (state.timeline_prefs.width) {
         .focused => Layout.timeline_width_focused,
@@ -1329,7 +1337,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     for (&state.visible_hits) |*vh| vh.clear();
     state.visible_hit_top_y = top_hdr_rows;
     state.visible_hit_rows = 0;
-    state.visible_body_x0 = tl_margin_x;
+    const marker_x = if (state.focus_layout) tl_margin_x -| Layout.timeline_col_offset else tl_margin_x;
+    state.visible_body_x0 = marker_x;
     state.visible_body_x1 = tl_margin_x +| tl_w;
 
     var has_visible_shimmer = false;
@@ -1351,6 +1360,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const body = win.child(.{ .x_off = 0, .y_off = top_hdr_rows + top_gap, .width = main_w, .height = body_h });
         const card_x: u16 = tl_margin_x;
         const card_w: u16 = tl_w;
+        const marked_w = card_w + (card_x - marker_x);
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
 
         const is_root_tl = !state.child_view.active;
@@ -1500,7 +1510,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             row = 1;
         } else if (sticky_turn > 0) {
             const hdr_meta = layout.turnMetaAt(tl_cache, sticky_turn);
-            const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = 0, .width = card_w, .height = 1 });
+            const row_win = body.child(.{ .x_off = @intCast(marker_x), .y_off = 0, .width = marked_w, .height = 1 });
             const sent = sentMessageStyle(tokens, state.focus_layout);
             row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sent });
             _ = row_win.printSegment(.{
@@ -1510,13 +1520,13 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const shown_turn: u64 = if (hdr_meta.turn_id > 0) hdr_meta.turn_id else @as(u64, @intCast(sticky_turn));
             const right_tag = if (state.focus_layout) "" else if (state.language() == .zh) try fa.print("第 {d} 轮 ", .{shown_turn}) else try fa.print("Turn #{d} ", .{shown_turn});
             const tag_width = row_win.gwidth(right_tag);
-            const prompt_budget: usize = @as(usize, card_w) -| (tag_width + 6);
+            const prompt_budget: usize = if (state.focus_layout) card_w else @as(usize, card_w) -| (tag_width + 6);
             const short_p = try truncateUtf8ToWidth(fa, hdr_meta.prompt_snippet, @max(@as(usize, 4), prompt_budget));
-            const left_txt = try fa.print("▸ {s}", .{short_p});
+            const left_txt = if (state.focus_layout) short_p else try fa.print("▸ {s}", .{short_p});
             _ = row_win.printSegment(.{
                 .text = left_txt,
                 .style = .{ .fg = tokens.fg_primary, .bg = sent.bg, .bold = true },
-            }, .{ .col_offset = 2 });
+            }, .{ .col_offset = if (state.focus_layout) Layout.timeline_col_offset else 2 });
             if (right_tag.len > 0 and card_w > tag_width + 4) {
                 const tag_col: u16 = card_w - tag_width;
                 _ = row_win.printSegment(.{
@@ -1553,28 +1563,28 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             switch (vr.vkind) {
                 .blank => {},
                 .folded_turn => {
-                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    const row_win = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
                     const band = if (state.focus_layout) sentMessageStyle(tokens, true) else tokens.barStyle();
                     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = band });
                     _ = row_win.printSegment(.{
                         .text = vr.text,
                         .style = .{ .fg = if (state.focus_layout) tokens.fg_secondary else tokens.fg_muted, .bg = band.bg, .italic = true },
-                    }, .{ .col_offset = 1 });
+                    }, .{ .col_offset = if (state.focus_layout) 0 else 1 });
                 },
-                .user_message => try renderTimelineUserBubble(state.language(), fa, body, tokens, vr, row, card_x, card_w, hit_opt, state.focus_layout),
-                .activity_summary => try renderTimelineActivityBar(fa, body, tokens, state, vr, row, card_x, card_w),
-                .thinking_header => try renderTimelineThinkingHeader(fa, body, tokens, state, vr, row, card_x, card_w),
+                .user_message => try renderTimelineUserBubble(state.language(), fa, body, tokens, vr, row, marker_x, marked_w, hit_opt, state.focus_layout),
+                .activity_summary => try renderTimelineActivityBar(fa, body, tokens, state, vr, row, marker_x, marked_w),
+                .thinking_header => try renderTimelineThinkingHeader(fa, body, tokens, state, vr, row, marker_x, marked_w),
                 .thinking_line => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
                     const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
                     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = row_bg } });
                     const inner_rail_x: u16 = if (vr.in_group) 4 else 0;
-                    const body_x: u16 = if (vr.in_group) 8 else 4;
+                    const body_x: u16 = Layout.activityBodyOffset(state.focus_layout, vr.in_group);
                     if (!state.focus_layout and vr.in_group) {
                         const outer_g: []const u8 = if (vr.outer_rail == .bottom) "╰" else "│";
                         _ = row_win.printSegment(.{ .text = outer_g, .style = .{ .fg = tokens.border_focus, .bg = row_bg } }, .{ .col_offset = 0 });
                     }
-                    if (vr.fold_rail == .footer) {
+                    if (!state.focus_layout and vr.fold_rail == .footer) {
                         if (card_w > inner_rail_x + 3) {
                             _ = row_win.printSegment(.{
                                 .text = "╰─ ",
@@ -1601,8 +1611,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         }
                     }
                 },
-                .tool_header => try renderTimelineToolCard(fa, body, tokens, state, vr, row, card_x, card_w),
-                .subagent_card => try renderTimelineSubagentCard(fa, body, tokens, state, vr, row, card_x, card_w),
+                .tool_header => try renderTimelineToolCard(fa, body, tokens, state, vr, row, marker_x, marked_w),
+                .subagent_card => try renderTimelineSubagentCard(fa, body, tokens, state, vr, row, marker_x, marked_w),
                 .subagent_detail => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
                     const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
@@ -1615,7 +1625,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                             .style = .{ .fg = rail_fg, .bg = row_bg },
                         }, .{ .col_offset = 0 });
                     }
-                    if (card_w > 4) {
+                    const body_x = Layout.activityBodyOffset(state.focus_layout, false);
+                    if (card_w > body_x) {
                         const det_st: vaxis.Style = if (vr.level == 2)
                             .{ .fg = tokens.err, .bg = row_bg }
                         else if (vr.level == 3)
@@ -1623,9 +1634,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         else
                             .{ .fg = tokens.fg_secondary, .bg = row_bg };
                         _ = row_win.printSegment(.{
-                            .text = clipSliceToCols(row_win, vr.text, card_w -| 4),
+                            .text = clipSliceToCols(row_win, vr.text, card_w -| body_x),
                             .style = det_st,
-                        }, .{ .row_offset = 0, .col_offset = 4, .wrap = .none });
+                        }, .{ .row_offset = 0, .col_offset = body_x, .wrap = .none });
                     }
                 },
                 .tool_output => {
@@ -1634,12 +1645,12 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     const rail_fg: vaxis.Color = if (vr.level == 2) tokens.err else tokens.border_focus;
                     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = row_bg } });
                     const inner_rail_x: u16 = if (vr.in_group) 4 else 0;
-                    const body_x: u16 = if (vr.in_group) 8 else 4;
+                    const body_x: u16 = Layout.activityBodyOffset(state.focus_layout, vr.in_group);
                     if (!state.focus_layout and vr.in_group) {
                         const outer_g: []const u8 = if (vr.outer_rail == .bottom) "╰" else "│";
                         _ = row_win.printSegment(.{ .text = outer_g, .style = .{ .fg = tokens.border_focus, .bg = row_bg } }, .{ .col_offset = 0 });
                     }
-                    if (vr.fold_rail == .footer) {
+                    if (!state.focus_layout and vr.fold_rail == .footer) {
                         if (card_w > inner_rail_x + 3) {
                             _ = row_win.printSegment(.{
                                 .text = "╰─ ",
@@ -1689,7 +1700,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         const rail_fg: vaxis.Color = if (vr.level == 2) tokens.err else tokens.border_focus;
                         const rail_glyph: []const u8 = if (vr.fold_rail == .bottom) "╰" else "│";
                         const inner_rail_x: u16 = if (vr.in_group) 4 else 0;
-                        const body_x: u16 = if (vr.in_group) 8 else 4;
+                        const body_x: u16 = Layout.activityBodyOffset(state.focus_layout, vr.in_group);
                         row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = row_bg } });
                         if (!state.focus_layout and vr.in_group) {
                             const outer_g: []const u8 = if (vr.outer_rail == .bottom) "╰" else "│";
@@ -1737,7 +1748,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .code_close => renderTimelineCodeClose(body, tokens, row, card_x, card_w),
                 .code_line => renderTimelineCodeLine(body, true, tokens, vr, row, card_x, card_w),
                 .heading => {
-                    var hcol: u16 = if (state.focus_layout) card_x + 3 else card_x;
+                    var hcol: u16 = card_x;
                     if (vr.prefix.len > 0) {
                         _ = body.printSegment(.{
                             .text = vr.prefix,
@@ -1769,34 +1780,34 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     }, .{ .row_offset = row, .col_offset = card_x });
                 },
                 .blockquote => {
-                    const bq_w: u16 = @min(card_w, @as(u16, @intCast(layout.prose_max_cols)));
-                    const bq_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = bq_w, .height = 1 });
+                    const bq_w: u16 = @min(card_w, @as(u16, @intCast(layout.prose_max_cols))) + (card_x - marker_x);
+                    const bq_win = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = bq_w, .height = 1 });
                     bq_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
                     _ = body.printSegment(.{
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true },
-                    }, .{ .row_offset = row, .col_offset = card_x });
-                    try renderWrappedSpansRow(fa, body, @min(main_w, card_x + bq_w), tokens, vr.spans, .{
+                    }, .{ .row_offset = row, .col_offset = marker_x });
+                    try renderWrappedSpansRow(fa, body, @min(main_w, marker_x + bq_w), tokens, vr.spans, .{
                         .fg = tokens.fg_secondary,
                         .bg = tokens.bg_surface,
                         .italic = true,
-                    }, row, card_x + body.gwidth(vr.prefix), hit_opt);
+                    }, row, marker_x + body.gwidth(vr.prefix), hit_opt);
                 },
                 .list_item => {
                     _ = body.printSegment(.{
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
-                    }, .{ .row_offset = row, .col_offset = card_x });
-                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, card_x + body.gwidth(vr.prefix), hit_opt);
+                    }, .{ .row_offset = row, .col_offset = marker_x });
+                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, marker_x + body.gwidth(vr.prefix), hit_opt);
                 },
                 .table_sep, .table_cells => try renderTimelineTableRow(fa, body, tokens, vr, row, card_x, card_w, hit_opt),
                 .paragraph => {
-                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, if (state.focus_layout) card_x + 3 else card_x, hit_opt);
+                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
                 },
             }
-            if (state.focus_layout) paintFoldTree(body, tokens, vr, row, card_x, card_w);
+            if (state.focus_layout) paintFoldTree(body, tokens, vr, row, marker_x, marked_w);
             if (state.focus_key) |fk| {
-                if (vr.fold_key) |vk| if (vk == fk) paintFocusedRow(body, row, card_x, card_w, tokens);
+                if (vr.fold_key) |vk| if (vk == fk) paintFocusedRow(body, row, marker_x, marked_w, tokens);
             }
         }
     }
@@ -3607,7 +3618,7 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     } else if (action != null and !priority) {
         const a = action.?;
         if (end -| start >= 3) {
-            const label = try fa.print("{s} {s} {s}", .{ state.activityMark(), a.icon, a.label });
+            const label = try fa.print("{s} {s}", .{ state.activityMark(), a.label });
             try drawField(fa, bar, 0, start, end, label, accent);
             start +|= bar.gwidth(label) +| 2;
         }
@@ -6506,18 +6517,19 @@ fn renderTimelineSample(fa: std.mem.Allocator, win: vaxis.Window, state: *const 
     const detail = state.timeline_prefs.detail;
     const muted: vaxis.Style = .{ .fg = t.fg_secondary, .bg = t.bg_card };
     const text = t.cardStyle();
+    const text_x = 1 + Layout.timeline_col_offset;
     const title = if (win.height >= 5) @as(u16, 1) else 0;
     if (title == 1) try drawField(fa, win, 0, 1, win.width, lang.text("Preview", "预览"), muted);
     const sent = sentMessageStyle(t, true);
     win.child(.{ .y_off = title, .height = 1 }).fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sent });
-    try drawField(fa, win, title, 1, win.width, lang.text("Fix the tests", "修复测试"), .{ .fg = t.fg_primary, .bg = sent.bg, .bold = true });
+    try drawField(fa, win, title, text_x, win.width, lang.text("Fix the tests", "修复测试"), .{ .fg = t.fg_primary, .bg = sent.bg, .bold = true });
     var y = title + 1;
-    const Step = struct { setting: theme.TimelineCategorySetting, label: []const u8, body: []const u8 };
+    const Step = struct { mark: []const u8, setting: theme.TimelineCategorySetting, label: []const u8, body: []const u8 };
     const steps = [_]Step{
-        .{ .setting = detail.thinking, .label = lang.text("Thinking", "思考"), .body = lang.text("Check the failure", "检查失败原因") },
-        .{ .setting = detail.tools, .label = lang.text("Read test.zig", "读取 test.zig"), .body = "expect(n == 2)" },
-        .{ .setting = detail.edit, .label = lang.text("Edit test.zig", "修改 test.zig"), .body = "+ expect(n == 3)" },
-        .{ .setting = detail.shell, .label = "zig build test", .body = lang.text("Tests passed", "测试通过") },
+        .{ .mark = "○", .setting = detail.thinking, .label = lang.text("Thought", "思考完成"), .body = lang.text("Check the failure", "检查失败原因") },
+        .{ .mark = md_mod.toolSemanticIcon("read"), .setting = detail.tools, .label = lang.text("Read test.zig", "读取 test.zig"), .body = "expect(n == 2)" },
+        .{ .mark = md_mod.toolSemanticIcon("edit"), .setting = detail.edit, .label = lang.text("Edit test.zig", "修改 test.zig"), .body = "+ expect(n == 3)" },
+        .{ .mark = md_mod.toolSemanticIcon("bash"), .setting = detail.shell, .label = "zig build test", .body = lang.text("Tests passed", "测试通过") },
     };
     var group_drawn = false;
     var grouped: usize = 0;
@@ -6529,22 +6541,22 @@ fn renderTimelineSample(fa: std.mem.Allocator, win: vaxis.Window, state: *const 
         if (step.setting.placement == .hidden or y >= limit) continue;
         if (step.setting.placement == .grouped and grouped > 1) {
             if (group_drawn) continue;
-            try drawField(fa, win, y, 1, win.width, try lang.print(fa, "▸ {d} steps", "▸ {d} 项操作", .{grouped}), muted);
+            try drawField(fa, win, y, 1, win.width, try lang.print(fa, "○ Completed {d} steps", "○ 已完成 {d} 步", .{grouped}), muted);
             group_drawn = true;
             y += 1;
             continue;
         }
         const open = step.setting.details == .expanded;
-        try drawField(fa, win, y, 1, win.width, if (open) "▾" else "▸", muted);
-        try drawField(fa, win, y, 3, win.width, step.label, text);
+        try drawField(fa, win, y, 1, win.width, step.mark, muted);
+        try drawField(fa, win, y, text_x, win.width, step.label, text);
         y += 1;
         if (open and y < limit) {
             try drawField(fa, win, y, 1, win.width, "╰", muted);
-            try drawField(fa, win, y, 3, win.width, step.body, muted);
+            try drawField(fa, win, y, text_x, win.width, step.body, muted);
             y += 1;
         }
     }
-    try drawField(fa, win, y, 1, win.width, lang.text("All tests pass.", "测试已全部通过。"), text);
+    try drawField(fa, win, y, text_x, win.width, lang.text("All tests pass.", "测试已全部通过。"), text);
 }
 
 fn renderCtrlPTimelineTab(
@@ -6831,7 +6843,7 @@ fn renderCtrlPHelpTab(
         .{ .key = "Alt+E", .desc = (state.language().text("Cycle reasoning effort", "切换思考强度")) },
         .{ .key = "Ctrl+Q", .desc = (state.language().text("Focus queue · Tab mode · Esc back", "待发队列 · Tab 切换 · Esc 返回")) },
         .{ .key = "Alt+↑/↓", .desc = (state.language().text("Focus blocks (Enter fold · Esc exit)", "选择区块 · Enter 折叠 · Esc 返回")) },
-        .{ .key = (state.language().text("Click ▸/▾", "点击 ▸/▾")), .desc = (state.language().text("Expand/collapse a thinking or tool block", "展开或收起思考和工具")) },
+        .{ .key = if (state.focus_layout) state.language().text("Click row", "点击行") else state.language().text("Click ▸/▾", "点击 ▸/▾"), .desc = (state.language().text("Expand/collapse a thinking or tool block", "展开或收起思考和工具")) },
     } ++ actions[1..].*;
     const approval_entries = [_]HelpEntry{
         .{ .is_hdr = true, .key = (state.language().text("▎ Approval", "▎ 授权")) },

@@ -1892,7 +1892,7 @@ test "workbench keeps the transcript anchored while opening settings and shows r
     try std.testing.expectEqual(foot, try locate(&h, "↺"));
 }
 
-test "workbench uses a stable action icon, moving mark and reduced motion fallback" {
+test "workbench uses one action marker with a reduced motion fallback" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 120, 32);
     defer h.deinit();
@@ -1904,17 +1904,17 @@ test "workbench uses a stable action icon, moving mark and reduced motion fallba
     try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "src/file.zig");
     h.state.shimmer_phase = 0;
     try h.render();
-    const start = try locate(&h, "⠋ ▤ 读取文件");
+    const start = try locate(&h, "⠋ 读取文件");
     h.state.shimmer_phase += 1;
     try h.render();
-    try std.testing.expectEqual(start, try locate(&h, "⠙ ▤ 读取文件"));
+    try std.testing.expectEqual(start, try locate(&h, "⠙ 读取文件"));
     h.state.shimmer_enabled = false;
     try h.render();
-    try std.testing.expectEqual(start, try locate(&h, "● ▤ 读取文件"));
+    try std.testing.expectEqual(start, try locate(&h, "● 读取文件"));
     try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
     h.state.is_running = false;
     try h.render();
-    try std.testing.expect(!try h.screenHas("● ▤ 读取文件"));
+    try std.testing.expectEqual(start, try locate(&h, "▤ 读取文件"));
 }
 
 test "workbench only animates pending actions until their response or error" {
@@ -3635,4 +3635,164 @@ test "friendly errors: every mapped name has a short status text and a sentence,
         try std.testing.expectEqual(@as(usize, 0), status.long.len);
         try std.testing.expect(theme.friendlyError(lang, "context overflow") == null);
     }
+}
+
+test "workbench keeps one anchored status through first token, thinking, text and completion" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 24, 40, 84, 120 }) |cols| {
+        var h = try Harness.init(gpa, std.testing.io, cols, 28);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.is_running = true;
+        h.state.shimmer_enabled = true;
+        try h.state.md.appendUserMessage(gpa, "问题");
+        try h.render();
+        const prompt = try locate(&h, "问题");
+        const mark = try locate(&h, "⠋");
+        try std.testing.expectEqual(prompt.row + 1, mark.row);
+        try std.testing.expectEqual(prompt.col, mark.col + 2);
+        try std.testing.expect(!try h.screenHas("等待响应"));
+        try std.testing.expect(!try h.screenHas("思考中"));
+
+        try h.state.md.feedThinking(gpa, "first");
+        h.state.shimmer_phase = 1;
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "⠙ 思考中"));
+        try h.state.md.feedThinking(gpa, " line\nmore");
+        h.state.shimmer_phase = 2;
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "⠹ 思考中"));
+        try std.testing.expect(!try h.screenHas("first"));
+        h.state.decode_start_ms = 1;
+        try h.state.md.feedText(gpa, "正文");
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "○ 思考完成"));
+        try std.testing.expect(!try h.screenHas("◇"));
+        try std.testing.expect(!try h.screenHas("生成回复"));
+        const answer = try locate(&h, "正文");
+        try std.testing.expectEqual(mark.row + 1, answer.row);
+        try std.testing.expectEqual(prompt.col, answer.col);
+        try h.state.md.feedText(gpa, "开始\n");
+        h.state.shimmer_phase = 3;
+        try h.render();
+        try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
+        h.state.is_running = false;
+        try h.render();
+        try std.testing.expectEqual(prompt, try locate(&h, "问题"));
+        try std.testing.expectEqual(mark, try locate(&h, "○ 思考完成"));
+        try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
+        try clickAt(&h, mark.col, mark.row);
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "○ 思考完成"));
+        try std.testing.expect(try h.screenHas("first line"));
+        try clickAt(&h, mark.col, mark.row);
+        try h.render();
+        try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
+    }
+}
+
+test "workbench uses the same text column for the prompt, direct answer, headings and list bodies" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 32, 84, 120 }) |cols| {
+        var h = try Harness.init(gpa, std.testing.io, cols, 28);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.shimmer_enabled = false;
+        h.state.is_running = true;
+        try h.state.md.appendUserMessage(gpa, "提问");
+        try h.render();
+        const sent = try locate(&h, "提问");
+        const pending = try locate(&h, "●");
+        try h.state.md.feedText(gpa, "介绍");
+        try h.render();
+        try std.testing.expectEqual(pending.row, (try locate(&h, "介绍")).row);
+        try std.testing.expect(!try h.screenHas("思考完成"));
+        try h.state.md.feedText(gpa, "内容\n\n# 标题\n## 子标题\n- **项目** 一\n- 读文件");
+        try h.render();
+        const list = try locate(&h, "读文件");
+        try h.state.md.feedText(gpa, "\n  - 嵌套\n\n结束\n");
+        h.state.is_running = false;
+        try h.render();
+        try std.testing.expectEqual(list, try locate(&h, "读文件"));
+        try std.testing.expectEqual(h.state.visible_body_x0 + 2, sent.col);
+        for ([_][]const u8{ "介绍", "标题", "子标题", "项目", "读文件", "结束" }) |label| {
+            try std.testing.expectEqual(sent.col, (try locate(&h, label)).col);
+        }
+        try std.testing.expectEqual(sent.col + 2, (try locate(&h, "嵌套")).col);
+        try clickAt(&h, sent.col, sent.row);
+        try h.render();
+        try std.testing.expect(try h.screenHas("▸ 提问"));
+        try std.testing.expectEqual(sent, try locate(&h, "提问"));
+    }
+}
+
+test "workbench keeps grouped actions anchored and never reintroduces a waiting row" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    h.state.is_running = true;
+    h.state.shimmer_enabled = false;
+    try h.state.md.appendUserMessage(gpa, "先看文件");
+    try h.state.md.feedThinking(gpa, "first");
+    try h.render();
+    const mark = try locate(&h, "● 思考中");
+    try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "src/file.zig");
+    try h.render();
+    try std.testing.expectEqual(mark, try locate(&h, "● 读取文件"));
+    try clickAt(&h, mark.col, mark.row);
+    try h.render();
+    try std.testing.expectEqual(mark, try locate(&h, "● 读取文件"));
+    try std.testing.expect(try h.screenHas("▤ 读取文件"));
+    var active: usize = 0;
+    for (h.vx.screen.buf) |cell| {
+        if (std.mem.eql(u8, cell.char.grapheme, "●")) active += 1;
+    }
+    try std.testing.expectEqual(1, active);
+    try clickAt(&h, mark.col, mark.row);
+    try h.render();
+    try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
+    try h.render();
+    try std.testing.expectEqual(mark, try locate(&h, "○ 已完成 2 步"));
+    try std.testing.expect(!try h.screenHas("●"));
+    try h.state.md.feedText(gpa, "读完");
+    try h.render();
+    const answer = try locate(&h, "读完");
+    try std.testing.expectEqual(mark.row + 1, answer.row);
+    try h.state.md.feedText(gpa, "了。\n");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expectEqual(answer, try locate(&h, "读完了。"));
+    try h.state.md.appendUserMessage(gpa, "继续");
+    h.state.is_running = true;
+    try h.render();
+    const second = try locate(&h, "继续");
+    try std.testing.expectEqual(answer.row + 2, second.row);
+    try std.testing.expectEqual(answer.col, second.col);
+    try std.testing.expectEqual(second.row + 1, (try locate(&h, "●")).row);
+}
+
+test "workbench preserves wrapped list and quote alignment when streaming commits the line" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 32, 26);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "说明");
+    try h.state.md.feedText(gpa, "- 这里有十四个汉字刚好填满一行换行");
+    try h.render();
+    const first = try locate(&h, "说明");
+    const wrapped = try locate(&h, "换行");
+    try std.testing.expectEqual(first.col, wrapped.col);
+    try std.testing.expectEqual(first.row + 2, wrapped.row);
+    try h.state.md.feedText(gpa, "\n> 引用段落");
+    try h.render();
+    const quoted = try locate(&h, "引用段落");
+    try std.testing.expectEqual(first.col, quoted.col);
+    try std.testing.expectEqual(wrapped, try locate(&h, "换行"));
+    try h.state.md.feedText(gpa, "\n");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expectEqual(quoted, try locate(&h, "引用段落"));
 }

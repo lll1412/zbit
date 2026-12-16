@@ -2221,6 +2221,7 @@ pub const TuiAppState = struct {
         }
         if (self.md.active_thinking_seg != null) return md_mod.thinking(self.language());
         if (!self.is_running) return self.pendingAction();
+        if (self.focus_layout) return null; // The transcript already shows progress.
         if (self.decode_start_ms != null) return .{ .icon = "≡", .label = self.language().text("Replying", "生成回复") };
         return .{ .icon = "◷", .label = self.language().text("Waiting", "等待响应") };
     }

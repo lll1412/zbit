@@ -163,8 +163,12 @@ class Screen:
                 return True
         if re.search(r"Esc Stop|Esc 停止", self.text):
             return True
-        if self.comp is not None and self.comp.startswith("Steer th"):
+        if self.comp is not None and self.comp.startswith(("Steer th", "补充要求")):
             return True
+        if self.layout == "focus":
+            # A background agent can keep spinning after the foreground turn
+            # ends. Only the initial wait occupies a row by itself.
+            return any(re.fullmatch(rf"\s*{_BRAILLE}\s*", ln) for ln in self.lines)
         return any(re.match(rf"^\s*{_BRAILLE}\s", ln) for ln in self.lines)
 
     # overlays ---------------------------------------------------------------

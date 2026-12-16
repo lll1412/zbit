@@ -1208,7 +1208,14 @@ pub const Layout = struct {
     pub fn composerPromptCols(focus_layout: bool) u16 {
         return if (focus_layout) 2 else 3;
     }
+    /// Reuse the left margin for a single status glyph or bullet and a space.
     pub const timeline_col_offset: u16 = 2;
+
+    pub fn activityBodyOffset(focus: bool, in_group: bool) u16 {
+        if (focus) return if (in_group) timeline_col_offset else 0;
+        return if (in_group) 8 else 4;
+    }
+
     pub const panel_min_screen_height: u16 = 6;
     pub const panel_height: u16 = 18;
     pub const focus_panel_height: u16 = 14;

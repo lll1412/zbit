@@ -2031,6 +2031,12 @@ pub fn formatThinkingHeaderBounded(
     max_summary_cols: usize,
     focus: bool,
 ) ![]const u8 {
+    const live = streaming_only or stats.any_think_active;
+    if (focus) {
+        // Only the marker animates. Details belong to an explicit expansion.
+        if (live) return lang.text("Thinking", "思考中");
+        if (folded or !stats.has_thinking) return lang.text("Thought", "思考完成");
+    }
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -2038,22 +2044,20 @@ pub fn formatThinkingHeaderBounded(
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
 
+    if (focus) return lang.print(alloc, "Thought · {s} · {s}", "思考完成 · {s} · {s}", .{ dur_str, tok_str });
+
     // Live: `▸ ◐ Thinking · 3.2s — <thought>`; finished: `▸ ◇ Thought · 12.0s · ~840 tok`.
-    const live = streaming_only or stats.any_think_active;
     const marker: []const u8 = if (folded) "▸ " else "▾ ";
     if (live) {
         if (folded and live_thought.len > 0) {
             const bounded = boundSummaryForHeader(live_thought, max_summary_cols);
             if (bounded.slice.len > 0 or bounded.ellipsis) {
                 const suffix: []const u8 = if (bounded.ellipsis) "…" else "";
-                if (focus) return lang.print(alloc, "{s}◐ ◇ Thinking · {s} — {s}{s}", "{s}◐ ◇ 思考中 · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
                 return alloc.print("{s}◐ Thinking · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
             }
         }
-        if (focus) return lang.print(alloc, "{s}◐ ◇ Thinking · {s}", "{s}◐ ◇ 思考中 · {s}", .{ marker, dur_str });
         return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
     }
-    if (focus) return if (stats.has_thinking) lang.print(alloc, "{s}◇ Thought · {s} · {s}", "{s}◇ 思考完成 · {s} · {s}", .{ marker, dur_str, tok_str }) else lang.print(alloc, "{s}◇ Thought", "{s}◇ 思考", .{marker});
     if (stats.has_thinking) return alloc.print("{s}◇ Thought · {s} · {s}", .{ marker, dur_str, tok_str });
     return alloc.print("{s}◇ Thought", .{marker});
 }
