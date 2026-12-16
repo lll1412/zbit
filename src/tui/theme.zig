@@ -337,6 +337,38 @@ pub const TimelinePrefs = struct {
     scroll_on_submit: bool = true,
 };
 
+/// Use the closest xterm cube or grey ramp entry. The first 16 slots
+/// are user-defined, so using them for a theme can change its contrast.
+pub fn indexedColor(color: vaxis.Color) vaxis.Color {
+    const rgb = switch (color) {
+        .rgb => |v| v,
+        else => return color,
+    };
+    const sum = @as(u16, rgb[0]) + rgb[1] + rgb[2];
+    const grey: u8 = @intCast(@min(23, (sum -| 9) / 30));
+    const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };
+    var cube: u8 = 0;
+    var cube_error: i32 = 0;
+    var grey_error: i32 = 0;
+    for (rgb) |v| {
+        const step = if (v < 48) 0 else @max(1, (v - 35) / 40);
+        cube = cube * 6 + step;
+        const dc = @as(i32, v) - levels[step];
+        const dg = @as(i32, v) - (8 + 10 * grey);
+        cube_error += dc * dc;
+        grey_error += dg * dg;
+    }
+    return .{ .index = if (grey_error < cube_error) 232 + grey else 16 + cube };
+}
+
+test "indexed colors retain terminal defaults, grey ramps and cube endpoints" {
+    try std.testing.expect(indexedColor(.default) == .default);
+    try std.testing.expectEqual(@as(u8, 3), indexedColor(.{ .index = 3 }).index);
+    for ([_]u24{ 0x000000, 0xffffff, 0x141312, 0x22201e, 0x5f87af, 0xff0000 }, [_]u8{ 16, 231, 233, 234, 67, 196 }) |rgb, expected| {
+        try std.testing.expectEqual(expected, indexedColor(.rgbFromUint(rgb)).index);
+    }
+}
+
 pub const ThemeTokens = struct {
     mode: ThemeMode,
     bg_shadow: vaxis.Color,
@@ -388,6 +420,10 @@ pub const ThemeTokens = struct {
         t.bg_surface = t.bg_overlay;
         t.bg_card = t.bg_overlay;
         t.bg_card_header = t.bg_overlay;
+        // The workbench uses ink for diff rows. Inherit the card, even
+        // when the system theme leaves the underlying canvas transparent.
+        t.bg_diff_add = t.bg_overlay;
+        t.bg_diff_del = t.bg_overlay;
         return t;
     }
 
