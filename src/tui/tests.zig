@@ -845,12 +845,15 @@ test "wrapTextToWidth handles full-width word separator, indentation, long words
     // Multiple consecutive spaces: only one separator space is consumed at the wrap boundary
     try expectWrappedLines(gpa, "hello  hi", 5, &.{ "hello", " hi" }, true);
     try expectWrappedLines(gpa, "hello  world", 5, &.{ "hello", " worl", "d" }, true);
+    try expectWrappedLines(gpa, "hello  world", 6, &.{ "hello", " world" }, true);
     try expectWrappedLines(gpa, "ab cd ef", 5, &.{ "ab cd", "ef" }, true);
 
     // Leading indentation and indentation after explicit newline
     try expectWrappedLines(gpa, "  hello", 10, &.{"  hello"}, true);
     try expectWrappedLines(gpa, "  hello world", 10, &.{ "  hello", "world" }, true);
     try expectWrappedLines(gpa, "  hello world", 7, &.{ "  hello", "world" }, true);
+    try expectWrappedLines(gpa, "  hello world", 5, &.{ " ", "hello", "world" }, true);
+    try expectWrappedLines(gpa, "   x", 2, &.{ " ", " x" }, true);
     try expectWrappedLines(gpa, "\n  hello", 10, &.{"\n  hello"}, true);
     try expectWrappedLines(gpa, "hi\n  hello", 12, &.{"hi\n  hello"}, true);
     try expectWrappedLines(gpa, "\n  hello world", 7, &.{ "\n  hello", "world" }, true);
@@ -858,6 +861,7 @@ test "wrapTextToWidth handles full-width word separator, indentation, long words
 
     // Long word splitting across ASCII, CJK, and mixed multi-byte UTF-8 boundaries
     try expectWrappedLines(gpa, "abcdefghij", 4, &.{ "abcd", "efgh", "ij" }, true);
+    try expectWrappedLines(gpa, "abcdefghij kl", 5, &.{ "abcde", "fghij", "kl" }, true);
     try expectWrappedLines(gpa, "hello abcdefg", 5, &.{ "hello", "abcde", "fg" }, true);
     try expectWrappedLines(gpa, "hi abcdefg", 5, &.{ "hi", "abcde", "fg" }, true);
     try expectWrappedLines(gpa, "你好世界测试", 5, &.{ "你好", "世界", "测试" }, true);
@@ -867,6 +871,19 @@ test "wrapTextToWidth handles full-width word separator, indentation, long words
 
     // Narrow width (1 col), width 0, and empty text edge cases
     try expectWrappedLines(gpa, "a b", 1, &.{ "a", "b" }, true);
+    try expectWrappedLines(gpa, "ab c", 1, &.{ "a", "b", "c" }, true);
+    try expectWrappedLines(gpa, "a 界 x", 2, &.{ "a", "界", "x" }, true);
+    try expectWrappedLines(gpa, "   x", 1, &.{ " ", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "    x", 1, &.{ " ", " ", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "   ", 1, &.{ " ", " ", " " }, true);
+    try expectWrappedLines(gpa, "   a b", 1, &.{ " ", " ", " ", "a", "b" }, true);
+    try expectWrappedLines(gpa, "a   b", 1, &.{ "a", " ", " ", "b" }, true);
+    try expectWrappedLines(gpa, "x   y", 1, &.{ "x", " ", " ", "y" }, true);
+    try expectWrappedLines(gpa, "a    b", 1, &.{ "a", " ", " ", " ", "b" }, true);
+    try expectWrappedLines(gpa, "a\n  x", 1, &.{ "a\n", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "\n   x", 1, &.{ "\n", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "a\u{0301} b", 1, &.{ "a\u{0301}", "b" }, true);
+    try expectWrappedLines(gpa, " \u{0301} x", 1, &.{ " \u{0301}", " ", "x" }, true);
     try expectWrappedLines(gpa, "你 好", 1, &.{ "你", "好" }, false);
     try expectWrappedLines(gpa, "", 5, &.{""}, true);
     try expectWrappedLines(gpa, "hello world", 0, &.{"hello world"}, false);

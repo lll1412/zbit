@@ -1762,6 +1762,38 @@ pub const JobManager = struct {
         return w.toOwnedSlice();
     }
 
+    /// owned_transfer. Snapshot only bounded process output, never reopen or close a spill file.
+    pub fn tailJobJson(self: *JobManager, alloc: std.mem.Allocator, id: u64) !?[]u8 {
+        const job = blk: {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            for (self.jobs.items) |job| if (job.id_num == id) break :blk job.retain();
+            return null;
+        };
+        defer job.release();
+        var buf: [mem_mod.BoundedOutput.preview_cap]u8 = undefined;
+        job.mutex.lockUncancelable(self.io);
+        const total = job.output.total_bytes;
+        const tail = job.output.copyTail(&buf);
+        const head = job.output.headSlice();
+        const prefix = @min(head.len, buf.len - tail);
+        if (prefix > 0) {
+            std.mem.copyBackwards(u8, buf[prefix..][0..tail], buf[0..tail]);
+            @memcpy(buf[0..prefix], head[head.len - prefix ..]);
+        }
+        const running = !job.isCompleteUnlocked();
+        job.mutex.unlock(self.io);
+        const clean = try sanitizeUtf8Alloc(alloc, utf8TrimLeadingContinuation(buf[0 .. tail + prefix]));
+        defer alloc.free(clean);
+        return try std.json.Stringify.valueAlloc(alloc, .{
+            .job_id = id,
+            .running = running,
+            .total_bytes = total,
+            .truncated = total > buf.len,
+            .text = clean,
+        }, .{});
+    }
+
     pub fn killJobById(self: *JobManager, job_id: u64) bool {
         self.state_mutex.lockUncancelable(self.io);
         var target: ?*ManagedJob = null;

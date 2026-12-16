@@ -643,7 +643,7 @@ flowchart LR
 
 ### 3.8 多入口架构：核心与前端分离
 
-> 主线提供同进程 TUI、无头运行和 stdio RPC。下文中的常驻监听、多客户端挂载、远程传输和 ACP 均为目标架构。
+> 同进程 TUI、无头运行和 stdio RPC 可直接使用。源码中的[可选网关](../gateway/README.md)提供 WebSocket、TLS、凭据管理和 Unix socket 挂载。下文的原生 daemon、反向代理身份校验和 ACP 仍为目标架构。
 
 主流产品的做法：Codex 有 app-server，用 JSON-RPC 承载有状态的线程；OpenCode 的 TUI 是自己 server 的一个客户端；Zed 推动的 ACP（Agent Client Protocol）在 stdio 上跑 JSON-RPC 2.0，让编辑器可以接入任意 Agent。zbit 采用同样的分层。
 
@@ -652,7 +652,7 @@ flowchart LR
 1. **单写入者非阻塞 Actor 核心**：`Session` 仅由唯一状态写入者协程驱动（通过 `std.Io.Group.concurrent` 并发接收可唤醒命令队列与工具/I/O 完成事件）。`streamChat()`、外部 hook 与审批等待期间**绝不持会话锁阻塞**，`approval/respond`、`question/respond` 与 `turn/interrupt` 随时可唤醒并打断当前等待。
 2. **所有入口 100% 统一走 `serve`**：JSON-RPC 2.0 是唯一的交互边界：
    - 默认 `zbit` 使用 `UnixSocketPair`（Linux `AF_UNIX`, `SOCK.STREAM | SOCK.CLOEXEC`），单进程退出即清理，无端口/文件残留；
-   - 规划的 `zbit session attach` 与后台服务使用 UDS 或 WebSocket，业务代码一字不改；子进程默认不继承 RPC 的 stdin/stdout（仅显式允许的管道除外）。
+   - `zbit session attach --socket PATH` 通过私有 UDS 挂载网关持有的会话，浏览器通过 WebSocket 访问同一进程；子进程默认不继承 RPC 的 stdin/stdout（仅显式允许的管道除外）。
 3. **审批事件广播 + RBAC 鉴权 + 幂等**：不向多个连接发会冲突的 JSON-RPC 请求，而是统一广播 `approval_required` / `question_required` 通知（绑定 `branch`、`step`、`tool`、`args_sha256`、`deadline` 与持久化 ID）；仅具备 `approver` / `admin` 角色的客户端可发送幂等 `approval/respond`（`observer` 只读观察者无审批权）。解决、超时或撤销原子生效一次并广播 `approval_resolved`。`plugin_id` 等扩展状态命名空间由宿主注入，不信任客户端自报。
 4. **前端写请求幂等与终端净化**：`turn/send`、`turn/inject`、`session/state_set`、`session/fork` 等写请求携带 `client_op_id` 处理“服务端已接受但响应丢失”；TUI 渲染工具输出与模型文本时必须过滤非安全 ANSI/CSI/OSC 控制序列；WebUI 为 `ui://` 定义隔离 origin 与最小宿主接口。
 
@@ -684,10 +684,10 @@ flowchart LR
 
 | 方向 | 方法 / 通知 |
 |---|---|
-| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|messages\|turns\|catch_up\|compact\|context_stats\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|state_set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`mcp/status\|list`、`workspace/files`、`attachment/import\|preview`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
-| 核心 → 前端（通知） | `event` 包含 `seq`、`branch_generation` 和事件数据。已实现 `text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start`、`tool_end`、`todo_updated`、`approval_required`、`approval_resolved`、`question_required`、`turn_stats`、`cache_regression`、`context_overflow`、`done`。子代理事件与 `ui_resource` 仍属规划。 |
+| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|messages\|turns\|snapshot\|catch_up\|unsubscribe\|fork\|compact\|context_stats\|rewind\|close`、`turn/send`（`client_op_id`、`prompt`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|state_set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`queue/list\|edit\|remove`、`jobs/list\|tail\|kill`、`ext/list\|reload`、`mcp/status\|list`、`workspace/files\|tree\|read`、`attachment/import\|preview`、`outcome/reconcile`、`session/subscribe`（`from_seq`） |
+| 核心 → 前端（通知） | `event` 包含 `seq`、`branch_generation` 和事件数据。已实现 `turn_started`、`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start`、`tool_end`、`todo_updated`、`approval_required`、`approval_resolved`、`question_required`、`question_resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done`。启用会话树能力后可接收子代理事件。`ui_resource` 仍属规划。 |
 
-**原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, current_state, pending_approvals }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
+**原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, state, pending_approvals, pending_questions }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
 
 #### 当前本地 RPC 的会话边界
 
@@ -707,7 +707,7 @@ flowchart LR
 3. **没有前端连接时零开销**：不编码事件；事件仍写入会话日志。
 4. **内存归属**：订阅者队列容量固定（`copied_by_callee`）；读取采用最大 16 MiB 的动态行缓冲（见 §10.3），防止大 `resume` 快照或历史回放静默失败。
 
-#### 安全（本机与远程访问）
+#### 原生服务的目标安全策略（本机与远程访问）
 
 - **本机 Unix socket**：默认路径 `~/.config/zbit/serve.sock`，文件权限强制 `0600`。
 - **本机回环 WebSocket（默认，阶段 2）**：绑定 `127.0.0.1`，连接必须携带高熵令牌（`~/.config/zbit/serve.token`，`0600`），严格校验 `Origin` 和 `Host`。
@@ -1365,7 +1365,7 @@ zig build -Doptimize=ReleaseFast       # 生产构建
 
 ### 10.10 协议增量：工具展示数据、待办事件与审批预览（TUI UX 整改，`src/tools.zig` + `src/agent.zig` + `src/serve.zig` + `src/ext.zig`）
 
-全部为**可选追加字段**，旧客户端与旧 fixture 不受影响；展示数据**不写入 WAL**，resume/回放时缺失，TUI 回退到原渲染。
+展示字段均为可选。新 WAL 的 `tool_committed` 保存耗时和通过敏感信息检查、不超过 128 KiB 的展示数据，历史查询可恢复原始差异。旧日志和缺少展示数据的记录回退到文字结果。
 
 - `tool_end` 新增可选字段：`duration_ms`、`exit_code`（仅 bash）、`output_truncated`、`output_total_lines`，以及 `display`：
   - diff（edit/write）：`{"kind":"diff","path","new_file","added","removed","truncated","hunks":[{"old_start","old_lines","new_start","new_lines","lines":[{"op":" |-|+","text"}]}]}`，行级 LCS（公共前后缀裁剪 + DP，超大中段退化为整体替换），每 hunk 3 行上下文，总计至多 400 行（超出置 `truncated`）；文本去掉行尾 `\r`/`\n`；含 NUL 或非 UTF-8 的文件无 `display`。
