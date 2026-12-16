@@ -557,6 +557,8 @@ pub const SubagentLifecyclePayload = struct {
 };
 
 pub const EventPayload = union(enum) {
+    turn_started: struct { turn_id: u64, client_op_id: []const u8, prompt: []const u8 },
+    question_resolved: struct { question_id: []const u8, cancelled: bool },
     text_delta: []const u8,
     reasoning_delta: []const u8,
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
@@ -1142,19 +1144,9 @@ pub const Session = struct {
         }
         if (self.provider_probe) |p| p.deinit(l0);
         const should_rm_empty = self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0;
-        for (self.commands.items) |cmd| freeOwnedCommand(l0, cmd);
+        self.discardQueuedCommands();
         self.commands.deinit(l0);
-        for (self.follow_up_queue.items) |fu| {
-            l0.free(fu.client_op_id);
-            l0.free(fu.text);
-            if (fu.sender_id.len > 0) l0.free(fu.sender_id);
-        }
         self.follow_up_queue.deinit(l0);
-        for (self.steer_queue.items) |st| {
-            l0.free(st.client_op_id);
-            l0.free(st.text);
-            if (st.sender_id.len > 0) l0.free(st.sender_id);
-        }
         self.steer_queue.deinit(l0);
         for (self.events.items) |ev| self.freeEvent(ev);
         self.events.deinit(l0);
@@ -3726,6 +3718,61 @@ pub const Session = struct {
         return if (self.mcp) |m| m.liveServerCount() else 0;
     }
 
+    /// borrowed_in_cb path. owned_transfer JSON. Reuse @ reference filters and
+    /// open each component relative to the already checked directory descriptor.
+    pub fn workspacePreview(self: *Session, alloc: std.mem.Allocator, path: []const u8, tree: bool) ![]u8 {
+        if (path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null or
+            (path.len != 0 and !isSafeWorkspaceRelPath(path))) return error.InvalidReference;
+        const root = self.effectiveCwd();
+        if (!tree) {
+            const result = try readWorkspaceTextFileForAtRef(self, alloc, root, path, 256 * 1024) orelse return error.InvalidReference;
+            defer alloc.free(result.data);
+            return std.json.Stringify.valueAlloc(alloc, .{ .path = path, .text = result.data, .truncated = result.truncated }, .{});
+        }
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var filter = ReferenceFilter.init(self, a);
+        var dir = try std.Io.Dir.cwd().openDir(self.io, root, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(self.io);
+        var rules = try filter.extend(null, dir, 0);
+        var prefix: []const u8 = "";
+        var segments = std.mem.tokenizeScalar(u8, path, '/');
+        while (segments.next()) |name| {
+            if (std.mem.eql(u8, name, ".")) return error.InvalidReference;
+            const rel = try a.print("{s}{s}", .{ prefix, name });
+            if (filter.excluded(rules, rel, true)) return error.ReferenceExcluded;
+            const next = try dir.openDir(self.io, name, .{ .iterate = true, .follow_symlinks = false });
+            dir.close(self.io);
+            dir = next;
+            rules = try filter.extend(rules, dir, rel.len);
+            prefix = try a.print("{s}/", .{rel});
+        }
+        const Entry = struct { name: []const u8, directory: bool };
+        var entries: std.ArrayList(Entry) = .empty;
+        var it = dir.iterate();
+        var more = false;
+        while (try it.next(self.io)) |e| {
+            if (e.kind != .file and e.kind != .directory) continue;
+            if (!std.unicode.utf8ValidateSlice(e.name)) continue;
+            const rel = try alloc.print("{s}{s}", .{ prefix, e.name });
+            defer alloc.free(rel);
+            if (filter.excluded(rules, rel, e.kind == .directory)) continue;
+            if (entries.items.len >= 4096) {
+                more = true;
+                break;
+            }
+            try entries.append(a, .{ .name = try a.dupe(u8, e.name), .directory = e.kind == .directory });
+        }
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn lt(_: void, lhs: Entry, rhs: Entry) bool {
+                if (lhs.directory != rhs.directory) return lhs.directory;
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lt);
+        return std.json.Stringify.valueAlloc(alloc, .{ .entries = entries.items, .truncated = more }, .{});
+    }
+
     pub const workspace_scan_default_limit: usize = 128;
     pub const workspace_scan_max_limit: usize = 512;
     pub const workspace_scan_max_depth: usize = 5;
@@ -4013,6 +4060,73 @@ pub const Session = struct {
         return false;
     }
 
+    // Reserve room in a 16 MiB frame for history, live events and interactions.
+    // Check before committing an enqueue/edit so every accepted item remains visible.
+    fn queueItemBytes(self: *Session, op: []const u8, text: []const u8, replacing: ?u64) !usize {
+        var size: usize = 96; // object keys, separators, mode and decimal ID
+        for (op) |ch| size += encodedJsonByteLen(ch);
+        for (text) |ch| size += encodedJsonByteLen(ch);
+        var total = size;
+        inline for (.{ self.steer_queue.items, self.follow_up_queue.items }) |queue| {
+            for (queue) |item| {
+                if (!item.is_envelope and item.enqueue_epoch != replacing) total += item.wire_bytes;
+            }
+        }
+        if (total > 4 * 1024 * 1024) return error.QueueFull;
+        return size;
+    }
+
+    /// owned_transfer. The same mutex serializes dequeue and edit/remove.
+    pub fn queueJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"items\":[");
+        var first = true;
+        inline for (.{ "steer_queue", "follow_up_queue" }, .{ "steer", "follow_up" }) |field, mode| {
+            for (@field(self, field).items) |item| {
+                if (item.is_envelope) continue;
+                if (!first) try w.writer.writeByte(',');
+                first = false;
+                try w.writer.print("{{\"mode\":\"{s}\",\"id\":{d},\"client_op_id\":", .{ mode, item.enqueue_epoch });
+                try std.json.Stringify.encodeJsonString(item.client_op_id, .{}, &w.writer);
+                try w.writer.writeAll(",\"text\":");
+                try std.json.Stringify.encodeJsonString(item.text, .{}, &w.writer);
+                try w.writer.writeByte('}');
+            }
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
+    /// copied_by_callee. null removes a queued user message. Agent envelopes are immutable.
+    pub fn editQueue(self: *Session, id: u64, text: ?[]const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const alloc = self.allocs.l0;
+        inline for (.{ "steer_queue", "follow_up_queue" }) |field| {
+            const queue = &@field(self, field);
+            for (queue.items, 0..) |*item, idx| {
+                if (item.is_envelope or item.enqueue_epoch != id) continue;
+                if (text) |replacement| {
+                    const size = try self.queueItemBytes(item.client_op_id, replacement, id);
+                    const copy = try alloc.dupe(u8, replacement);
+                    item.wire_bytes = size;
+                    alloc.free(item.text);
+                    item.text = copy;
+                } else {
+                    const old = queue.orderedRemove(idx);
+                    alloc.free(old.text);
+                    alloc.free(old.client_op_id);
+                    if (old.sender_id.len > 0) alloc.free(old.sender_id);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;
@@ -4027,15 +4141,18 @@ pub const Session = struct {
 
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
+                const size = try self.queueItemBytes(op_copy, txt_copy, null);
                 switch (ij.mode) {
                     .follow_up => try self.follow_up_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .wire_bytes = size,
                         .enqueue_epoch = ep,
                     }),
                     .steer => try self.steer_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .wire_bytes = size,
                         .enqueue_epoch = ep,
                     }),
                 }
@@ -4173,9 +4290,28 @@ pub const Session = struct {
 
     /// stop is borrowed_in_cb. Hold the queue lock across shutdown notification
     /// so a consumer cannot miss it between checking the predicate and waiting.
+    // The caller holds mutex or owns the stopped session exclusively.
+    fn discardQueuedCommands(self: *Session) void {
+        const alloc = self.allocs.l0;
+        for (self.commands.items) |cmd| freeOwnedCommand(alloc, cmd);
+        self.commands.clearRetainingCapacity();
+        inline for (.{ &self.follow_up_queue, &self.steer_queue }) |queue| {
+            for (queue.items) |item| {
+                alloc.free(item.client_op_id);
+                alloc.free(item.text);
+                if (item.sender_id.len > 0) alloc.free(item.sender_id);
+            }
+            queue.clearRetainingCapacity();
+        }
+    }
+
+    /// borrowed_in_cb stop. The RPC transport is no longer available to
+    /// answer prompts. Unlike an orderly local close, never start queued work.
     pub fn stopEventPump(self: *Session, stop: *std.atomic.Value(bool)) void {
+        defer self.cancel_scope.cancel(self.io);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.discardQueuedCommands();
         stop.store(true, .release);
         self.event_cond.broadcast(self.io);
         self.tree_event_cond.broadcast(self.io);
@@ -4187,6 +4323,11 @@ pub const Session = struct {
         if (ev.parent_session_id.len > 0) l0.free(ev.parent_session_id);
         if (ev.role.len > 0) l0.free(ev.role);
         switch (ev.payload) {
+            .turn_started => |st| {
+                l0.free(st.client_op_id);
+                l0.free(st.prompt);
+            },
+            .question_resolved => |qr| l0.free(qr.question_id),
             .text_delta => |s| l0.free(s),
             .reasoning_delta => |s| l0.free(s),
             .tool_start => |ts| {
@@ -4337,6 +4478,8 @@ pub const Session = struct {
         self.interact_mutex.lockUncancelable(self.io);
         defer self.interact_mutex.unlock(self.io);
         if (self.pending_approval_id != null and self.pending_approval_decision == null) {
+            // Release both the session waiter and the subscriber's pending state.
+            emitEvent(self, .{ .approval_resolved = .{ .approval_id = self.pending_approval_id.?, .decision = .denied } }) catch {};
             self.pending_approval_decision = .denied;
         }
         if (self.pending_question_id.len > 0 and self.pending_question_answer == null) {
@@ -4384,7 +4527,7 @@ pub const Session = struct {
         if (self.pending_question_id.len == 0 or !std.mem.eql(u8, self.pending_question_id, question_id)) {
             return false;
         }
-        if (self.pending_question_answer) |old| l0.free(old);
+        if (self.pending_question_answer != null) return false;
         self.pending_question_answer = try l0.dupe(u8, answer);
         self.interact_cond.broadcast(self.io);
         return true;
@@ -4561,6 +4704,37 @@ pub const Session = struct {
         commitStagedWalHydration(self, &pre_pub.staged, true);
         commitStagedTreeChildren(self, &pre_pub.tree_children);
         traceEmitSessionWal(self);
+    }
+
+    /// owned_transfer. Clone a verified idle root with independent locking.
+    /// Only immutable blobs can be shared between the two logs.
+    pub fn forkWal(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+        try self.requireIdleForSwitch();
+        if (self.active_wal_path.len == 0 or self.history.items.len == 0 or self.last_turn_unclosed or self.unknown_calls.items.len != 0) return error.UnfinishedOrEmptySession;
+        const directory = std.fs.path.dirname(self.active_wal_path) orelse return error.InvalidWorkspaceRoot;
+        if (!std.mem.eql(u8, directory, self.sessions_dir_owned)) return error.InvalidWorkspaceRoot;
+
+        var verified = try store.WalReader.init(self.active_wal_path).replayVerified(self.io, alloc, .{ .repair_torn_tail = false });
+        defer verified.deinit(alloc);
+        if (verified.health != .healthy or verified.unknown_meta.len != 0) return error.WalCorrupt;
+        for (verified.records) |rec| switch (rec.kind) {
+            .subagent_spawned, .subagent_report, .session_meta => return error.CannotForkSessionTree,
+            else => {},
+        };
+        const path = try store.formatNewSessionWalPath(self.io, alloc, directory, self.next_session_seq);
+        defer alloc.free(path);
+        self.next_session_seq += 1;
+        var out = try tryAcquireExclusiveNewWal(self.io, alloc, path) orelse return error.PathAlreadyExists;
+        defer alloc.free(out.path);
+        defer out.flock.release();
+        defer out.wal.deinit(self.io);
+        errdefer std.Io.Dir.cwd().deleteFile(self.io, out.path) catch {};
+        const id = try alloc.dupe(u8, std.fs.path.stem(path));
+        errdefer alloc.free(id);
+        _ = try out.wal.appendBatchFsync(self.io, alloc, verified.records);
+        return id;
     }
 
     pub fn startNewSessionWal(self: *Session) !void {
@@ -4745,6 +4919,22 @@ pub const Session = struct {
     ) ![]u8 {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        return self.readTranscriptPageJson(alloc, expected_session_id, expected_branch_gen, before_index_opt, limit_turns_opt);
+    }
+
+    /// expected_session_id is borrowed_in_cb. Returns owned_transfer JSON.
+    pub fn readTranscriptPageJson(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        expected_session_id: ?[]const u8,
+        expected_branch_gen: ?u32,
+        before_index_opt: ?usize,
+        limit_turns_opt: ?usize,
+    ) ![]u8 {
+        // Like child inspection, take a bounded copy under the history lock.
+        // state_op_mutex is held across model I/O and approval waits.
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
 
         const stem = self.sessionStem();
         if (expected_session_id) |exp_sid| {
@@ -4779,6 +4969,34 @@ pub const Session = struct {
         );
         try writeTranscriptPaginationFieldsJson(stem, self.branch_generation, page_meta, &w.writer);
         try w.writer.writeByte('}');
+        return w.toOwnedSlice();
+    }
+
+    /// owned_transfer. Only include completed turns when the caller replays the live turn separately.
+    pub fn snapshotHistory(self: *Session, alloc: std.mem.Allocator, live_turn: u64, published_seq: u64) ![]u8 {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        var end = self.history.items.len;
+        if (live_turn != 0) {
+            while (end > 0 and self.history.items[end - 1].turn_id >= live_turn) end -= 1;
+        }
+        // The agent can append history before the event pump has published
+        // turn_started. Do not show that prompt twice when the pump catches up.
+        var i = end;
+        while (i > 0) {
+            i -= 1;
+            const seq = self.history.items[i].turn_started_seq;
+            if (seq == 0) continue;
+            if (seq <= published_seq) break;
+            end = i;
+        }
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("\"session_id\":");
+        try std.json.Stringify.encodeJsonString(self.sessionStem(), .{}, &w.writer);
+        try w.writer.print(",\"branch_generation\":{d},\"messages\":", .{self.branch_generation});
+        const meta = try writeTranscriptWindowJson(self.history.items[0..end], end, default_transcript_page_turns, max_export_transcript_bytes, &w.writer);
+        try writeTranscriptPaginationFieldsJson(self.sessionStem(), self.branch_generation, meta, &w.writer);
         return w.toOwnedSlice();
     }
 
@@ -5595,10 +5813,20 @@ fn stageWalHydrationFromRecordsWithBlobs(
                 const sum_d: []u8 = if (args_sum.len > 0) try l0.dupe(u8, args_sum) else &.{};
                 errdefer if (sum_d.len > 0) l0.free(sum_d);
 
+                const display: []u8 = if (obj.get("display")) |val| blk: {
+                    if (val != .object) break :blk &.{};
+                    const encoded = try std.json.Stringify.valueAlloc(l0, val, .{});
+                    if (encoded.len <= max_history_display) break :blk encoded;
+                    l0.free(encoded);
+                    break :blk &.{};
+                } else &.{};
+                errdefer l0.free(display);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
                     .step_idx = rec.step_idx,
                     .kind = .tool_result,
+                    .display_json = display,
+                    .duration_ms = if (obj.get("duration_ms")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else null else null,
                     .role = role_d,
                     .content = content_d,
                     .tool_call_id = cid_d,
@@ -6026,7 +6254,10 @@ fn writeTranscriptEntryJson(
         try std.json.Stringify.encodeJsonString(args_summary, .{}, writer);
     }
     if (e.kind == .tool_result) {
-        try writer.print(",\"is_error\":{}", .{e.tool_is_error});
+        try writer.print(",\"is_error\":{},\"call_id\":", .{e.tool_is_error});
+        try std.json.Stringify.encodeJsonString(e.tool_call_id, .{}, writer);
+        if (e.duration_ms) |ms| try writer.print(",\"duration_ms\":{d}", .{ms});
+        if (e.display_json.len > 0) try writer.print(",\"display\":{s}", .{e.display_json});
     }
     try writer.writeAll(",\"content\":\"");
     try std.json.Stringify.encodeJsonStringChars(content_prefix, .{}, writer);
@@ -6428,6 +6659,7 @@ const OwnedCommand = union(enum) {
 const OwnedFollowUp = struct {
     client_op_id: []u8,
     text: []u8,
+    wire_bytes: usize = 0,
     enqueue_epoch: u64 = 0,
     is_envelope: bool = false,
     sender_id: []u8 = &.{},
@@ -6437,6 +6669,7 @@ const OwnedFollowUp = struct {
 const OwnedSteer = struct {
     client_op_id: []u8,
     text: []u8,
+    wire_bytes: usize = 0,
     enqueue_epoch: u64 = 0,
     is_envelope: bool = false,
     sender_id: []u8 = &.{},
@@ -6550,6 +6783,7 @@ const ImageSet = struct {
 
 const HistoryEntry = struct {
     images: ImageSet = .{},
+    turn_started_seq: u64 = 0, // process-local snapshot boundary, never persisted
     turn_id: u64,
     step_idx: u32,
     kind: HistoryEntryKind,
@@ -6558,6 +6792,8 @@ const HistoryEntry = struct {
     tool_call_id: []u8 = &.{},
     tool_name: []u8 = &.{},
     tool_args_summary: []u8 = &.{},
+    display_json: []u8 = &.{},
+    duration_ms: ?u64 = null,
     tool_calls_json: []u8 = &.{},
     tool_is_error: bool = false,
     blob_id: ?u64 = null,
@@ -6592,6 +6828,7 @@ fn freeHistoryEntry(l0: std.mem.Allocator, e: *HistoryEntry) void {
     if (e.tool_call_id.len > 0) l0.free(e.tool_call_id);
     if (e.tool_name.len > 0) l0.free(e.tool_name);
     if (e.tool_args_summary.len > 0) l0.free(e.tool_args_summary);
+    if (e.display_json.len > 0) l0.free(e.display_json);
     if (e.tool_calls_json.len > 0) l0.free(e.tool_calls_json);
 }
 
@@ -6604,6 +6841,8 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     errdefer if (call_id.len > 0) l0.free(call_id);
     const tname = if (src.tool_name.len > 0) try l0.dupe(u8, src.tool_name) else @as([]u8, &.{});
     errdefer if (tname.len > 0) l0.free(tname);
+    const display = try l0.dupe(u8, src.display_json);
+    errdefer l0.free(display);
     const args_sum = if (src.tool_args_summary.len > 0) try l0.dupe(u8, src.tool_args_summary) else @as([]u8, &.{});
     errdefer if (args_sum.len > 0) l0.free(args_sum);
     const tc_json = if (src.tool_calls_json.len > 0) try l0.dupe(u8, src.tool_calls_json) else @as([]u8, &.{});
@@ -6611,6 +6850,7 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     return .{
         .images = src.images,
         .turn_id = src.turn_id,
+        .turn_started_seq = src.turn_started_seq,
         .step_idx = src.step_idx,
         .kind = src.kind,
         .role = role,
@@ -6619,6 +6859,8 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
         .tool_name = tname,
         .tool_args_summary = args_sum,
         .tool_calls_json = tc_json,
+        .display_json = display,
+        .duration_ms = src.duration_ms,
         .tool_is_error = src.tool_is_error,
         .blob_id = src.blob_id,
         .pruned = src.pruned,
@@ -7160,7 +7402,7 @@ fn buildFrozenSystemPrompt(
 
 fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     switch (cmd) {
-        .send_turn => |st| executeTurnSafe(self, st.prompt, st.enqueue_epoch),
+        .send_turn => |st| executeTurnSafeWithInput(self, st.prompt, st.enqueue_epoch, .{ .message_id = st.client_op_id }),
         .rewind => |rw| _ = try self.rewindToTurnWithFiles(rw.turn_idx, rw.restore_files),
         .compact => |cp| _ = self.compactSession(cp.focus) catch {},
         .reconcile_unknown => |ru| _ = try self.reconcileUnknownCall(ru.call_id, ru.note),
@@ -7231,6 +7473,12 @@ fn finalizeChildPreLoopStatus(self: *Session, turn_id: u64, status: TurnEndStatu
 
 fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload {
     return switch (payload) {
+        .turn_started => |st| blk: {
+            const op = try l0.dupe(u8, st.client_op_id);
+            errdefer l0.free(op);
+            break :blk .{ .turn_started = .{ .turn_id = st.turn_id, .client_op_id = op, .prompt = try l0.dupe(u8, st.prompt) } };
+        },
+        .question_resolved => |qr| .{ .question_resolved = .{ .question_id = try l0.dupe(u8, qr.question_id), .cancelled = qr.cancelled } },
         .text_delta => |s| .{ .text_delta = try l0.dupe(u8, s) },
         .reasoning_delta => |s| .{ .reasoning_delta = try l0.dupe(u8, s) },
         .tool_start => |ts| blk: {
@@ -8741,6 +8989,7 @@ fn handleAskUserQuestionTool(
                 self.pending_question_id = &.{};
             }
         }
+        try emitEvent(self, .{ .question_resolved = .{ .question_id = qid, .cancelled = std.mem.eql(u8, final_answer, "[cancelled]") } });
         if (self.lineage != null) updateParentChildStatusAndEmit(self, .running);
     }
 
@@ -10882,7 +11131,7 @@ fn executeToolBatchWithCancel(
                 try post_batch.append(l2, rec);
             } else {
                 const not_started_fenced = (!slot_ro and res.is_error and std.mem.startsWith(u8, res.content, "[TOOL_DENIED code=OUTCOME_UNKNOWN"));
-                const payload = try makeToolCommittedWithOpPayload(l2, slot_ro, res.name, args_sum, op_id_hex, not_started_fenced, res.is_error, res.content);
+                const payload = try makeToolCommittedWithOpPayload(l2, slot_ro, res.name, args_sum, op_id_hex, not_started_fenced, res.is_error, res.content, res.duration_ms, historyDisplay(res.display_json, extra_secrets));
                 var rec = makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload);
                 rec.schema_ver = 2;
                 rec.host_op_id = op_id_hex;
@@ -11002,7 +11251,7 @@ fn executeToolBatchWithCancel(
             if (!u.is_error and u.todo_items_json.len > 0) {
                 try emitEvent(self, .{ .todo_updated = .{ .items_json = u.todo_items_json } });
             }
-            try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, u.call_id, u.name, u.args_summary, u.is_error, u.content);
+            try appendToolHistoryWithDisplay(self, turn_id, step_idx, u.call_id, u.name, u.args_summary, u.is_error, u.content, u.duration_ms, historyDisplay(u.display_json, extra_secrets));
             try step_outcomes.append(l2, .{ .name = u.name, .args_json = u.args_json, .is_error = u.is_error });
 
             if (u.is_error and std.mem.startsWith(u8, u.content, "[MALFORMED_TOOL_CALL")) {
@@ -11202,6 +11451,11 @@ fn executeTurnWithInput(
     self.last_turn_end_status = null;
     self.last_turn_unclosed = true;
 
+    const turn_started_seq = if (self.tree_pump_active.load(.acquire) and self.lineage == null)
+        try enqueueEvent(self, .{ .turn_started = .{ .turn_id = turn_id, .client_op_id = input_meta.message_id, .prompt = prompt } })
+    else
+        0;
+
     // 将用户消息写入 history 与 L1 SegmentStore
     {
         var owned_in_history = false;
@@ -11219,6 +11473,7 @@ fn executeTurnWithInput(
             .role = role_d,
             .content = content_d,
             .est_tokens = estimateTokens(prompt),
+            .turn_started_seq = turn_started_seq,
             .images = refs.images,
         });
         owned_in_history = true;
@@ -11686,8 +11941,25 @@ fn appendToolHistoryAndSegmentWithSummary(
     is_error: bool,
     content: []const u8,
 ) !void {
+    return appendToolHistoryWithDisplay(self, turn_id, step_idx, call_id, tool_name, args_summary, is_error, content, null, "");
+}
+
+fn appendToolHistoryWithDisplay(
+    self: *Session,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    tool_name: []const u8,
+    args_summary: []const u8,
+    is_error: bool,
+    content: []const u8,
+    duration_ms: ?u64,
+    display_json: []const u8,
+) !void {
     const l0 = self.allocs.l0;
     var owned_in_history = false;
+    const display = try l0.dupe(u8, display_json);
+    errdefer if (!owned_in_history) l0.free(display);
     const role_d = try l0.dupe(u8, "tool");
     errdefer if (!owned_in_history) l0.free(role_d);
     const content_d = try l0.dupe(u8, content);
@@ -11708,6 +11980,8 @@ fn appendToolHistoryAndSegmentWithSummary(
         .role = role_d,
         .content = content_d,
         .tool_call_id = cid_d,
+        .duration_ms = duration_ms,
+        .display_json = display,
         .tool_name = tname_d,
         .tool_args_summary = sum_d,
         .tool_is_error = is_error,
@@ -14830,6 +15104,13 @@ fn makeToolDispatchedMetaPayload(
     return w.toOwnedSlice();
 }
 
+// Metadata stays out of model context. Skip oversized or sensitive previews.
+const max_history_display = 128 * 1024;
+fn historyDisplay(display: []const u8, secrets: []const []const u8) []const u8 {
+    if (display.len == 0 or display.len > max_history_display or ext_mod.containsPotentialSecret(display, secrets)) return "";
+    return display;
+}
+
 fn makeToolCommittedWithOpPayload(
     alloc: std.mem.Allocator,
     read_only: bool,
@@ -14839,6 +15120,8 @@ fn makeToolCommittedWithOpPayload(
     not_started: bool,
     is_error: bool,
     content: []const u8,
+    duration_ms: u64,
+    display: []const u8,
 ) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
@@ -14856,6 +15139,8 @@ fn makeToolCommittedWithOpPayload(
     }
     try w.writer.print(",\"is_error\":{},\"content\":", .{is_error});
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.print(",\"duration_ms\":{d}", .{duration_ms});
+    if (display.len > 0) try w.writer.print(",\"display\":{s}", .{display});
     try w.writer.writeByte('}');
     return w.toOwnedSlice();
 }

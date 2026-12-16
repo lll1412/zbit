@@ -27,4 +27,4 @@ zbit
 
 > 搜 `STRASSE` 能找到 `Straße.txt` 吗？加个测试验证一下。
 
-[检查改动](docs/USAGE.zh-CN.md#检查改动) · [继续上次的对话](docs/USAGE.zh-CN.md#继续上次的对话) · [从源码构建](CONTRIBUTING.md) · [RPC](docs/RPC.md)
+[检查改动](docs/USAGE.zh-CN.md#检查改动) · [继续上次的对话](docs/USAGE.zh-CN.md#继续上次的对话) · [从源码构建](CONTRIBUTING.md) · [RPC](docs/RPC.md) · [浏览器网关](gateway/README.md)

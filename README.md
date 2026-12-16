@@ -30,4 +30,4 @@ Follow up with a trickier case.
 
 > Would `STRASSE` also find `Straße.txt`? Add a test to find out.
 
-[Review an edit](docs/USAGE.md#review-an-edit) · [Resume a session](docs/USAGE.md#resume-a-session) · [Build from source](CONTRIBUTING.md) · [RPC](docs/RPC.md)
+[Review an edit](docs/USAGE.md#review-an-edit) · [Resume a session](docs/USAGE.md#resume-a-session) · [Build from source](CONTRIBUTING.md) · [RPC](docs/RPC.md) · [Browser gateway](gateway/README.md)
