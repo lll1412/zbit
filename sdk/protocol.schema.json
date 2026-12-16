@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Zbit WebSocket v1",
+  "description": "One request, response, or live event per text frame. See $defs/snapshot for the session/open and session/snapshot result.",
+  "oneOf": [
+    {"$ref": "#/$defs/request"},
+    {"$ref": "#/$defs/response"},
+    {"$ref": "#/$defs/notification"}
+  ],
+  "$defs": {
+    "id": {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
+    "natural": {"type": "integer", "minimum": 0},
+    "session": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+    "write": {"enum": [
+      "turn/send", "turn/inject", "turn/interrupt", "approval/respond", "question/respond",
+      "queue/edit", "queue/remove", "session/fork", "session/rewind", "session/compact",
+      "session/rename", "session/archive", "session/stop", "attachment/import", "jobs/kill",
+      "model/select", "models/refresh", "outcome/reconcile", "ext/reload"
+    ]},
+    "read": {"enum": [
+      "initialize", "workspace/list", "session/active", "session/open", "session/list",
+      "session/snapshot", "session/subscribe", "session/unsubscribe", "session/catch_up",
+      "session/messages", "session/export", "session/children", "session/turns", "session/context_stats",
+      "queue/list", "jobs/list", "jobs/tail", "workspace/files", "workspace/tree", "workspace/read",
+      "workspace/status", "attachment/preview", "models/list", "provider/get", "provider/list",
+      "config/get", "config/explain", "ext/list", "mcp/status"
+    ]},
+    "request": {
+      "type": "object", "required": ["jsonrpc", "id", "method"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"}, "id": {"$ref": "#/$defs/id"},
+        "method": {"oneOf": [{"$ref": "#/$defs/read"}, {"$ref": "#/$defs/write"}]},
+        "params": {"type": "object", "properties": {
+          "handle": {"type": "string", "minLength": 1}, "root_session_id": {"$ref": "#/$defs/session"},
+          "root_generation": {"$ref": "#/$defs/natural"}, "client_op_id": {"$ref": "#/$defs/session"},
+          "prompt": {"type": "string", "pattern": "\\S"}, "text": {"type": "string", "pattern": "\\S"},
+          "mode": {"enum": ["steer", "follow_up"]}, "scope": {"enum": ["whole_tree", "current_turn"]},
+          "decision": {"enum": ["allow_once", "allow_session", "deny"]},
+          "from_seq": {"$ref": "#/$defs/natural"}, "sub_id": {"$ref": "#/$defs/natural"}
+        }}
+      },
+      "allOf": [
+        {"if": {"properties": {"method": {"$ref": "#/$defs/write"}}},
+         "then": {"required": ["params"], "properties": {"params": {"required": ["handle", "root_session_id", "root_generation"]}}}},
+        {"if": {"properties": {"method": {"const": "turn/send"}}},
+         "then": {"properties": {"params": {"required": ["prompt"]}}}},
+        {"if": {"properties": {"method": {"const": "turn/inject"}}},
+         "then": {"properties": {"params": {"required": ["text"]}}}},
+        {"if": {"properties": {"method": {"const": "approval/respond"}}},
+         "then": {"properties": {"params": {"required": ["approval_id", "decision"]}}}},
+        {"if": {"properties": {"method": {"const": "question/respond"}}},
+         "then": {"properties": {"params": {"required": ["question_id"], "anyOf": [
+           {"required": ["answer"]}, {"required": ["cancelled"], "properties": {"cancelled": {"const": true}}}
+         ]}}}}
+      ]
+    },
+    "response": {
+      "type": "object", "required": ["jsonrpc", "id"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"}, "id": {"$ref": "#/$defs/id"},
+        "error": {"type": "object", "required": ["code", "message"], "properties": {
+          "code": {"type": "integer"}, "message": {"type": "string"}
+        }}
+      },
+      "oneOf": [{"required": ["result"]}, {"required": ["error"]}]
+    },
+    "notification": {
+      "type": "object", "required": ["jsonrpc", "method", "params"],
+      "properties": {"jsonrpc": {"const": "2.0"}, "method": {"const": "event"}, "params": {"$ref": "#/$defs/event"}}
+    },
+    "event": {
+      "type": "object", "required": ["type", "seq", "branch_generation"],
+      "properties": {
+        "seq": {"$ref": "#/$defs/natural"}, "type": {"type": "string"},
+        "branch_generation": {"$ref": "#/$defs/natural"}, "session_id": {"type": "string"}
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "required": ["session_id", "branch_generation", "snapshot_at_seq", "messages", "running", "active_turn_id",
+                   "live_events", "live_truncated", "pending_questions", "pending_approvals", "queue"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/session"}, "branch_generation": {"$ref": "#/$defs/natural"},
+        "snapshot_at_seq": {"$ref": "#/$defs/natural"}, "active_turn_id": {"$ref": "#/$defs/natural"},
+        "running": {"type": "boolean"}, "live_truncated": {"type": "boolean"},
+        "live_events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+        "pending_questions": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+        "pending_approvals": {"type": "array", "items": {"type": "object", "required": ["approval_id"]}},
+        "messages": {"type": "array", "items": {"type": "object", "required": ["role", "content"]}},
+        "queue": {"type": "object", "required": ["items"], "properties": {
+          "items": {"type": "array", "items": {"type": "object", "required": ["id", "mode", "text"]}}
+        }}
+      }
+    }
+  }
+}

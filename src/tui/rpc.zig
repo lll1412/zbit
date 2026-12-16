@@ -2784,6 +2784,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         try applyChildMessagesPayload(l0, state, client, robj);
                     } else if (state.req_session_subscribe != null and resp_id == state.req_session_subscribe.?) {
                         state.req_session_subscribe = null;
+                        if (robj.contains("messages")) try hydrateTranscriptMessages(l0, state, robj);
                         if (robj.get("pending_approvals")) |pav| if (pav == .array) {
                             for (pav.array.items) |item| {
                                 if (item != .object) continue;
@@ -2933,6 +2934,47 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                     }
                     state.immediate_render_needed = true;
+                }
+            } else if (std.mem.eql(u8, ev_type, "turn_started")) {
+                // Local sends already rendered their prompt optimistically.
+                if (!is_child_ev and !state.is_running) {
+                    const prompt = jsonStr(p, "prompt") orelse return;
+                    try flushStreamPacer(l0, state);
+                    try state.md.appendUserMessage(l0, prompt);
+                    try state.pushHistory(l0, prompt);
+                    state.beginMetrics();
+                    state.active_turn_epoch = state.session_epoch;
+                    state.is_running = true;
+                    state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
+                    state.ticker_active.store(true, .release);
+                    state.wakeTicker();
+                    state.immediate_render_needed = true;
+                }
+            } else if (std.mem.eql(u8, ev_type, "question_resolved")) {
+                // The originating UI handles its own RPC reply. Other attached
+                // clients must dismiss the matching question as well.
+                const resolved_qid = jsonStr(p, "question_id") orelse return;
+                for (state.interaction_queue.items, 0..) |*entry, index| {
+                    if (entry.* != .question) continue;
+                    const q = &entry.question;
+                    if (std.mem.eql(u8, q.questionId(), resolved_qid) and std.mem.eql(u8, q.sessionId(), ev_sid orelse "") and
+                        (!q.has_branch_generation or ev_gen == q.branch_generation))
+                    {
+                        var removed = state.interaction_queue.orderedRemove(index);
+                        removed.deinit(l0);
+                        state.immediate_render_needed = true;
+                        break;
+                    }
+                }
+                if (state.pending_question) |*q| {
+                    if (state.req_question_respond == null and std.mem.eql(u8, q.questionId(), resolved_qid) and
+                        std.mem.eql(u8, q.sessionId(), ev_sid orelse "") and (!q.has_branch_generation or ev_gen == q.branch_generation))
+                    {
+                        q.deinit(l0);
+                        state.pending_question = null;
+                        state.promoteNextInteraction(l0);
+                        state.immediate_render_needed = true;
+                    }
                 }
             } else if (std.mem.eql(u8, ev_type, "text_delta")) {
                 if (p.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
