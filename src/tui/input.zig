@@ -107,8 +107,7 @@ pub fn handleMouseEventWithClient(
 ) !void {
     if (state.preview != null) return;
     if (!state.mouse_enabled) {
-        state.mouse_press_col = null;
-        state.mouse_press_row = null;
+        state.clearMousePress();
         return;
     }
     state.last_mouse_col = mouse.col;
@@ -181,14 +180,13 @@ pub fn handleMouseEventWithClient(
                 state.mouse_press_row == null or
                 state.mouse_press_col.? != mouse.col or
                 state.mouse_press_row.? != mouse.row;
-            state.mouse_press_col = null;
-            state.mouse_press_row = null;
-            state.mouse_drag_moved = false;
+            state.clearMousePress();
             if (!was_drag and !mouse.mods.ctrl and !mouse.mods.alt) {
                 const target = state_mod.mouseTarget(state, mouse.row, mouse.col);
                 switch (target) {
                     .none => {},
                     .reference => {
+                        if (state.focus_key != null) leaveInspection(state);
                         try insertSanitizedText(l0, state, "@");
                         if (client_opt) |client| maybeRefreshAtWorkspaceFiles(l0, client, state);
                         state.immediate_render_needed = true;
@@ -262,7 +260,13 @@ pub fn handleMouseEventWithClient(
                             return;
                         }
                         if (hit.fold_key) |fk| {
+                            // A click must not leave Enter bound to a different step.
+                            if (state.focus_key != fk) {
+                                state.focus_key = null;
+                                state.follow_before_inspect = false;
+                            }
                             try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
+                            if (hit.fold_is_folded) layout_mod.anchorExpansion(state, fk);
                             state.immediate_render_needed = true;
                             return;
                         }
@@ -750,6 +754,7 @@ pub fn handleKeyPress(
         return;
     }
     try handleKeyPressInner(l0, vx, tty_w, client, state, key);
+    if (state.focus_key != null and state.completingDraft()) leaveInspection(state);
     syncSlashArgLivePreview(l0, state);
     if (!followed_background and state.usesTerminalBackground()) {
         vx.queryColor(tty_w, .bg) catch {};
@@ -1405,8 +1410,9 @@ fn handleKeyPressInner(
         return;
     }
 
-    // Ctrl+L: force redraw
+    // Ctrl+L also recovers terminals that stopped sending focus reports.
     if (key.matches('l', .{ .ctrl = true })) {
+        if (state.mouse_enabled) state.applied_mouse_enabled = null;
         state.invalidatePathCache();
         vx.queueRefresh();
         return;
@@ -1632,19 +1638,6 @@ fn handleKeyPressInner(
         return;
     }
 
-    // Ctrl+T: cycle local turn fold mode (auto -> all -> off)
-    if (key.matches('t', .{ .ctrl = true })) {
-        const next_tf = state.effectiveTurnFold().next();
-        state.turn_fold_override = next_tf;
-        state.clearFoldOverrides();
-        const tf_str = @tagName(next_tf);
-        var nbuf: [32]u8 = undefined;
-        var nw: std.Io.Writer = .fixed(&nbuf);
-        nw.print("turns: {s}", .{tf_str}) catch {};
-        state.setNotice(nbuf[0..nw.end]);
-        return;
-    }
-
     // Ctrl+Y: OSC 52 copy latest assistant reply
     if (key.matches('y', .{ .ctrl = true })) {
         if (try collectLatestAssistantReplyAlloc(l0, &state.md)) |copied_txt| {
@@ -1810,7 +1803,7 @@ fn handleKeyPressInner(
         var arg_arena: std.heap.ArenaAllocator = .init(l0);
         defer arg_arena.deinit();
         const opts = try collectSlashArgOptions(arg_arena.allocator(), state, arg_ctx);
-        const max_arg_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+        const max_arg_vis: usize = if (arg_ctx.cmd_id == .theme) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
         state.slash_arg_vp.total_items = opts.len;
         state.slash_arg_vp.ensureVisible(max_arg_vis);
 
@@ -2984,7 +2977,7 @@ fn selectCurrentSlashArgOption(l0: std.mem.Allocator, state: *TuiAppState) void 
     var arena: std.heap.ArenaAllocator = .init(l0);
     defer arena.deinit();
     const opts = collectSlashArgOptions(arena.allocator(), state, arg_ctx) catch return;
-    const max_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+    const max_vis: usize = if (arg_ctx.cmd_id == .theme) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
     state.slash_arg_vp.total_items = opts.len;
     for (opts, 0..) |opt, idx| {
         if (opt.is_active) {
@@ -3017,7 +3010,7 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
         state.revertSlashArgPreviews();
         return;
     }
-    const max_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+    const max_vis: usize = if (arg_ctx.cmd_id == .theme) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
     state.slash_arg_vp.total_items = opts.len;
     state.slash_arg_vp.ensureVisible(max_vis);
     const val = opts[state.slash_arg_vp.selected].value;
@@ -3240,6 +3233,7 @@ pub fn handlePastedText(l0: std.mem.Allocator, client: *serve.Client, state: *Tu
         if (pastedImagePath(state, raw_txt)) |path| return state.insertImage(l0, path);
     }
     try state_mod.insertPastedText(l0, state, raw_txt);
+    if (state.focus_key != null and state.completingDraft()) leaveInspection(state);
     maybeRefreshResumeSessionsList(l0, client, state);
     maybeRefreshAtWorkspaceFiles(l0, client, state);
 }
@@ -3502,10 +3496,10 @@ pub fn executeSlashCommand(
                 std.mem.eql(u8, tf.options[@min(committed_prev_opt, tf.options.len - 1)], "system");
             if (arg.len == 0) {
                 tf.selected_opt = (tf.selected_opt + 1) % tf.options.len;
-            } else if (themeOptionIndex(tf.options, arg)) |oi| {
+            } else if (findPanelOptionIdx(tf.options, arg)) |oi| {
                 tf.selected_opt = oi;
             } else {
-                state.setNotice("invalid theme (system|dark|light|tokyonight|catppuccin|gruvbox|nord)");
+                state.setNotice("Unknown theme. Use /theme");
                 return;
             }
             state.theme_preview_orig_opt = null;
@@ -3708,8 +3702,9 @@ fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vax
     }
     const go_up = key.matches(vaxis.Key.up, .{ .alt = true });
     if (go_up or key.matches(vaxis.Key.down, .{ .alt = true })) {
+        if (state.completingDraft()) return true;
         if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll;
-        if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setNotice("nothing to focus");
+        if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setFeedback(.transient, state.language().text("No foldable blocks", "没有可折叠的内容"));
         return true;
     }
     if (state.focus_key == null) return false;
@@ -3734,13 +3729,6 @@ fn leaveInspection(state: *TuiAppState) void {
         state.scroll_anchor = null;
     }
     state.follow_before_inspect = false;
-}
-
-fn themeOptionIndex(options: []const []const u8, name: []const u8) ?usize {
-    for (options, 0..) |o, i| {
-        if (std.mem.eql(u8, o, name)) return i;
-    }
-    return null;
 }
 
 /// Approval preview keys: `t` unified/split, `f` fullscreen; in fullscreen Up/Down/Left/Right/PgUp/PgDn/Home/End/h/j/k/l scroll,

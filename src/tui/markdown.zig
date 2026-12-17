@@ -223,7 +223,7 @@ fn parseInlineRecursive(
                         const label = text[i + 1 .. close_br];
                         if (image) {
                             // Never auto-load an image URL from assistant output.
-                            try spans.append(alloc, .{ .kind = .link_label, .text = try alloc.print("▧ {s}", .{if (label.len > 0) label else std.fs.path.basename(raw_url)}), .uri = raw_url, .flags = inherited });
+                            try spans.append(alloc, .{ .kind = .link_label, .text = try alloc.print(theme.Glyph.image ++ " {s}", .{if (label.len > 0) label else std.fs.path.basename(raw_url)}), .uri = raw_url, .flags = inherited });
                             if (std.mem.indexOf(u8, raw_url, "://") == null and !std.fs.path.isAbsolute(raw_url))
                                 try spans.append(alloc, .{ .kind = .plain, .text = " [Alt+I]", .flags = inherited });
                         } else try spans.append(alloc, .{ .kind = .link_label, .text = label, .uri = raw_url, .flags = inherited });
@@ -359,7 +359,7 @@ fn parseInlineRecursive(
                     const image = i > plain_start and text[i - 1] == '!';
                     const prefix = i - @as(usize, @intFromBool(image));
                     if (prefix > plain_start) try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..prefix], .flags = inherited });
-                    if (image) try spans.append(alloc, .{ .kind = .plain, .text = "▧ ", .flags = inherited });
+                    if (image) try spans.append(alloc, .{ .kind = .plain, .text = theme.Glyph.image ++ " ", .flags = inherited });
                     if (close > 1) try spans.append(alloc, .{ .kind = .link_label, .text = rest[1..close], .flags = inherited });
                     if (!image and next < rest.len) {
                         try spans.append(alloc, .{ .kind = .plain, .text = " ", .flags = inherited });
@@ -2031,6 +2031,12 @@ pub fn formatThinkingHeaderBounded(
     max_summary_cols: usize,
     focus: bool,
 ) ![]const u8 {
+    const live = streaming_only or stats.any_think_active;
+    if (focus) {
+        // Only the marker animates. Details belong to an explicit expansion.
+        if (live) return lang.text("Thinking", "思考中");
+        if (folded or !stats.has_thinking) return lang.text("Thought", "思考完成");
+    }
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -2038,22 +2044,20 @@ pub fn formatThinkingHeaderBounded(
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
 
+    if (focus) return lang.print(alloc, "Thought · {s} · {s}", "思考完成 · {s} · {s}", .{ dur_str, tok_str });
+
     // Live: `▸ ◐ Thinking · 3.2s — <thought>`; finished: `▸ ◇ Thought · 12.0s · ~840 tok`.
-    const live = streaming_only or stats.any_think_active;
     const marker: []const u8 = if (folded) "▸ " else "▾ ";
     if (live) {
         if (folded and live_thought.len > 0) {
             const bounded = boundSummaryForHeader(live_thought, max_summary_cols);
             if (bounded.slice.len > 0 or bounded.ellipsis) {
                 const suffix: []const u8 = if (bounded.ellipsis) "…" else "";
-                if (focus) return lang.print(alloc, "{s}◐ ◇ Thinking · {s} — {s}{s}", "{s}◐ ◇ 思考中 · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
                 return alloc.print("{s}◐ Thinking · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
             }
         }
-        if (focus) return lang.print(alloc, "{s}◐ ◇ Thinking · {s}", "{s}◐ ◇ 思考中 · {s}", .{ marker, dur_str });
         return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
     }
-    if (focus) return if (stats.has_thinking) lang.print(alloc, "{s}◇ Thought · {s} · {s}", "{s}◇ 思考完成 · {s} · {s}", .{ marker, dur_str, tok_str }) else lang.print(alloc, "{s}◇ Thought", "{s}◇ 思考", .{marker});
     if (stats.has_thinking) return alloc.print("{s}◇ Thought · {s} · {s}", .{ marker, dur_str, tok_str });
     return alloc.print("{s}◇ Thought", .{marker});
 }
@@ -2064,13 +2068,12 @@ pub fn brailleSpinner(phase: u32) []const u8 {
     return braille_spinner_frames[phase % braille_spinner_frames.len];
 }
 
-pub const Action = struct { icon: []const u8, label: []const u8 };
-pub fn thinking(lang: theme.Language) Action {
-    return .{ .icon = "◇", .label = lang.text("Thinking", "思考中") };
+pub fn thinking(lang: theme.Language) []const u8 {
+    return lang.text("Thinking", "思考中");
 }
 
 /// The name is borrowed for this call. Custom tool identifiers remain verbatim.
-pub fn toolAction(lang: theme.Language, name: []const u8) Action {
+pub fn toolAction(lang: theme.Language, name: []const u8) []const u8 {
     const labels = .{
         .{ "bash", lang.text("Run", "执行命令") },
         .{ "shell", lang.text("Run", "执行命令") },
@@ -2078,6 +2081,7 @@ pub fn toolAction(lang: theme.Language, name: []const u8) Action {
         .{ "read", lang.text("Read", "读取文件") },
         .{ "edit", lang.text("Edit", "修改文件") },
         .{ "write", lang.text("Write", "写入文件") },
+        .{ "apply_patch", lang.text("Apply patch", "应用补丁") },
         .{ "grep", lang.text("Grep", "搜索内容") },
         .{ "find", lang.text("Find", "查找文件") },
         .{ "glob", lang.text("Glob", "匹配路径") },
@@ -2086,26 +2090,29 @@ pub fn toolAction(lang: theme.Language, name: []const u8) Action {
         .{ "ls", lang.text("List", "列出目录") },
         .{ "ask", lang.text("Ask", "提问") },
         .{ "question", lang.text("Ask", "提问") },
+        .{ "ask_user_question", lang.text("Ask", "提问") },
         .{ "web_fetch", lang.text("Fetch", "读取网页") },
         .{ "web_search", lang.text("Web search", "搜索网页") },
         .{ "task", lang.text("Task", "执行任务") },
     };
-    const icon = toolSemanticIcon(name);
-    inline for (labels) |pair| if (std.mem.eql(u8, name, pair[0])) return .{ .icon = icon, .label = pair[1] };
-    return .{ .icon = icon, .label = name };
+    inline for (labels) |pair| if (std.mem.eql(u8, name, pair[0])) return pair[1];
+    return name;
 }
 
+/// Tool name is borrowed_in_cb. The returned mark is immutable_shared.
 pub fn toolSemanticIcon(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "job")) return "⌘";
-    if (std.mem.eql(u8, name, "read")) return "▤";
-    if (std.mem.eql(u8, name, "edit")) return "✎";
-    if (std.mem.eql(u8, name, "write")) return "✚";
-    if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "search")) return "⌕";
-    if (std.mem.eql(u8, name, "todo")) return "☑";
-    if (std.mem.eql(u8, name, "ls")) return "▥";
-    if (std.mem.eql(u8, name, "ask") or std.mem.eql(u8, name, "question")) return "?";
-    if (std.mem.startsWith(u8, name, "web_")) return "◎";
-    return "⚙";
+    const Glyph = theme.Glyph;
+    const icons = .{
+        .{ "bash", Glyph.command },   .{ "shell", Glyph.command },              .{ "exec", Glyph.command },
+        .{ "job", Glyph.background }, .{ "read", Glyph.dot },                   .{ "write", Glyph.dot },
+        .{ "edit", Glyph.dot },       .{ "apply_patch", Glyph.dot },            .{ "grep", Glyph.search },
+        .{ "find", Glyph.search },    .{ "glob", Glyph.search },                .{ "search", Glyph.search },
+        .{ "ls", Glyph.directory },   .{ "todo", Glyph.plan },                  .{ "task", Glyph.agent },
+        .{ "ask", Glyph.question },   .{ "ask_user_question", Glyph.question }, .{ "question", Glyph.question },
+    };
+    inline for (icons) |pair| if (std.mem.eql(u8, name, pair[0])) return pair[1];
+    if (std.mem.startsWith(u8, name, "web_")) return Glyph.web;
+    return Glyph.other;
 }
 
 pub fn formatCollapsedActivityHeader(
@@ -2168,7 +2175,7 @@ pub fn formatCollapsedActivityHeader(
     if (expanded) {
         try w.writeAll("▾ ");
     } else if (stats.failed > 0) {
-        try w.writeAll("✕ ");
+        try w.writeAll(theme.Glyph.failed ++ " ");
     } else {
         try w.writeAll("▸ ");
     }

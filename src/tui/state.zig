@@ -10,7 +10,6 @@ const chrome_data = @import("chrome_data.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
-const TurnFoldMode = theme.TurnFoldMode;
 const ViewMode = theme.ViewMode;
 const resolveTheme = theme.resolveTheme;
 const ListViewport = theme.ListViewport;
@@ -45,7 +44,7 @@ const slashCmdHasArgPicker = comp.slashCmdHasArgPicker;
 
 pub const VisualRowKind = enum {
     blank,
-    folded_turn,
+    user_padding,
     user_message,
     activity_summary,
     thinking_header,
@@ -492,7 +491,6 @@ pub const ViewPreviewSnapshot = struct {
     view_mode: ViewMode,
     global_detail_fold: GlobalDetailFold,
     details_expanded: bool,
-    turn_fold_override: ?TurnFoldMode,
     timeline_detail: theme.TimelineDetail,
     fold_overrides: std.AutoHashMapUnmanaged(u64, FoldOverride) = .empty,
 
@@ -508,7 +506,6 @@ pub const VisualRowCacheKey = struct {
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
-    effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
     path_generation: u64 = 0,
@@ -525,7 +522,6 @@ pub const VisualRowCacheKey = struct {
             a.view_mode == b.view_mode and
             a.details_expanded == b.details_expanded and
             a.global_detail_fold == b.global_detail_fold and
-            a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
             a.path_generation == b.path_generation and
@@ -544,7 +540,6 @@ pub const PrefixRowCacheKey = struct {
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
-    effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
     path_generation: u64 = 0,
@@ -561,7 +556,6 @@ pub const PrefixRowCacheKey = struct {
             a.view_mode == b.view_mode and
             a.details_expanded == b.details_expanded and
             a.global_detail_fold == b.global_detail_fold and
-            a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
             a.path_generation == b.path_generation and
@@ -619,6 +613,7 @@ pub const TableGeometry = struct {
 };
 
 pub const VisualRowCache = struct {
+    roomy: bool = false,
     tail_table: TableGeometry = .{},
     arena: ?std.heap.ArenaAllocator = null,
     key: VisualRowCacheKey = .{},
@@ -628,7 +623,6 @@ pub const VisualRowCache = struct {
     focus_items: []const FocusableItem = &.{},
     total_turns: usize = 0,
     last_turn_id: u64 = 0,
-    last_turn_folded: bool = false,
     has_active_shimmer: bool = false,
     last_build_bytes: usize = 0,
     hits: usize = 0,
@@ -667,9 +661,18 @@ pub const VisualRowCache = struct {
     tail_valid: bool = false,
 
     // Last rendered viewport snapshot for ScrollAnchor vs user scroll disambiguation
+    follow_after_fold: bool = false,
     last_scroll_offset: usize = 0,
     last_vis_body_h: u16 = 0,
     last_total_rows: usize = 0,
+
+    // Only crossing the breakpoint changes row geometry. All four segments
+    // must agree, including a cached prefix that may be extended next turn.
+    pub fn setRoomy(self: *VisualRowCache, roomy: bool) void {
+        if (self.roomy == roomy) return;
+        self.roomy = roomy;
+        self.invalidate();
+    }
 
     pub fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
@@ -697,6 +700,7 @@ pub const VisualRowCache = struct {
         self.tail_rows = &.{};
         self.total_turns = 0;
         self.last_turn_id = 0;
+        self.follow_after_fold = false;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
         self.last_total_rows = 0;
@@ -731,6 +735,7 @@ pub const VisualRowCache = struct {
         self.prefix_turn_meta = &.{};
         self.prefix_focus_items = &.{};
         self.tail_rows = &.{};
+        self.follow_after_fold = false;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
         self.last_total_rows = 0;
@@ -1626,7 +1631,6 @@ pub const TuiAppState = struct {
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
-    turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, FoldOverride) = .empty,
     fold_override_gen: u64 = 0,
     /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
@@ -1750,7 +1754,7 @@ pub const TuiAppState = struct {
     should_quit: bool = false,
     needs_full_refresh: bool = false,
     mouse_enabled: bool = true,
-    applied_mouse_enabled: bool = true,
+    applied_mouse_enabled: ?bool = true, // null when the terminal may have lost the mode
     workspace_name_buf: [64]u8 = @splat(0),
     workspace_name_len: usize = 0,
     workspace_abs_buf: [std.fs.max_path_bytes]u8 = @splat(0),
@@ -2198,30 +2202,43 @@ pub const TuiAppState = struct {
     }
 
     pub fn activityMark(self: *const TuiAppState) []const u8 {
-        if (self.pending_approval != null or self.pending_question != null) return "◇";
-        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else "●";
+        if (self.pending_approval != null or self.pending_question != null) return theme.Glyph.question;
+        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else theme.Glyph.active;
+    }
+
+    /// The transcript, agents list and sidebar share one immutable_shared mark.
+    pub fn agentMark(self: *const TuiAppState, status: SubagentStatus) []const u8 {
+        const Glyph = theme.Glyph;
+        return switch (status) {
+            .spawned, .running => if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else Glyph.active,
+            .waiting => Glyph.waiting,
+            .completed => Glyph.done,
+            .interrupted => Glyph.stopped,
+            .failed => Glyph.failed,
+            .needs_reconciliation => Glyph.warning,
+        };
     }
 
     // Background telemetry polls stay silent. Only explicit user operations
     // get a progress indicator, and only while their request is outstanding.
-    pub fn pendingAction(self: *const TuiAppState) ?md_mod.Action {
+    pub fn pendingAction(self: *const TuiAppState) ?[]const u8 {
         if (!self.focus_layout or self.is_running) return null;
-        if (self.req_session_compact != null) return .{ .icon = "⇥", .label = self.language().text("Compacting", "压缩上下文") };
-        if (self.req_session_rewind != null) return .{ .icon = "↺", .label = self.language().text("Rewinding", "回退会话") };
-        if (self.req_session_resume != null) return .{ .icon = "↩", .label = self.language().text("Resuming", "恢复会话") };
-        if (self.req_session_new != null) return .{ .icon = "+", .label = self.language().text("New session", "新建会话") };
-        if (self.req_models_refresh != null) return .{ .icon = "↻", .label = self.language().text("Refreshing", "刷新模型") };
-        if (self.req_model_select != null) return .{ .icon = "⇄", .label = self.language().text("Model", "切换模型") };
-        if (self.req_provider_select != null) return .{ .icon = "⇄", .label = self.language().text("Provider", "切换服务商") };
-        if (self.req_mcp_status != null) return .{ .icon = "↻", .label = self.language().text("Reading MCP status", "读取 MCP 状态") };
-        if (self.req_ext_reload != null) return .{ .icon = "↻", .label = self.language().text("Reloading", "刷新扩展") };
-        if (self.req_outcome_reconcile != null) return .{ .icon = "↻", .label = self.language().text("Checking", "核对工具结果") };
+        if (self.req_session_compact != null) return self.language().text("Compacting", "压缩上下文");
+        if (self.req_session_rewind != null) return self.language().text("Rewinding", "回退会话");
+        if (self.req_session_resume != null) return self.language().text("Resuming", "恢复会话");
+        if (self.req_session_new != null) return self.language().text("New session", "新建会话");
+        if (self.req_models_refresh != null) return self.language().text("Refreshing", "刷新模型");
+        if (self.req_model_select != null) return self.language().text("Model", "切换模型");
+        if (self.req_provider_select != null) return self.language().text("Provider", "切换服务商");
+        if (self.req_mcp_status != null) return self.language().text("Reading MCP status", "读取 MCP 状态");
+        if (self.req_ext_reload != null) return self.language().text("Reloading", "刷新扩展");
+        if (self.req_outcome_reconcile != null) return self.language().text("Checking", "核对工具结果");
         return null;
     }
 
-    pub fn currentAction(self: *const TuiAppState) ?md_mod.Action {
-        if (self.pending_approval != null) return .{ .icon = "!", .label = self.language().text("Approval", "等待授权") };
-        if (self.pending_question != null) return .{ .icon = "?", .label = self.language().text("Question", "等待回答") };
+    pub fn currentAction(self: *const TuiAppState) ?[]const u8 {
+        if (self.pending_approval != null) return self.language().text("Approval", "等待授权");
+        if (self.pending_question != null) return self.language().text("Question", "等待回答");
         const active = self.md.active_tools.items;
         if (active.len > 0) {
             const i = active[active.len - 1].line_idx;
@@ -2229,8 +2246,9 @@ pub const TuiAppState = struct {
         }
         if (self.md.active_thinking_seg != null) return md_mod.thinking(self.language());
         if (!self.is_running) return self.pendingAction();
-        if (self.decode_start_ms != null) return .{ .icon = "≡", .label = self.language().text("Replying", "生成回复") };
-        return .{ .icon = "◷", .label = self.language().text("Waiting", "等待响应") };
+        if (self.focus_layout) return null; // The transcript already shows progress.
+        if (self.decode_start_ms != null) return self.language().text("Replying", "生成回复");
+        return self.language().text("Waiting", "等待响应");
     }
 
     pub fn settingsOverlay(self: *const TuiAppState) bool {
@@ -2933,10 +2951,6 @@ pub const TuiAppState = struct {
         return self.last_opened_uri_buf[0..self.last_opened_uri_len];
     }
 
-    pub fn effectiveTurnFold(self: *const TuiAppState) TurnFoldMode {
-        return self.turn_fold_override orelse if (self.view_mode == .verbose) .off else .auto;
-    }
-
     pub fn clearFoldOverrides(self: *TuiAppState) void {
         if (self.fold_overrides.count() > 0) {
             self.fold_overrides.clearRetainingCapacity();
@@ -2980,8 +2994,8 @@ pub const TuiAppState = struct {
     }
 
     fn usesTemporaryFold(self: *const TuiAppState, key: u64) bool {
-        // Activity group, thought, tool and its output. Turns and long messages
-        // have their own folding rules and are independent of Ctrl+O.
+        // Ctrl+O covers activity groups, thoughts, tools and their output.
+        // The optional long-message preview has its own limit.
         const tag = key >> 48;
         return self.focus_layout and self.global_detail_fold != .inherit and tag >= 2 and tag <= 5;
     }
@@ -3001,6 +3015,16 @@ pub const TuiAppState = struct {
             .expanded => .collapsed,
             .collapsed => .inherit,
         });
+    }
+
+    pub fn completingDraft(self: *const TuiAppState) bool {
+        return isSlashPopupOpen(self) or isSlashArgPopupOpen(self) or isAtPopupOpen(self);
+    }
+
+    pub fn clearMousePress(self: *TuiAppState) void {
+        self.mouse_press_col = null;
+        self.mouse_press_row = null;
+        self.mouse_drag_moved = false;
     }
 
     pub fn toggleFoldOverride(self: *TuiAppState, alloc: std.mem.Allocator, key: u64, current_folded: bool) !void {
@@ -3681,18 +3705,18 @@ pub const TuiAppState = struct {
     pub fn refreshSystemTokensCache(self: *TuiAppState) void {
         self.cached_system_light = self.chrome.system_light;
         self.cached_system_bg = self.chrome.system_bg;
-        self.cached_system_tokens = theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        self.cached_system_tokens = theme.terminalTokens(self.chrome.system_light, self.chrome.system_bg, self.indexed_colors);
     }
 
     pub fn systemPalette(self: *const TuiAppState) theme.ThemeTokens {
         if (self.cached_system_tokens) |tok| {
-            if (self.cached_system_light == self.chrome.system_light and
+            if (tok.indexed == self.indexed_colors and self.cached_system_light == self.chrome.system_light and
                 std.meta.eql(self.cached_system_bg, self.chrome.system_bg))
             {
                 return tok;
             }
         }
-        return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        return theme.terminalTokens(self.chrome.system_light, self.chrome.system_bg, self.indexed_colors);
     }
 
     pub fn usesTerminalBackground(self: *const TuiAppState) bool {
@@ -3703,7 +3727,7 @@ pub const TuiAppState = struct {
         return self.tokensFor(self.theme_mode);
     }
 
-    /// Swatches, live previews and the final screen share one resolved palette.
+    /// Live previews and the final screen share one resolved palette.
     pub fn tokensFor(self: *const TuiAppState, mode: ThemeMode) theme.ThemeTokens {
         if (self.no_color or mode == .no_color) return theme.themeTokens(.no_color);
         // Until OSC 11 answers, inherit both terminal colors. Guessing dark
@@ -3713,7 +3737,7 @@ pub const TuiAppState = struct {
             const palette = self.systemPalette();
             return if (self.focus_layout) palette.forWorkbench() else palette;
         }
-        return if (self.focus_layout) theme.namedWorkbenchTokens(mode) else theme.themeTokens(mode);
+        return theme.namedTokens(mode, self.focus_layout, self.indexed_colors);
     }
 
     /// Begins or updates a live theme preview in `Ctrl+P` without persisting to config.
@@ -3790,7 +3814,6 @@ pub const TuiAppState = struct {
                 .view_mode = self.view_mode,
                 .global_detail_fold = self.global_detail_fold,
                 .details_expanded = self.details_expanded,
-                .turn_fold_override = self.turn_fold_override,
                 .timeline_detail = self.timeline_prefs.detail,
             };
             snap.fold_overrides = self.fold_overrides.clone(alloc) catch .{};
@@ -3831,7 +3854,6 @@ pub const TuiAppState = struct {
             self.view_mode = snap.view_mode;
             self.global_detail_fold = snap.global_detail_fold;
             self.details_expanded = snap.details_expanded;
-            self.turn_fold_override = snap.turn_fold_override;
             self.timeline_prefs.detail = snap.timeline_detail;
             self.fold_overrides.deinit(alloc);
             self.fold_overrides = snap.fold_overrides;
@@ -4015,7 +4037,6 @@ pub fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
 pub fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
     state.view_mode = vm;
     state.setGlobalDetailFold(.inherit);
-    state.turn_fold_override = null;
     state.clearFoldOverrides();
     state.timeline_prefs.detail = theme.TimelineDetail.fromViewMode(vm);
     state.bumpTimelinePrefs();
@@ -4090,12 +4111,11 @@ pub const discoverable = [_]Discovery{
     .{ .name = "preview-image", .en = "Preview a local image", .zh = "预览本地图片", .shortcut = "Alt+I", .key = .{ .codepoint = 'i', .mods = .{ .alt = true } } },
     .{ .name = "editor", .en = "Edit draft in external editor", .zh = "用外部编辑器修改草稿", .shortcut = "Ctrl+G", .key = .{ .codepoint = 'g', .mods = .{ .ctrl = true } } },
     .{ .name = "sidebar", .en = "Toggle sidebar (120+ columns)", .zh = "切换侧栏（至少 120 列）", .shortcut = "Ctrl+B", .key = .{ .codepoint = 'b', .mods = .{ .ctrl = true } }, .aliases = "侧边栏" },
-    .{ .name = "turn-fold", .en = "Cycle turn folding", .zh = "切换轮次折叠", .shortcut = "Ctrl+T", .key = .{ .codepoint = 't', .mods = .{ .ctrl = true } } },
     .{ .name = "details", .en = "Expand, collapse or restore steps", .zh = "展开、收起或还原操作步骤", .shortcut = "Ctrl+O", .key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } } },
     .{ .name = "retry", .en = "Recall a failed request", .zh = "取回失败请求并编辑", .shortcut = "Ctrl+R", .key = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } },
     .{ .name = "undo-queue", .en = "Undo queue removal", .zh = "撤销移除待发消息", .shortcut = "Ctrl+Z", .key = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } },
-    .{ .name = "redraw", .en = "Redraw the screen", .zh = "重绘屏幕", .shortcut = "Ctrl+L", .key = .{ .codepoint = 'l', .mods = .{ .ctrl = true } } },
-    .{ .name = "inspect", .en = "Focus a tool or thinking block", .zh = "选择工具或思考区块", .shortcut = "Alt+↑", .key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } } },
+    .{ .name = "redraw", .en = "Redraw and restore mouse tracking", .zh = "重绘并恢复鼠标响应", .shortcut = "Ctrl+L", .key = .{ .codepoint = 'l', .mods = .{ .ctrl = true } } },
+    .{ .name = "inspect", .en = "Select a step or output", .zh = "选择步骤或输出", .shortcut = "Alt+↑", .key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } } },
 };
 
 pub const TimelineOption = struct {
@@ -4441,23 +4461,25 @@ pub fn collectSlashArgOptions(
                 tf.options[@min(oi, tf.options.len -| 1)]
             else
                 @tagName(state.panel.currentTheme());
-            const themes = [_]struct { name: []const u8, desc: []const u8 }{
-                .{ .name = "system", .desc = state.language().text("Follow terminal background via OSC 11 (default)", "跟随终端背景") },
-                .{ .name = "dark", .desc = state.language().text("Warm Obsidian (#141312) · terracotta & slate", "暖黑与陶橙") },
-                .{ .name = "light", .desc = state.language().text("Alabaster Ink (#F5F2EB) · warm paper & cobalt", "暖白与钴蓝") },
-                .{ .name = "tokyonight", .desc = state.language().text("Tokyo Night Storm (#1A1B26) indigo & cyan", "靛蓝与青色") },
-                .{ .name = "catppuccin", .desc = state.language().text("Catppuccin Mocha (#1E1E2E) mauve & sky", "淡紫与天蓝") },
-                .{ .name = "gruvbox", .desc = state.language().text("Gruvbox Dark (#1D2021) warm retro contrast", "复古暖色") },
-                .{ .name = "nord", .desc = state.language().text("Nord Polar Night (#2E3440) frost & aurora", "极夜与冰蓝") },
-            };
-            for (themes) |th| {
-                const label = if (state.focus_layout) comp.optionLabel(state.language(), .theme, th.name) else th.name;
-                if (!containsAsciiIgnoreCase(th.name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
+            const lang = state.language();
+            for (tf.options) |name| {
+                const mode = ThemeMode.fromStr(name) orelse continue;
+                const label = mode.label(lang);
+                if (!containsAsciiIgnoreCase(name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
                 try out.append(alloc, .{
-                    .value = th.name,
-                    .label = label,
-                    .detail = th.desc,
-                    .is_active = std.mem.eql(u8, th.name, cur),
+                    .value = name,
+                    .label = if (state.focus_layout) label else name,
+                    .detail = switch (mode) {
+                        .system => lang.text("Follow terminal background via OSC 11 (default)", "跟随终端背景"),
+                        .dark => lang.text("Warm Obsidian (#141312) · terracotta & slate", "暖黑与陶橙"),
+                        .light => lang.text("Alabaster Ink (#F5F2EB) · warm paper & cobalt", "暖白与钴蓝"),
+                        .tokyonight => lang.text("Tokyo Night Storm (#1A1B26) indigo & cyan", "靛蓝与青色"),
+                        .catppuccin => lang.text("Catppuccin Mocha (#1E1E2E) mauve & sky", "淡紫与天蓝"),
+                        .atom_one_light => lang.text("Cool white (#FAFAFA) · blue & magenta", "冷白与蓝紫"),
+                        .atom_one_dark => lang.text("Blue grey (#282C34) · blue & violet", "蓝灰与紫罗兰"),
+                        .no_color => unreachable,
+                    },
+                    .is_active = std.mem.eql(u8, name, cur),
                 });
             }
         },

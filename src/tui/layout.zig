@@ -892,7 +892,7 @@ fn appendDisplayRows(
         if (it != .object) continue;
         const txt = if (it.object.get("text")) |tv| (if (tv == .string) tv.string else "") else "";
         const st = if (it.object.get("status")) |sv| (if (sv == .string) sv.string else "") else "";
-        const glyph: []const u8 = if (std.mem.eql(u8, st, "done")) "☑" else if (std.mem.eql(u8, st, "in_progress")) "◐" else "☐";
+        const glyph: []const u8 = if (std.mem.eql(u8, st, "done")) theme.Glyph.done else if (std.mem.eql(u8, st, "in_progress")) theme.Glyph.active else theme.Glyph.waiting;
         const clean = try theme.sanitizeTerminalText(ca, txt);
         try rows.append(ca, .{
             .vkind = .tool_output,
@@ -945,7 +945,7 @@ fn emitThinkingItem(
     const think_fk = fks.primary;
     const default_folded_think = !state.effectiveDefaultExpanded(setting.details);
     const folded_think = getFoldOverrideWithFallback(state, think_fk, fks.seg_fallback) orelse default_folded_think;
-    const live_thought = latestThoughtLine(
+    const live_thought = if (state.focus_layout) "" else latestThoughtLine(
         lines_slice[li..run_end],
         if (tail_pending_seg != null) md.line_buf.items else "",
     );
@@ -966,7 +966,7 @@ fn emitThinkingItem(
         .source_id = think_fk,
         .source_offset = 0,
     });
-    const think_w: usize = if (in_group) @max(@as(usize, 8), @as(usize, card_w) -| 9) else @max(@as(usize, 8), @as(usize, card_w) -| 5);
+    const think_w: usize = detailWidth(state.focus_layout, in_group, card_w);
     const delegate_tail = (tail_pending_seg != null);
     var body_rows: usize = 0;
     if (!folded_think) {
@@ -998,7 +998,7 @@ fn emitThinkingItem(
                     .in_group = in_group,
                     .outer_rail = outer,
                     .no_focus = true,
-                    .text = "▴ collapse thinking",
+                    .text = state.language().text("Collapse thinking", "收起思考"),
                     .source_id = think_fk,
                     .source_offset = body_rows,
                 });
@@ -1098,36 +1098,56 @@ fn emitToolItem(
     if (expand_outputs and out_count > 0 and !shown_display) {
         const all_fk = makeFoldKey(5, sid);
         const show_all = (state.foldOverride(all_fk) == false);
-        const total_out: usize = @max(@as(usize, ln.output_total), out_count);
-        const cap: usize = if (show_all) out_count else @min(out_count, Layout.tool_output_cap_lines);
+        const preview = @min(out_count, Layout.tool_output_cap_lines);
+        const extra = out_count - preview;
+        const omitted = ln.output_total -| out_count;
+        const cap = if (show_all) out_count else preview;
         const from_tail = isShellToolName(ln.text);
         const first = if (from_tail) li + 1 + (out_count - cap) else li + 1;
-        const hidden: usize = total_out - cap;
-        const out_w: usize = if (in_group) @max(@as(usize, 8), @as(usize, card_w) -| 9) else @max(@as(usize, 8), @as(usize, card_w) -| 5);
+        const out_w: usize = detailWidth(state.focus_layout, in_group, card_w);
+        const lang = state.language();
         var out_row_idx: usize = 0;
-        if (hidden > 0 and from_tail) {
-            const top_hint: []const u8 = if (out_count <= cap)
-                ""
-            else if (state.language() == .zh)
-                (if (out_w >= 35) " · Enter 展开全部" else if (out_w >= 30) " · Enter 展开" else if (out_w >= 25) " · Enter" else "")
-            else
-                (if (out_w >= 41) " · Enter: show all" else if (out_w >= 30) " · Enter" else "");
-            try visual_rows.append(ca, .{
-                .vkind = .tool_output,
-                .turn_num = turn_num,
-                .level = child_level,
-                .fold_key = if (hidden > 0 and out_count > cap) all_fk else null,
-                .fold_is_folded = true,
-                .fold_rail = .middle,
-                .in_group = in_group,
-                .outer_rail = outer,
-                .text = if (state.language() == .zh) try ca.print("… 上方还有 {d} 行{s}", .{ hidden, top_hint }) else try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", top_hint }),
-                .source_id = tool_fk,
-                .source_offset = out_row_idx,
-            });
-            out_row_idx += 1;
-        }
-        for (lines_slice[first .. first + cap]) |oln| {
+        // Only retained lines can be revealed. Keep the toggle immediately before
+        // the extra lines so expanding them leaves the pointer and selection in place.
+        for (0..cap + 1) |i| {
+            if (extra > 0 and i == (if (from_tail) @as(usize, 0) else preview)) {
+                const action = if (show_all)
+                    lang.text("Show less", "收起输出")
+                else if (lang == .zh)
+                    try ca.print("展开{s} {d} 行", .{ if (from_tail) "上方" else "下方", extra })
+                else
+                    try ca.print("Show {d} {s} {s}", .{ extra, if (from_tail) "earlier" else "more", if (extra == 1) "line" else "lines" });
+                try visual_rows.append(ca, .{
+                    .vkind = .tool_output,
+                    .turn_num = turn_num,
+                    .level = child_level,
+                    .fold_key = all_fk,
+                    .fold_is_folded = !show_all,
+                    .fold_rail = .middle,
+                    .in_group = in_group,
+                    .outer_rail = outer,
+                    .text = action,
+                    .source_id = tool_fk,
+                    .source_offset = out_row_idx,
+                });
+                out_row_idx += 1;
+            }
+            if (omitted > 0 and i == (if (from_tail) @as(usize, 0) else cap)) {
+                try visual_rows.append(ca, .{
+                    .vkind = .tool_output,
+                    .turn_num = turn_num,
+                    .level = child_level,
+                    .fold_rail = .middle,
+                    .in_group = in_group,
+                    .outer_rail = outer,
+                    .text = if (lang == .zh) try ca.print("… {d} 行未保留", .{omitted}) else try ca.print("… {d} {s} omitted", .{ omitted, if (omitted == 1) "line" else "lines" }),
+                    .source_id = tool_fk,
+                    .source_offset = out_row_idx,
+                });
+                out_row_idx += 1;
+            }
+            if (i == cap) break;
+            const oln = lines_slice[first + i];
             const o_owned = try ca.dupe(u8, oln.text);
             const wrapped = try wrapTextWithLinks(l0, ca, state.io_opt, ws_abs, &state.path_exists_cache, o_owned, out_w);
             for (wrapped) |wrow| {
@@ -1146,41 +1166,7 @@ fn emitToolItem(
                 out_row_idx += 1;
             }
         }
-        if (hidden > 0 and !from_tail) {
-            const bot_hint: []const u8 = if (out_count <= cap)
-                ""
-            else if (state.language() == .zh)
-                (if (out_w >= 31) " · Enter 展开全部" else if (out_w >= 26) " · Enter 展开" else if (out_w >= 21) " · Enter" else "")
-            else
-                (if (out_w >= 35) " · Enter: show all" else if (out_w >= 24) " · Enter" else "");
-            try visual_rows.append(ca, .{
-                .vkind = .tool_output,
-                .turn_num = turn_num,
-                .level = child_level,
-                .fold_key = if (out_count > cap) all_fk else null,
-                .fold_is_folded = true,
-                .fold_rail = .middle,
-                .in_group = in_group,
-                .outer_rail = outer,
-                .text = if (state.language() == .zh) try ca.print("… 还有 {d} 行{s}", .{ hidden, bot_hint }) else try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", bot_hint }),
-                .source_id = tool_fk,
-                .source_offset = out_row_idx,
-            });
-        } else if (show_all and out_count > Layout.tool_output_cap_lines) {
-            try visual_rows.append(ca, .{
-                .vkind = .tool_output,
-                .turn_num = turn_num,
-                .level = child_level,
-                .fold_key = all_fk,
-                .fold_is_folded = false,
-                .fold_rail = .footer,
-                .in_group = in_group,
-                .outer_rail = outer,
-                .text = "▴ show less",
-                .source_id = tool_fk,
-                .source_offset = out_row_idx,
-            });
-        } else if (cap > 6) {
+        if (extra == 0 and cap > 6) {
             try visual_rows.append(ca, .{
                 .vkind = .tool_output,
                 .turn_num = turn_num,
@@ -1191,7 +1177,7 @@ fn emitToolItem(
                 .in_group = in_group,
                 .outer_rail = outer,
                 .no_focus = true,
-                .text = "▴ collapse",
+                .text = lang.text("Collapse output", "收起输出"),
                 .source_id = tool_fk,
                 .source_offset = out_row_idx,
             });
@@ -1274,7 +1260,9 @@ pub fn formatToolRowText(ca: std.mem.Allocator, ln: *const md_mod.RenderedLine) 
     if (ln.diff_added != null or ln.diff_removed != null) {
         try w.writer.print(" · +{d} −{d}", .{ ln.diff_added orelse 0, ln.diff_removed orelse 0 });
     }
-    if (ln.exit_code) |ec| try w.writer.print(" · exit {d}", .{ec});
+    if (ln.exit_code) |ec| {
+        if (ec != 0) try w.writer.print(" · exit {d}", .{ec});
+    }
     if (ln.kind != .tool_running) {
         if (ln.duration_ms) |d| {
             var dbuf: [32]u8 = undefined;
@@ -1321,22 +1309,11 @@ const TurnSlice = struct {
 const LayoutRange = struct {
     start_li: usize,
     stop_li: usize,
-    /// Emit the turn separator, `turn_meta_slot` and the folded summary (first range of the turn only).
+    /// Emit the turn separator and `turn_meta_slot` (first range of the turn only).
     header: bool = true,
     /// Kind of the row preceding this range when `visual_rows` starts empty.
     prev_vkind: ?VisualRowKind = null,
 };
-
-fn turnIsFolded(state: *const TuiAppState, t: TurnSlice, total_turns: usize) bool {
-    if (t.turn_num == 0) return false;
-    const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
-    const default_folded: bool = switch (state.effectiveTurnFold()) {
-        .off => false,
-        .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
-        .all => t.turn_num < total_turns,
-    };
-    return state.foldOverride(makeFoldKey(1, @as(usize, @intCast(shown_turn)))) orelse default_folded;
-}
 
 /// `session_id` is borrowed_in_cb for hashing only; nothing is retained.
 pub fn subagentFoldKey(session_id: []const u8) u64 {
@@ -1477,6 +1454,53 @@ fn emitSubagentCard(
     }
 }
 
+// Live tails and committed rows must reserve the same number of cells.
+fn proseWidth(focus: bool, card_w: u16, body_w: usize) usize {
+    return @min(if (focus) @as(usize, card_w) else body_w, prose_max_cols);
+}
+
+fn detailWidth(focus: bool, in_group: bool, card_w: u16) usize {
+    return @max(8, card_w -| Layout.activityBodyOffset(focus, in_group) -| 1);
+}
+
+fn prefixedWidth(focus: bool, prose_w: usize, prefix_w: usize) usize {
+    const margin: usize = if (focus) Layout.timeline_col_offset else 0;
+    return @max(8, prose_w -| (prefix_w -| margin));
+}
+
+fn blankParagraph(line: *const RenderedLine) bool {
+    return line.kind == .paragraph and std.mem.trimStart(u8, line.text, " \t\r").len == 0;
+}
+
+fn lastKind(rows: []const VisualRow, fallback: ?VisualRowKind) ?VisualRowKind {
+    return if (rows.len == 0) fallback else rows[rows.len - 1].vkind;
+}
+
+// A gap belongs to the next visible block. Never store trailing model
+// whitespace in the previous block: it may be followed by a footer, a
+// collapsed group, another turn or a live line in a different cache.
+fn startWorkbenchBlock(
+    alloc: std.mem.Allocator,
+    rows: *std.ArrayList(VisualRow),
+    fallback: ?VisualRowKind,
+    turn: usize,
+    roomy: bool,
+    next: enum { activity, child, answer },
+    preceding: []const RenderedLine,
+) !void {
+    const previous = lastKind(rows.items, fallback) orelse return;
+    const needs_gap = switch (previous) {
+        .blank => false,
+        .user_message, .user_padding => true,
+        // Related one-line actions stay adjacent. Only a visible detail
+        // (including the last diff row) ends an expanded action block.
+        .thinking_line, .tool_output, .diff_row, .subagent_detail => next == .answer or roomy,
+        .activity_summary, .thinking_header, .tool_header, .subagent_card => next == .answer,
+        else => next == .activity or (previous != .heading and preceding.len > 0 and blankParagraph(&preceding[preceding.len - 1])),
+    };
+    if (needs_gap) try rows.append(alloc, .{ .vkind = .blank, .turn_num = turn, .in_group = next == .child });
+}
+
 fn appendTurnRows(
     l0: std.mem.Allocator,
     ca: std.mem.Allocator,
@@ -1499,18 +1523,19 @@ fn appendTurnRows(
     visual_rows: *std.ArrayList(VisualRow),
     has_active_shimmer: *bool,
     consumed_pending_thinking: *bool,
-    last_turn_folded: *bool,
     emit_changed_files: bool,
     emit_subagents: bool,
     range: LayoutRange,
 ) !void {
     const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
-    const turn_fk = makeFoldKey(1, @as(usize, @intCast(shown_turn)));
-    // The header (turn separator, meta, fold summary) is emitted once, with the turn's first range.
+    // The header (turn separator and metadata) is emitted once, with the turn's first range.
     if (range.header) {
-        if (state.focus_layout and t.turn_num > 1) try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
-        const is_folded: bool = turnIsFolded(state, t, total_turns);
-        if (t.turn_num == total_turns and t.turn_num > 0) last_turn_folded.* = is_folded;
+        if (state.focus_layout and t.turn_num > 1) {
+            try visual_rows.appendNTimes(ca, .{ .vkind = .blank, .turn_num = t.turn_num }, Layout.turn_gap_rows);
+        }
+        if (row_cache.roomy and t.turn_num > 0) {
+            try visual_rows.append(ca, .{ .vkind = .user_padding, .turn_num = t.turn_num });
+        }
         const snip_owned = if (t.prompt_snippet.len > 0) try ca.dupe(u8, t.prompt_snippet) else "";
         turn_meta_slot.* = .{
             .first_row = row_base_offset + visual_rows.items.len,
@@ -1518,54 +1543,6 @@ fn appendTurnRows(
             .turn_id = shown_turn,
             .prompt_snippet = snip_owned,
         };
-
-        if (is_folded) {
-            var tool_count: usize = 0;
-            var reply_lines: usize = 0;
-            for (lines_slice[t.user_end_li..t.end_li]) |rln| {
-                switch (rln.kind) {
-                    .tool_running, .tool_ok, .tool_err => tool_count += 1,
-                    .paragraph => if (rln.text.len > 0) {
-                        reply_lines += 1;
-                    },
-                    else => reply_lines += 1,
-                }
-            }
-            const prompt = if (snip_owned.len > 0) snip_owned else state.language().text("(prompt)", "（提问）");
-            const summary = if (state.focus_layout) blk: {
-                const lang = state.language();
-                var tbuf: [48]u8 = undefined;
-                const tools = if (tool_count > 0)
-                    (std.fmt.bufPrint(&tbuf, " · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) catch try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }))
-                else
-                    "";
-                var dbuf: [96]u8 = undefined;
-                const detail = std.fmt.bufPrint(&dbuf, " · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools }) catch
-                    try ca.print(" · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools });
-                const detail_w = utf8DisplayWidth(detail);
-                const suffix = if (card_w >= detail_w + 18) detail else if (card_w >= 26) " · Ctrl+T" else "";
-                const suffix_w = if (suffix.ptr == detail.ptr) detail_w else if (suffix.len > 0) @as(usize, 9) else 0;
-                const short = try truncateUtf8ToWidth(ca, prompt, card_w -| 4 -| suffix_w);
-                break :blk try ca.print("▸ {s}{s}", .{ short, suffix });
-            } else blk: {
-                const short = try truncateUtf8ToWidth(ca, prompt, @max(@as(usize, 10), body_text_w -| 36));
-                break :blk if (tool_count > 0)
-                    try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ shown_turn, short, reply_lines, tool_count })
-                else
-                    try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ shown_turn, short, reply_lines });
-            };
-            try visual_rows.append(ca, .{
-                .vkind = .folded_turn,
-                .turn_num = t.turn_num,
-                .turn_id = shown_turn,
-                .fold_key = turn_fk,
-                .fold_is_folded = true,
-                .text = summary,
-                .source_id = turn_fk,
-                .source_offset = 0,
-            });
-            return;
-        }
     }
 
     var li: usize = range.start_li;
@@ -1586,6 +1563,8 @@ fn appendTurnRows(
                 continue;
             }
 
+            if (state.focus_layout) try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, row_cache.roomy, .activity, lines_slice[0..li]);
+
             if (res0.placement == .separate) {
                 if (sp0.is_think) {
                     const tail_seg: ?usize = if (pend_active0) blk: {
@@ -1593,7 +1572,7 @@ fn appendTurnRows(
                         break :blk md.active_thinking_seg;
                     } else null;
                     try emitThinkingItem(ca, state, md, row_cache, segs, now_ms, lines_slice, li, sp0.end_li, tail_seg, t.turn_num, card_w, body_text_w, false, res0.setting, visual_rows, has_active_shimmer);
-                    if (sp0.end_li < t.end_li) {
+                    if (!state.focus_layout and sp0.end_li < t.end_li) {
                         const nxt = lines_slice[sp0.end_li];
                         if ((nxt.kind != .paragraph or nxt.text.len > 0) and nxt.kind != .tool_running and nxt.kind != .tool_ok and nxt.kind != .tool_err) {
                             try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
@@ -1601,7 +1580,7 @@ fn appendTurnRows(
                     }
                 } else {
                     try emitToolItem(l0, ca, state, ws_abs, lines_slice, li, sp0.end_li, t.turn_num, card_w, false, res0.setting, visual_rows, has_active_shimmer);
-                    if (sp0.end_li < t.end_li) {
+                    if (!state.focus_layout and sp0.end_li < t.end_li) {
                         const nxt = lines_slice[sp0.end_li];
                         if (nxt.kind != .tool_running and nxt.kind != .tool_ok and nxt.kind != .tool_err and !(nxt.kind == .paragraph and nxt.text.len == 0)) {
                             try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
@@ -1652,7 +1631,7 @@ fn appendTurnRows(
                 } else {
                     try emitToolItem(l0, ca, state, ws_abs, lines_slice, li, sp0.end_li, t.turn_num, card_w, false, res0.setting, visual_rows, has_active_shimmer);
                 }
-                if (scan_end < t.end_li) {
+                if (!state.focus_layout and scan_end < t.end_li) {
                     const nxt = lines_slice[scan_end];
                     if ((nxt.kind != .paragraph or nxt.text.len > 0) and nxt.kind != .tool_running and nxt.kind != .tool_ok and nxt.kind != .tool_err) {
                         try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
@@ -1730,7 +1709,7 @@ fn appendTurnRows(
             const any_active = any_think_active or any_tool_running;
             if (any_active) {
                 has_active_shimmer.* = true;
-                if (any_think_active and !any_tool_running) {
+                if (!state.focus_layout and any_think_active and !any_tool_running) {
                     const active_elapsed_ms: u64 = if (md.activeThinkingElapsedMs()) |ms|
                         @intCast(@max(@as(i64, 0), ms))
                     else
@@ -1748,7 +1727,7 @@ fn appendTurnRows(
                 if (state.focus_layout) {
                     const action = md_mod.toolAction(state.language(), running_tool_name);
                     const target = if (std.mem.eql(u8, running_tool_name, "todo")) "" else running_tool_target;
-                    break :blk try state.language().print(ca, "◐ {s} {s} · {d} steps  {s}", "◐ {s} {s} · {d} 步  {s}", .{ action.icon, action.label, grouped_count, target });
+                    break :blk try state.language().print(ca, "{s} · {d} steps  {s}", "{s} · {d} 步  {s}", .{ action, grouped_count, target });
                 }
                 if (running_tool_target.len > 0) {
                     break :blk try ca.print("◐ {s} {s} · {d} steps", .{ running_tool_name, running_tool_target, grouped_count });
@@ -1757,14 +1736,14 @@ fn appendTurnRows(
                 }
             } else if (any_think_active) blk: {
                 var dbuf: [32]u8 = undefined;
-                if (state.focus_layout) break :blk try state.language().print(ca, "◐ ◇ Thinking · {s} · {d} steps", "◐ ◇ 思考中 · {s} · {d} 步", .{ theme.formatDurationCompact(&dbuf, total_dur_ms), grouped_count });
+                if (state.focus_layout) break :blk state.language().text("Thinking", "思考中");
                 break :blk try ca.print("◐ Thinking · {s} · {d} steps", .{ theme.formatDurationCompact(&dbuf, total_dur_ms), grouped_count });
             } else blk: {
                 var gw: std.Io.Writer.Allocating = .init(ca);
                 const marker = if (group_folded) "▸" else "▾";
                 if (state.focus_layout) {
-                    const label = if (err_count == 0) state.language().text("✓ Completed", "✓ 已完成") else state.language().text("✕ Total", "✕ 共");
-                    try gw.writer.print("{s} {s} {d} {s}", .{ marker, label, grouped_count, state.language().text("steps", "步") });
+                    const label = if (err_count == 0) state.language().text("Completed", "已完成") else state.language().text("Total", "共");
+                    try gw.writer.print("{s} {d} {s}", .{ label, grouped_count, state.language().text("steps", "步") });
                 } else {
                     try gw.writer.print("{s} Used {d} ", .{ marker, grouped_count });
                     for (cats[0..cat_n], 0..) |cn, ci| {
@@ -1772,7 +1751,7 @@ fn appendTurnRows(
                         try gw.writer.writeAll(cn);
                     }
                 }
-                if (total_dur_ms > 0 and (!state.focus_layout or total_dur_ms >= 100)) {
+                if (total_dur_ms > 0 and (!state.focus_layout or (!group_folded and total_dur_ms >= 100))) {
                     var dbuf: [32]u8 = undefined;
                     try gw.writer.print(" · {s}", .{theme.formatDurationCompact(&dbuf, total_dur_ms)});
                 }
@@ -1802,6 +1781,7 @@ fn appendTurnRows(
                     const pa = has_pending_thinking and sp.is_think and t.turn_num == total_turns and sp.end_li == lines_slice.len;
                     const res = resolveActivityPlacement(state, lines_slice, emit_i, sp, pa);
                     if (res.placement != .hidden) {
+                        if (row_cache.roomy) try startWorkbenchBlock(ca, visual_rows, null, t.turn_num, true, .child, &.{});
                         if (sp.is_think) {
                             const tseg: ?usize = if (pa) blk: {
                                 consumed_pending_thinking.* = true;
@@ -1817,6 +1797,7 @@ fn appendTurnRows(
                     emit_i = sp.end_li;
                 }
                 if (append_pending_think_to_group) {
+                    if (row_cache.roomy) try startWorkbenchBlock(ca, visual_rows, null, t.turn_num, true, .child, &.{});
                     try emitThinkingItem(
                         ca,
                         state,
@@ -1851,7 +1832,7 @@ fn appendTurnRows(
                 }
             }
 
-            if (scan_end < t.end_li) {
+            if (!state.focus_layout and scan_end < t.end_li) {
                 const nxt = lines_slice[scan_end];
                 if ((nxt.kind != .paragraph or nxt.text.len > 0) and nxt.kind != .tool_running and nxt.kind != .tool_ok and nxt.kind != .tool_err) {
                     try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
@@ -1859,6 +1840,14 @@ fn appendTurnRows(
             }
             li = scan_end;
             continue;
+        }
+
+        if (state.focus_layout and ln.kind != .user_message and ln.kind != .tool_output) {
+            if (blankParagraph(ln)) {
+                li += 1;
+                continue;
+            }
+            try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, row_cache.roomy, .answer, lines_slice[0..li]);
         }
 
         // Group B: contiguous .table_row block -> aligned Unicode table with full inline Markdown
@@ -1910,7 +1899,7 @@ fn appendTurnRows(
                     const is_first = std.mem.startsWith(u8, uln.text, "> ");
                     const raw_msg = try ca.dupe(u8, if (uln.text.len >= 2) uln.text[2..] else uln.text);
                     const full_ulinks = try detectLinksInTextCached(l0, ca, state.io_opt, ws_abs, raw_msg, &state.path_exists_cache);
-                    const u_w: usize = @max(@as(usize, 6), @as(usize, card_w) -| 4);
+                    const u_w: usize = if (state.focus_layout) body_text_w else @max(@as(usize, 6), @as(usize, card_w) -| 4);
                     const badge_reserve: usize = if (!state.focus_layout and t.turn_num > 0 and u_li == t.start_li and card_w >= 32) 12 else 0;
                     const first_w: usize = @max(@as(usize, 6), u_w -| badge_reserve);
                     var wrapped_list: std.ArrayList([]const u8) = .empty;
@@ -1933,8 +1922,6 @@ fn appendTurnRows(
                             .vkind = .user_message,
                             .turn_num = t.turn_num,
                             .turn_id = shown_turn,
-                            .fold_key = if (t.turn_num > 0 and u_li == t.start_li and ci == 0) turn_fk else null,
-                            .fold_is_folded = false,
                             .prefix = if (is_first and ci == 0) "> " else "  ",
                             .text = chunk,
                             .links = proj.links,
@@ -1968,6 +1955,7 @@ fn appendTurnRows(
                 } else {
                     for (u_rows.items) |ur| try visual_rows.append(ca, ur);
                 }
+                if (row_cache.roomy and u_li > li) try visual_rows.append(ca, .{ .vkind = .user_padding, .turn_num = t.turn_num });
                 // A user line outside the turn's leading block (inconsistent turn index) must not stall layout.
                 li = if (u_li == li) li + 1 else u_li;
                 continue;
@@ -2050,7 +2038,7 @@ fn appendTurnRows(
                     .heading3 => 3,
                     else => 4,
                 };
-                const pfx_len: usize = if (lvl == 1) 2 else 0;
+                const pfx_len: usize = if (lvl == 1 and !state.focus_layout) 2 else 0;
                 const h_w: usize = @max(@as(usize, 8), prose_w -| pfx_len);
                 const h_owned = try ca.dupe(u8, ln.text);
                 const spans = try enrichSpansWithAutoLinksCached(l0, ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, h_owned), &state.path_exists_cache);
@@ -2061,7 +2049,7 @@ fn appendTurnRows(
                         .vkind = .heading,
                         .turn_num = t.turn_num,
                         .level = lvl,
-                        .prefix = if (lvl == 1 and ci == 0) "▌ " else if (lvl == 1) "  " else "",
+                        .prefix = if (state.focus_layout or lvl != 1) "" else if (ci == 0) "▌ " else "  ",
                         .spans = srow,
                         .source_id = h_sid,
                         .source_offset = ci,
@@ -2070,7 +2058,7 @@ fn appendTurnRows(
             },
             .hr => try visual_rows.append(ca, .{ .vkind = .hr, .turn_num = t.turn_num, .source_id = lineStableId(ln, li), .source_offset = 0 }),
             .blockquote => {
-                const bq_w: usize = @max(@as(usize, 8), prose_w -| 2);
+                const bq_w: usize = prefixedWidth(state.focus_layout, prose_w, 2);
                 const bq_owned = try ca.dupe(u8, ln.text);
                 const spans = try enrichSpansWithAutoLinksCached(l0, ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, bq_owned), &state.path_exists_cache);
                 const wrows = try wrapSpansWithUrlBudget(ca, spans, bq_w);
@@ -2083,7 +2071,7 @@ fn appendTurnRows(
                 const list_owned = try ca.dupe(u8, ln.text);
                 const split_res = try listMarker(ca, list_owned, ln.kind == .bullet_list, prose_w);
                 const marker_cols = utf8DisplayWidth(split_res.marker);
-                const item_w: usize = @max(@as(usize, 8), prose_w -| marker_cols);
+                const item_w: usize = prefixedWidth(state.focus_layout, prose_w, marker_cols);
                 const cont_spaces = try ca.alloc(u8, marker_cols);
                 @memset(cont_spaces, ' ');
                 const spans = try enrichSpansWithAutoLinksCached(l0, ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, split_res.body), &state.path_exists_cache);
@@ -2102,19 +2090,6 @@ fn appendTurnRows(
             },
             .paragraph => {
                 if (ln.text.len == 0) {
-                    // Keep the prompt and its first activity together. A heading
-                    // already separates the following paragraph from the log.
-                    const prev = if (visual_rows.items.len > 0) visual_rows.items[visual_rows.items.len - 1].vkind else range.prev_vkind;
-                    // Reserve the same prompt gap for the pending first line
-                    // and its committed form. Compact activity groups keep theirs.
-                    const after_prompt = li == t.user_end_li and (if (li + 1 == t.end_li) has_pending_thinking else switch (lines_slice[li + 1].kind) {
-                        .thinking, .tool_running, .tool_ok, .tool_err => true,
-                        else => false,
-                    });
-                    if (state.focus_layout and (after_prompt or prev == .heading or prev == .blank)) {
-                        li += 1;
-                        continue;
-                    }
                     try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num, .source_id = lineStableId(ln, li), .source_offset = 0 });
                 } else {
                     const p_owned = try ca.dupe(u8, ln.text);
@@ -2137,6 +2112,7 @@ fn appendTurnRows(
                 (t.turn_num == 1 and !has_pre_turn and sub.turn_num == 0) or
                 (t.turn_num == total_turns and sub.turn_num > total_turns);
             if (belongs) {
+                if (state.focus_layout) try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, row_cache.roomy, .activity, lines_slice[0..t.end_li]);
                 try emitSubagentCard(ca, state, sub, t.turn_num, card_w, visual_rows, has_active_shimmer);
             }
         }
@@ -2271,7 +2247,7 @@ fn findStableBoundary(md: *const md_mod.MarkdownStreamState, lines: []const Rend
 }
 
 /// Extends (or restarts) `row_cache.stable_*` so it covers every finished segment of the active turn `t`.
-/// Leaves `stable_valid` false when nothing is stable yet, the turn is folded, or the turn has no number.
+/// Leaves `stable_valid` false when nothing is stable yet or the turn has no number.
 fn advanceStableRows(
     l0: std.mem.Allocator,
     state: *TuiAppState,
@@ -2292,7 +2268,7 @@ fn advanceStableRows(
     prefix_len: usize,
 ) !void {
     const min_stable_turn_lines: usize = 16;
-    if (t.turn_num == 0 or turnIsFolded(state, t, total_turns) or (t.end_li -| t.start_li) < min_stable_turn_lines) {
+    if (t.turn_num == 0 or (t.end_li -| t.start_li) < min_stable_turn_lines) {
         if (rc.stable_valid) {
             rc.stable_valid = false;
             if (rc.stable_arena) |*sar| _ = sar.reset(.{ .retain_with_limit = 128 * 1024 });
@@ -2311,7 +2287,6 @@ fn advanceStableRows(
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
             .global_detail_fold = state.global_detail_fold,
-            .effective_turn_fold = state.effectiveTurnFold(),
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
@@ -2355,7 +2330,6 @@ fn advanceStableRows(
     const before = rc.stable_rows.items.len;
     var shimmer = false;
     var consumed = false;
-    var folded = false;
     var meta_scratch: TurnVisualMeta = .{};
     try appendTurnRows(
         l0,
@@ -2379,18 +2353,17 @@ fn advanceStableRows(
         &rc.stable_rows,
         &shimmer,
         &consumed,
-        &folded,
         false,
         false,
         .{
             .start_li = from,
             .stop_li = boundary,
             .header = !resumed,
-            .prev_vkind = if (before > 0) rc.stable_rows.items[before - 1].vkind else null,
+            .prev_vkind = lastKind(rc.stable_rows.items[0..before], null),
         },
     );
     // Segments are chosen so no animation or pending state can appear; if one does, give up on caching this turn.
-    if (shimmer or consumed or folded) {
+    if (shimmer or consumed) {
         rc.stable_valid = false;
         return;
     }
@@ -2427,7 +2400,7 @@ pub fn rebuildVisualRowCacheFor(
 
     const now_ms = md.currentMs();
     const ws_abs = state.workspaceAbs();
-    const prose_w = @min(if (state.focus_layout) @max(1, body_text_w -| 1) else body_text_w, prose_max_cols);
+    const prose_w = proseWidth(state.focus_layout, card_w, body_text_w);
     const lines_slice = md.lines.items;
     const segs = md.thinking_segments.items;
     const turn_starts = md.turn_starts.items;
@@ -2436,9 +2409,7 @@ pub fn rebuildVisualRowCacheFor(
     const total_turns = turn_starts.len;
     const num_slices: usize = (if (has_pre_turn) @as(usize, 1) else 0) + total_turns;
 
-    const eff_fold = state.effectiveTurnFold();
     var dummy_consumed = false;
-    var dummy_last_folded = false;
     if (num_slices > 1) {
         const last_t = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, num_slices - 1);
         const pkey: state_mod.PrefixRowCacheKey = .{
@@ -2450,7 +2421,6 @@ pub fn rebuildVisualRowCacheFor(
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
             .global_detail_fold = state.global_detail_fold,
-            .effective_turn_fold = eff_fold,
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
@@ -2471,7 +2441,6 @@ pub fn rebuildVisualRowCacheFor(
                 pkey.view_mode == prev_pk.view_mode and
                 pkey.details_expanded == prev_pk.details_expanded and
                 pkey.global_detail_fold == prev_pk.global_detail_fold and
-                pkey.effective_turn_fold == prev_pk.effective_turn_fold and
                 pkey.fold_override_gen == prev_pk.fold_override_gen and
                 pkey.timeline_prefs_gen == prev_pk.timeline_prefs_gen and
                 pkey.path_generation == prev_pk.path_generation and
@@ -2480,23 +2449,9 @@ pub fn rebuildVisualRowCacheFor(
                 md.prefix_generation == prev_pk.prefix_generation +% @as(u64, @intCast(turn_delta)) and
                 prev_pa_cap <= 8 * 1024 * 1024;
 
-            var kept_row_count: usize = 0;
-            var first_dirty_turn: usize = 0;
-            if (can_extend_raw) {
-                first_dirty_turn = if (eff_fold == .auto)
-                    (prev_pk.total_turns + 1) -| Layout.auto_fold_keep_recent_turns
-                else
-                    prev_pk.total_turns;
-                if (first_dirty_turn >= prev_pk.total_turns) {
-                    kept_row_count = row_cache.prefix_rows.len;
-                } else if (first_dirty_turn > 0 and first_dirty_turn < row_cache.prefix_turn_meta.len and
-                    row_cache.prefix_turn_meta[first_dirty_turn].has_rows)
-                {
-                    // `first_row` lies after the turn separator; the re-laid-out turn emits its own, so drop it here.
-                    const separator: usize = if (state.focus_layout and first_dirty_turn > 1) 1 else 0;
-                    kept_row_count = row_cache.prefix_turn_meta[first_dirty_turn].first_row -| separator;
-                }
-            }
+            // Closed turns retain their layout as newer turns arrive.
+            const kept_row_count = if (can_extend_raw) row_cache.prefix_rows.len else 0;
+            const first_dirty_turn = if (can_extend_raw) prev_pk.total_turns else 0;
 
             if (row_cache.prefix_arena == null) {
                 row_cache.prefix_arena = std.heap.ArenaAllocator.init(l0);
@@ -2518,12 +2473,8 @@ pub fn rebuildVisualRowCacheFor(
                     const pt = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, est_i);
                     if (kept_row_count > 0 and pt.turn_num < first_dirty_turn) continue;
                     if (pt.turn_num >= p_meta.len) continue;
-                    if (turnIsFolded(state, pt, total_turns)) {
-                        est_p_rows += 2;
-                    } else {
-                        const tl = pt.end_li -| pt.start_li;
-                        est_p_rows += tl + tl / 4 + 4;
-                    }
+                    const tl = pt.end_li -| pt.start_li;
+                    est_p_rows += tl + tl / 4 + 4;
                 }
                 if (est_p_rows > 0) try p_rows.ensureTotalCapacityPrecise(pa, est_p_rows);
                 if (total_turns > 0) try p_focus.ensureTotalCapacityPrecise(pa, total_turns + 4);
@@ -2570,7 +2521,6 @@ pub fn rebuildVisualRowCacheFor(
                     &p_rows,
                     &p_shimmer,
                     &dummy_consumed,
-                    &dummy_last_folded,
                     true,
                     is_root,
                     .{ .start_li = pt.start_li, .stop_li = pt.end_li },
@@ -2615,7 +2565,6 @@ pub fn rebuildVisualRowCacheFor(
     row_cache.tail_table = .{};
     var consumed_pending_thinking = false;
     const has_pending_thinking = md.in_thinking and (md.line_buf.items.len > 0 or md.active_thinking_seg != null);
-    var last_turn_folded = false;
 
     if (num_slices == 0) row_cache.stable_valid = false;
     if (num_slices > 0) {
@@ -2631,10 +2580,10 @@ pub fn rebuildVisualRowCacheFor(
                 .start_li = rc.stable_end_li,
                 .stop_li = last_t.end_li,
                 .header = false,
-                .prev_vkind = if (rc.stable_rows.items.len > 0) rc.stable_rows.items[rc.stable_rows.items.len - 1].vkind else null,
+                .prev_vkind = lastKind(rc.stable_rows.items, null),
             };
             rc.stable_hits += 1;
-        } else if (range.stop_li -| range.start_li > 8 and !turnIsFolded(state, last_t, total_turns)) {
+        } else if (range.stop_li -| range.start_li > 8) {
             const tl = range.stop_li - range.start_li;
             try visual_rows.ensureTotalCapacityPrecise(ca, tl + tl / 4 + 8);
         }
@@ -2660,14 +2609,13 @@ pub fn rebuildVisualRowCacheFor(
             &visual_rows,
             &has_active_shimmer,
             &consumed_pending_thinking,
-            &last_turn_folded,
             false,
             is_root,
             range,
         );
 
         // Pending thinking preview when in active thinking block (live duration/body uses O(1) tail & render)
-        if (has_pending_thinking and !consumed_pending_thinking and !last_turn_folded) {
+        if (has_pending_thinking and !consumed_pending_thinking) {
             const raw_p = md.line_buf.items;
             var p_stats: ActivityRunStats = .{};
             if (md.active_thinking_seg) |psi| {
@@ -2679,9 +2627,10 @@ pub fn rebuildVisualRowCacheFor(
             const pend_think_fk = fks.primary;
             const folded_think = getFoldOverrideWithFallback(state, pend_think_fk, fks.seg_fallback) orelse
                 !state.effectiveDefaultExpanded(state.timeline_prefs.detail.thinking.details);
-            const live_thought = std.mem.trim(u8, raw_p, " \t\r\n");
+            const live_thought = if (state.focus_layout) "" else std.mem.trim(u8, raw_p, " \t\r\n");
             const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, p_stats, folded_think, true, live_thought, body_text_w, state.focus_layout);
             const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
+            if (state.focus_layout) try startWorkbenchBlock(ca, &visual_rows, range.prev_vkind, total_turns, row_cache.roomy, .activity, lines_slice);
             try visual_rows.append(ca, .{
                 .vkind = .thinking_header,
                 .turn_num = total_turns,
@@ -2702,7 +2651,7 @@ pub fn rebuildVisualRowCacheFor(
             row_cache.active_thinking.outer_rail = .none;
             row_cache.active_thinking.think_fk = pend_think_fk;
             row_cache.active_thinking.turn_num = total_turns;
-            row_cache.active_thinking.think_w = @max(@as(usize, 8), @as(usize, card_w) -| 5);
+            row_cache.active_thinking.think_w = detailWidth(state.focus_layout, false, card_w);
             row_cache.active_thinking.hdr_budget = body_text_w;
             row_cache.active_thinking.base_dur_ms = p_stats.think_dur_ms -| active_elapsed_ms;
             row_cache.active_thinking.last_committed_thought_li = null;
@@ -2711,7 +2660,7 @@ pub fn rebuildVisualRowCacheFor(
         }
 
         // Current turn changed-files footer stays AFTER live tail_rows (P1-03)
-        if (!last_turn_folded and state.timeline_prefs.changed_files and last_t.turn_num > 0 and last_t.end_li > last_t.user_end_li) {
+        if (state.timeline_prefs.changed_files and last_t.turn_num > 0 and last_t.end_li > last_t.user_end_li) {
             try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[last_t.user_end_li..last_t.end_li], last_t.turn_num, &footer_list);
         }
     } else if (is_root and state.subagents.items.len > 0) {
@@ -2729,7 +2678,6 @@ pub fn rebuildVisualRowCacheFor(
     row_cache.focus_items = focus_list.items;
     row_cache.total_turns = total_turns;
     row_cache.last_turn_id = if (total_turns > 0) md.turnIdAt(total_turns - 1) else 0;
-    row_cache.last_turn_folded = last_turn_folded;
     row_cache.key = cache_key;
     row_cache.has_active_shimmer = has_active_shimmer;
     row_cache.last_build_bytes = ca_counter.bytes_allocated;
@@ -2759,7 +2707,7 @@ pub fn rebuildTailRowsFor(
     const pend_kind = md.previewCurrentLine();
     if (pend_kind == .thinking) {
         const at = row_cache.active_thinking;
-        if (at.tail_open and !row_cache.last_turn_folded) {
+        if (at.tail_open) {
             if (row_cache.tail_valid and
                 row_cache.tail_generation == md.content_generation and
                 row_cache.tail_body_w == body_text_w and
@@ -2859,7 +2807,7 @@ pub fn rebuildTailRowsFor(
                     .in_group = at.in_group,
                     .outer_rail = outer,
                     .no_focus = true,
-                    .text = "▴ collapse thinking",
+                    .text = state.language().text("Collapse thinking", "收起思考"),
                     .source_id = at.think_fk,
                     .source_offset = tail_body_rows,
                 });
@@ -2883,16 +2831,20 @@ pub fn rebuildTailRowsFor(
         return;
     }
 
-    if (md.line_buf.items.len == 0 or row_cache.last_turn_folded) {
+    const previous = lastKind(row_cache.rows, lastKind(stableRowsOf(row_cache), null));
+    const empty_tail = md.line_buf.items.len == 0 or
+        (state.focus_layout and pend_kind == .paragraph and std.mem.trimStart(u8, md.line_buf.items, " \t\r").len == 0);
+    if (empty_tail) {
         // A newline in an active answer is not a new wait for the model.
         const lines = md.lines.items;
-        const awaiting_response = lines.len > 0 and switch (lines[lines.len - 1].kind) {
+        const awaiting_response = if (state.focus_layout) (previous == .user_message or previous == .user_padding) else lines.len > 0 and switch (lines[lines.len - 1].kind) {
             .paragraph => lines.len >= 2 and lines[lines.len - 2].kind == .user_message and lines[lines.len - 1].text.len == 0,
-            .tool_ok, .tool_err, .tool_output, .thinking, .user_message => true,
+            .user_message => true,
+            .tool_ok, .tool_err, .tool_output, .thinking => true,
             else => false,
         };
-        if (is_running and awaiting_response and pend_kind != .thinking and !row_cache.last_turn_folded and !row_cache.has_active_shimmer) {
-            const now_ms = md.currentMs();
+        if (is_running and awaiting_response and pend_kind != .thinking and !row_cache.has_active_shimmer) {
+            const now_ms = if (state.focus_layout) 0 else md.currentMs();
             const elapsed_ms: u64 = if (state.turn_start_ms > 0 and now_ms >= state.turn_start_ms)
                 @intCast(now_ms - state.turn_start_ms)
             else
@@ -2912,11 +2864,13 @@ pub fn rebuildTailRowsFor(
                 _ = row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
             }
             const ta = row_cache.tail_arena.?.allocator();
-            var dur_buf: [32]u8 = undefined;
-            const dur_str = theme.formatDurationCompact(&dur_buf, elapsed_ms);
-            const raw_work = if (state.focus_layout) try state.language().print(ta, "◐ ◷ Waiting · {s}", "◐ ◷ 等待响应 · {s}", .{dur_str}) else try ta.print("◐ Working · {s}", .{dur_str});
-            const work_txt = try truncateUtf8ToWidth(ta, raw_work, body_text_w);
+            const work_txt: []const u8 = if (state.focus_layout) "" else blk: {
+                var dur_buf: [32]u8 = undefined;
+                const raw = try ta.print("◐ Working · {s}", .{theme.formatDurationCompact(&dur_buf, elapsed_ms)});
+                break :blk try truncateUtf8ToWidth(ta, raw, body_text_w);
+            };
             var tail_list: std.ArrayList(VisualRow) = .empty;
+            if (state.focus_layout) try startWorkbenchBlock(ta, &tail_list, previous, row_cache.total_turns, row_cache.roomy, .activity, lines);
             try tail_list.append(ta, .{
                 .vkind = .thinking_header,
                 .turn_num = row_cache.total_turns,
@@ -2953,8 +2907,10 @@ pub fn rebuildTailRowsFor(
     const ta = row_cache.tail_arena.?.allocator();
     const total_turns = row_cache.total_turns;
     var tail_list: std.ArrayList(VisualRow) = .empty;
+    if (state.focus_layout) try startWorkbenchBlock(ta, &tail_list, previous, total_turns, row_cache.roomy, .answer, md.lines.items);
+    const gap_len = tail_list.items.len;
     const bounded_buf = boundUtf8PrefixBytes(md.line_buf.items, max_tail_preview_bytes);
-    const prose_w = @min(if (state.focus_layout) @max(1, body_text_w -| 1) else body_text_w, prose_max_cols);
+    const prose_w = proseWidth(state.focus_layout, card_w, body_text_w);
 
     const trimmed = std.mem.trimStart(u8, bounded_buf, " \t");
     const fence = std.mem.startsWith(u8, trimmed, "```");
@@ -3021,7 +2977,7 @@ pub fn rebuildTailRowsFor(
             const raw_p = try ta.dupe(u8, bounded_buf);
             const split_res = try listMarker(ta, raw_p, pend_kind == .bullet_list, prose_w);
             const marker_cols = utf8DisplayWidth(split_res.marker);
-            const item_w: usize = @max(@as(usize, 8), prose_w -| marker_cols);
+            const item_w: usize = prefixedWidth(state.focus_layout, prose_w, marker_cols);
             const cont_spaces = try ta.alloc(u8, marker_cols);
             @memset(cont_spaces, ' ');
             const spans = try enrichSpansWithAutoLinks(ta, null, "", try md_mod.previewInlineMarkdown(ta, split_res.body));
@@ -3047,8 +3003,7 @@ pub fn rebuildTailRowsFor(
                 else => raw_p,
             };
             const wrap_w: usize = switch (pend_kind) {
-                .heading1 => @max(@as(usize, 8), prose_w -| 2),
-                .blockquote => @max(@as(usize, 8), prose_w -| 2),
+                .heading1, .blockquote => prefixedWidth(state.focus_layout, prose_w, 2),
                 .table_row => body_text_w,
                 else => prose_w,
             };
@@ -3068,7 +3023,7 @@ pub fn rebuildTailRowsFor(
                             .vkind = .heading,
                             .turn_num = total_turns,
                             .level = lvl,
-                            .prefix = if (lvl == 1 and ci == 0) "▌ " else if (lvl == 1) "  " else "",
+                            .prefix = if (state.focus_layout or lvl != 1) "" else if (ci == 0) "▌ " else "  ",
                             .spans = srow,
                         });
                     },
@@ -3079,7 +3034,8 @@ pub fn rebuildTailRowsFor(
         },
     }
 
-    row_cache.tail_rows = tail_list.items;
+    // Partial Markdown markers may not produce a visible row yet.
+    row_cache.tail_rows = if (tail_list.items.len == gap_len) &.{} else tail_list.items;
     row_cache.tail_generation = md.content_generation;
     row_cache.tail_body_w = body_text_w;
     row_cache.tail_card_w = card_w;
@@ -3266,7 +3222,7 @@ fn ensureRowVisible(state: *TuiAppState, idx: usize) void {
 }
 
 /// Moves block focus to the previous (`dir < 0`) or next (`dir > 0`) foldable block.
-/// Entering focus mode selects the most recent block. Returns false when nothing is foldable.
+/// Prefer the last visible block when inspecting history, then fall back to the latest block.
 pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     const cache = &state.row_cache;
     var cur: ?u64 = null;
@@ -3278,6 +3234,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     var last: ?u64 = null;
     var last_row: usize = 0;
     var passed_cur = false;
+    var visible: ?state_mod.FocusableItem = null;
 
     const stable_len = stableRowsOf(cache).len;
     const segs = [_]struct { items: []const state_mod.FocusableItem, base: usize }{
@@ -3291,6 +3248,9 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             const global_row = seg.base + it.row;
             last = k;
             last_row = global_row;
+            if (global_row >= cache.last_scroll_offset and global_row < cache.last_scroll_offset + cache.last_vis_body_h) {
+                visible = .{ .key = k, .row = global_row, .folded = it.folded };
+            }
             if (state.focus_key) |fk| {
                 if (k == fk) {
                     cur = k;
@@ -3309,6 +3269,10 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
         }
     }
     const target_row: usize = if (cur == null) blk: {
+        if (visible) |item| {
+            state.focus_key = item.key;
+            break :blk item.row;
+        }
         state.focus_key = last orelse return false;
         break :blk last_row;
     } else if (dir < 0) blk: {
@@ -3346,9 +3310,43 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     return false;
 }
 
+/// Preserve the clicked header (or the last visible folded activity for Ctrl+O)
+/// before expanding it. Borrowed state only, no pointers into a rebuilt arena.
+pub fn anchorExpansion(state: *TuiAppState, clicked: ?u64) void {
+    if (!state.focus_layout) return;
+    const child = state.child_view.active;
+    const cache = if (child) &state.child_view.row_cache else &state.row_cache;
+    const follow = if (child) &state.child_view.auto_scroll else &state.auto_scroll;
+    const anchor = if (child) &state.child_view.scroll_anchor else &state.scroll_anchor;
+    if (!follow.*) return; // A manual scroll already has a reading position.
+    const first = cache.last_scroll_offset;
+    var i = @min(cacheTotalRows(cache), first + cache.last_vis_body_h);
+    while (i > first) {
+        i -= 1;
+        const vr = cacheVisualRowAt(cache, i);
+        if (!vr.fold_is_folded or vr.fold_key == null or vr.source_id == 0) continue;
+        if (clicked) |key| {
+            if (vr.fold_key != key) continue;
+        } else switch (vr.vkind) {
+            .activity_summary, .thinking_header, .tool_header => {},
+            else => continue,
+        }
+        anchor.* = .{
+            .turn_id = visualRowAuthoritativeTurnId(cache, vr),
+            .block_id = vr.source_id,
+            .source_offset = vr.source_offset,
+            .screen_row = @intCast(i - first),
+        };
+        follow.* = false;
+        cache.follow_after_fold = true;
+        return;
+    }
+}
+
 /// Ctrl+O: 3-state global fold toggle (inherit -> expanded -> collapsed -> inherit), preserving manual overrides.
 pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     _ = l0;
+    if (state.global_detail_fold == .inherit) anchorExpansion(state, null);
     state.cycleDetailFold();
     return true;
 }
@@ -3382,7 +3380,6 @@ const StableFixture = struct {
             .card_w = card_w,
             .body_text_w = body_w,
             .view_mode = self.st.view_mode,
-            .effective_turn_fold = self.st.effectiveTurnFold(),
             .is_running = self.st.is_running,
             .valid = true,
         };
@@ -3484,7 +3481,10 @@ test "layout: closed-prefix cache of the active turn matches a from-scratch layo
     for (0..400) |step| {
         // Weighted toward plain text so long closed prefixes build up between the rarer structural ops.
         const op: StableOp = if (rnd.intRangeLessThan(u8, 0, 10) < 5) .text else ops[rnd.intRangeLessThan(usize, 0, ops.len)];
-        for ([_]*StableFixture{ &inc, &full }) |f| try applyStableOp(&f.st, gpa, op, step);
+        for ([_]*StableFixture{ &inc, &full }) |f| {
+            f.st.row_cache.setRoomy((step / 80) % 2 == 0);
+            try applyStableOp(&f.st, gpa, op, step);
+        }
         const label = try std.fmt.bufPrint(&label_buf, "step {d} op {s}", .{ step, @tagName(op) });
         try inc.rebuild(false);
         try full.rebuild(true);
@@ -3536,7 +3536,7 @@ test "layout: closed-prefix cache survives fold toggles, width changes and rewin
     try ref.rebuild(true);
     try expectSameCaches(&inc.st.row_cache, &ref.st.row_cache, "after tool end");
 
-    // Folding the turn through an override bumps the fold generation and must not leave stale rows.
+    // Toggling a detail override bumps the fold generation and must not leave stale rows.
     inc.st.fold_override_gen +%= 1;
     inc.st.timeline_prefs_gen +%= 1;
     try inc.rebuild(false);
@@ -3616,7 +3616,7 @@ test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and 
     try std.testing.expectEqualStrings("Check this repository file URL:", url_rows[0][0].text);
     try std.testing.expectEqualStrings("https://raw.githubusercontent.com/org/repo/main/src/tui.zig", url_rows[1][0].text);
 
-    // 6. Narrow 40-col tool output fold hint degrades cleanly without exceeding out_w.
+    // 6. Output controls stay actionable at narrow widths without claiming Enter.
     var narrow = TuiAppState.init(false);
     defer narrow.deinit(gpa);
     narrow.focus_layout = true;
@@ -3625,23 +3625,25 @@ test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and 
     try narrow.md.appendUserMessage(gpa, "run tool");
     try narrow.md.appendToolStartWithId(gpa, "c40", "read");
     try narrow.md.appendToolEndWithId(gpa, "c40", "read", false, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\n");
-    const nkey: VisualRowCacheKey = .{
-        .committed_generation = narrow.md.committed_generation,
-        .card_w = 38,
-        .body_text_w = 36,
-        .view_mode = narrow.view_mode,
-        .effective_turn_fold = narrow.effectiveTurnFold(),
-        .valid = true,
-    };
-    try rebuildVisualRowCache(gpa, &narrow, nkey, 36, 38);
-    var saw_short_hint = false;
-    for (0..cacheTotalRows(&narrow.row_cache)) |ri| {
-        const vr = cacheVisualRowAt(&narrow.row_cache, ri);
-        if (vr.vkind == .tool_output and std.mem.startsWith(u8, vr.text, "… ")) {
-            try std.testing.expect(utf8DisplayWidth(vr.text) <= 33);
-            try std.testing.expect(std.mem.endsWith(u8, vr.text, "· Enter"));
-            saw_short_hint = true;
+    for ([_]u16{ 34, 35, 36, 38 }) |card_w| {
+        const nkey: VisualRowCacheKey = .{
+            .committed_generation = narrow.md.committed_generation,
+            .card_w = card_w,
+            .body_text_w = card_w - 2,
+            .view_mode = narrow.view_mode,
+            .valid = true,
+        };
+        try rebuildVisualRowCache(gpa, &narrow, nkey, card_w - 2, card_w);
+        const expected = "Show 5 more lines";
+        var saw_hint = false;
+        for (0..cacheTotalRows(&narrow.row_cache)) |ri| {
+            const vr = cacheVisualRowAt(&narrow.row_cache, ri);
+            if (vr.vkind == .tool_output and vr.fold_key != null) {
+                try std.testing.expect(utf8DisplayWidth(vr.text) <= card_w - 1);
+                try std.testing.expectEqualStrings(expected, vr.text);
+                saw_hint = true;
+            }
         }
+        try std.testing.expect(saw_hint);
     }
-    try std.testing.expect(saw_short_hint);
 }

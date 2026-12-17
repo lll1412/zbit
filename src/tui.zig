@@ -20,7 +20,6 @@ const render = @import("tui/render.zig");
 // ════════════════ § 1 公共 API ════════════════
 
 pub const ThemeMode = theme.ThemeMode;
-pub const TurnFoldMode = theme.TurnFoldMode;
 pub const ViewMode = theme.ViewMode;
 pub const ThemeTokens = theme.ThemeTokens;
 pub const resolveTheme = theme.resolveTheme;
@@ -136,13 +135,7 @@ pub fn runWithOptions(
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
     // Keep both RGB and indexed SGR in the semicolon form.
     vx.sgr = .legacy;
-    // Force standard SGR cell-coordinate mouse mode (?1006h) instead of SGR pixel mode (?1016h).
-    // Terminals/multiplexers (tmux, SSH, Rex, VS Code) often report x_pixel/y_pixel == 0 via TIOCGWINSZ,
-    // causing vaxis.translateMouse() to pass raw pixel coordinates that miss cell-based hit testing.
-    vx.caps.sgr_pixels = false;
-    vx.setMouseMode(tty.writer(), true) catch {};
-    // Focus reporting (CSI ?1004) drives unfocused-only notifications; restored on exit.
-    tty.writer().writeAll("\x1b[?1004h") catch {};
+    try setTerminalMouse(&vx, tty.writer(), true);
     defer {
         tty.writer().writeAll("\x1b[?1004l") catch {};
         tty.writer().flush() catch {};
@@ -251,7 +244,8 @@ pub fn runWithOptions(
             last_render_ns = 0;
         }
         if (state.mouse_enabled != state.applied_mouse_enabled) {
-            vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
+            state.clearMousePress();
+            try setTerminalMouse(&vx, tty.writer(), state.mouse_enabled);
             state.applied_mouse_enabled = state.mouse_enabled;
             state.immediate_render_needed = true;
         }
@@ -325,7 +319,7 @@ pub fn runWithOptions(
 
 pub const TuiBenchMetrics = struct {
     turns: usize,
-    fold_mode: TurnFoldMode,
+    details: state_mod.GlobalDetailFold,
     samples: usize,
     visual_rows: usize,
     wall_p50_ns: u64,
@@ -349,17 +343,17 @@ pub fn benchmarkRenderFrames(
     io: std.Io,
     gpa: std.mem.Allocator,
     turns: usize,
-    fold_mode: TurnFoldMode,
+    details: state_mod.GlobalDetailFold,
     sample_iters: usize,
 ) !TuiBenchMetrics {
-    return benchmarkRenderScenario(io, gpa, turns, fold_mode, sample_iters, .legacy);
+    return benchmarkRenderScenario(io, gpa, turns, details, sample_iters, .legacy);
 }
 
 pub fn benchmarkRenderScenario(
     io: std.Io,
     gpa: std.mem.Allocator,
     turns: usize,
-    fold_mode: TurnFoldMode,
+    details: state_mod.GlobalDetailFold,
     sample_iters: usize,
     scenario: TuiBenchLayout,
 ) !TuiBenchMetrics {
@@ -367,7 +361,7 @@ pub fn benchmarkRenderScenario(
     var state = TuiAppState.init(false);
     defer state.deinit(gpa);
     state.view_mode = .compact;
-    state.turn_fold_override = fold_mode;
+    state.setGlobalDetailFold(details);
     if (scenario != .legacy) {
         state.focus_layout = true;
         state.chrome.sidebar_hidden = true;
@@ -434,7 +428,7 @@ pub fn benchmarkRenderScenario(
 
     return .{
         .turns = turns,
-        .fold_mode = fold_mode,
+        .details = details,
         .samples = samples,
         .visual_rows = state.timeline_vp.total_items,
         .wall_p50_ns = wall_p50,
@@ -505,7 +499,6 @@ pub fn benchmarkFrameScenario(
     var state = TuiAppState.init(false);
     defer state.deinit(l0);
     state.view_mode = .compact;
-    state.turn_fold_override = .auto;
     state.focus_layout = true;
     state.chrome.sidebar_hidden = true;
     state.timeline_prefs = TuiAppState.focus_defaults;
@@ -1043,8 +1036,7 @@ fn applyPendingResizeCore(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAp
     try resizeScreen(l0, vx, ws);
     state.pending_resize = null;
     // Never turn a press on the old layout into a click on a different target.
-    state.mouse_press_col = null;
-    state.mouse_press_row = null;
+    state.clearMousePress();
     return ws;
 }
 
@@ -1261,7 +1253,10 @@ fn dispatchAppEvent(
     ev: AppEvent,
 ) !void {
     switch (ev) {
-        .winsize => |ws| queueResize(vx, state, ws),
+        .winsize => |ws| {
+            queueResize(vx, state, ws);
+            if (state.pending_resize != null and state.mouse_enabled) state.applied_mouse_enabled = null;
+        },
         .mouse => |mouse| {
             const followed = state.usesTerminalBackground();
             const already_immediate = state.immediate_render_needed;
@@ -1342,10 +1337,16 @@ fn dispatchAppEvent(
             if (changed and !needsPacedFrame(state)) state.immediate_render_needed = true;
         },
         .focus_in => {
+            // A pane switch or terminal reset can lose tracking without a
+            // config change. Ignore repeated focus reports from mode setup.
+            if (!state.chrome.focused and state.mouse_enabled) state.applied_mouse_enabled = null;
             state.chrome.focused = true;
             if (state.usesTerminalBackground()) vx.queryColor(tty_w, .bg) catch {};
         },
-        .focus_out => state.chrome.focused = false,
+        .focus_out => {
+            state.chrome.focused = false;
+            state.clearMousePress();
+        },
         .color_report => |report| applyColorReport(state, report),
         .color_scheme => {
             // A terminal appearance change signals when to resample the actual
@@ -1357,6 +1358,21 @@ fn dispatchAppEvent(
             try handleKeyPress(l0, vx, tty_w, client, state, key);
             state.immediate_render_needed = true;
         },
+    }
+}
+
+// Reapply the entire mode after a focus or grid change, never on an idle tick.
+// The UI hit map uses cells even if a late capability report advertises pixels.
+// libvaxis also resets focus reporting when disabling mouse tracking.
+fn setTerminalMouse(vx: *vaxis.Vaxis, writer: *std.Io.Writer, enabled: bool) !void {
+    if (enabled) {
+        vx.caps.sgr_pixels = false;
+        try writer.writeAll("\x1b[?1016l");
+    }
+    try vx.setMouseMode(writer, enabled);
+    if (!enabled) {
+        try writer.writeAll("\x1b[?1004h");
+        try writer.flush();
     }
 }
 
@@ -1438,9 +1454,9 @@ fn runExternalEditor(
     vx.setBracketedPaste(tty.writer(), true) catch {};
     vx.enableDetectedFeatures(tty.writer()) catch {};
     vx.sgr = .legacy;
-    vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
+    state.clearMousePress();
+    state.applied_mouse_enabled = null;
     vx.screen_last.cursor_shape = .default;
-    tty.writer().writeAll("\x1b[?1004h") catch {};
     tty.writer().flush() catch {};
     state.chrome.focused = true;
     state.pending_resize = null;
@@ -1578,7 +1594,7 @@ fn frameTickerTask(
 
 test "workbench benchmark includes per-turn metrics, settings navigation and a stable row cache" {
     for ([_]TuiBenchLayout{ .focus, .settings }) |scenario| {
-        const m = try benchmarkRenderScenario(std.testing.io, std.testing.allocator, 6, .auto, 8, scenario);
+        const m = try benchmarkRenderScenario(std.testing.io, std.testing.allocator, 6, .inherit, 8, scenario);
         try std.testing.expect(m.visual_rows > 0);
         try std.testing.expectEqual(1, m.cache_misses);
         try std.testing.expectEqual(10, m.cache_hits);
@@ -1586,7 +1602,7 @@ test "workbench benchmark includes per-turn metrics, settings navigation and a s
 }
 
 test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
-    const m = try benchmarkRenderFrames(std.testing.io, std.testing.allocator, 6, .auto, 3);
+    const m = try benchmarkRenderFrames(std.testing.io, std.testing.allocator, 6, .inherit, 3);
     try std.testing.expectEqual(@as(usize, 6), m.turns);
     try std.testing.expect(m.visual_rows > 0);
     try std.testing.expect(m.peak_frame_bytes > 0);
@@ -1629,6 +1645,35 @@ test "terminal cursor contrast follows OSC 11 and 12 in either order" {
         try std.testing.expectEqualDeep(ink.value, st.original_cursor_color.?);
         applyColorReport(&st, .{ .kind = .bg, .value = .{ 255, 255, 255 } });
         try std.testing.expect(!st.system_cursor_needs_contrast);
+    }
+}
+
+test "mouse recovery: clear an unfinished press on blur and respect disabled tracking" {
+    const gpa = std.testing.allocator;
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var vx = try vaxis.init(std.testing.io, gpa, &env_map, .{});
+    defer vx.deinit(gpa, &out.writer);
+    var state = TuiAppState.init(true);
+    defer state.deinit(gpa);
+    var client = serve.Client.connectFd(gpa, std.testing.io, -1);
+    for ([_]bool{ false, true }) |enabled| {
+        state.applied_mouse_enabled = enabled;
+        state.mouse_enabled = enabled;
+        state.mouse_press_col = 7;
+        state.mouse_press_row = 4;
+        state.mouse_drag_moved = true;
+        try dispatchAppEvent(gpa, &vx, &out.writer, &client, &state, .focus_out);
+        try std.testing.expect(state.mouse_press_col == null and state.mouse_press_row == null and !state.mouse_drag_moved);
+        try dispatchAppEvent(gpa, &vx, &out.writer, &client, &state, .focus_in);
+        try std.testing.expectEqual(enabled, state.applied_mouse_enabled == null);
+        state.applied_mouse_enabled = enabled;
+        try dispatchAppEvent(gpa, &vx, &out.writer, &client, &state, .focus_in);
+        try std.testing.expect(state.applied_mouse_enabled == enabled);
+        try dispatchAppEvent(gpa, &vx, &out.writer, &client, &state, .{ .key_press = .{ .codepoint = 'l', .mods = .{ .ctrl = true } } });
+        try std.testing.expectEqual(enabled, state.applied_mouse_enabled == null);
     }
 }
 

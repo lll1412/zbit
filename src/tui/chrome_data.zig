@@ -101,18 +101,6 @@ pub const SubagentStatus = enum {
             .needs_reconciliation => "needs_reconcile",
         };
     }
-
-    /// Returns static literal (`immutable_shared`).
-    pub fn glyph(self: SubagentStatus) []const u8 {
-        return switch (self) {
-            .spawned, .running => "◐",
-            .waiting => "◷",
-            .completed => "✓",
-            .interrupted => "⊘",
-            .failed => "✕",
-            .needs_reconciliation => "⚠",
-        };
-    }
 };
 
 pub const TodoItem = struct {

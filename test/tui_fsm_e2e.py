@@ -446,6 +446,175 @@ def sc_thinking(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
         wait_idle(p)
 
 
+def sc_turn_anchor(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    """Gate each chunk on its painted predecessor so transient shifts cannot hide in the final frame."""
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "ctl anchor")
+        wait_until(lambda: mock.ctl_open == 1, desc="stream ready")
+        spinners = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        p.wait_for(lambda s: any(g in s.full_text() for g in spinners), desc="pending marker")
+        prompt = next(i for i in range(rows) if "ctl anchor" in p.screen.row_text(i))
+        col = p.screen.row_text(prompt).index("ctl anchor")
+        status = prompt + (3 if rows >= 28 else 2)
+        assert all(not p.screen.row_text(i).strip() for i in range(prompt + 1, status)), txt(p)
+        line = p.screen.row_text(status)
+        assert col >= 2 and len(line.strip()) == 1 and line[col - 2] in spinners, txt(p)
+        mock.push("think", "first thought")
+        see(p, "Thinking")
+        line = p.screen.row_text(status)
+        assert line[col - 2] in spinners and line[col:].strip() == "Thinking", txt(p)
+        mock.push("text", "First line")
+        see(p, "First line")
+        assert p.screen.row_text(status)[col - 2:].strip() == "✓ Thought", txt(p)
+        assert not p.screen.row_text(status + 1).strip(), txt(p)
+        assert p.screen.row_text(status + 2).index("First line") == col, txt(p)
+        mock.push("text", "\n\n# Title\n- Bullet\n")
+        see(p, "Bullet")
+        mock.push("done")
+        wait_idle(p)
+        assert p.screen.row_text(status)[col - 2:].strip() == "✓ Thought", txt(p)
+        assert not p.screen.row_text(status + 1).strip(), txt(p)
+        assert p.screen.row_text(status + 2).index("First line") == col, txt(p)
+        for text in ("Title", "Bullet"):
+            assert next(line for line in txt(p).splitlines() if text in line).index(text) == col, txt(p)
+
+
+def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    """Measure the same text anchors while streaming, unfolding, refolding and resizing."""
+    mock.hold_chat = True
+    with h.session(cols, rows) as p:
+        def row(label: str) -> int:
+            for i in range(p.screen.rows):
+                if label in p.screen.row_text(i):
+                    return i
+            raise AssertionError(f"missing {label!r} in frame:\n{txt(p)}")
+
+        def gap(before: str, after: str, distance: int = 2) -> None:
+            r = row(before)
+            assert row(after) == r + distance, txt(p)
+            assert all(not p.screen.row_text(i).strip() for i in range(r + 1, r + distance)), txt(p)
+
+        response = 3 if rows >= 28 else 2
+        wait_ready(p)
+        send(p, "Inspect file")
+        wait_until(lambda: mock.ctl_open == 1, desc="first request")
+        mock.push("think", "Looking for file")
+        see(p, "Thinking")
+        mock.push("tool", "read", {"path": "a.txt"})
+        wait_until(lambda: mock.ctl_requests == 2, desc="tool result")
+        mock.push("text", "Found contents")
+        see(p, "Found contents")
+        gap("Inspect file", "Completed 2 steps", response)
+        gap("Completed 2 steps", "Found contents")
+        anchor = row("Completed 2 steps")
+        answer = row("Found contents")
+        p.write(b"\x0f")
+        see(p, "initial line")
+        assert row("Completed 2 steps") == anchor, txt(p)
+        assert row("Read a.txt") == row("Looking for file") + response - 1, txt(p)
+        gap("Inspect file", "Completed 2 steps", response)
+        assert row("initial line") == row("Read a.txt") + 1, txt(p)
+        gap("initial line", "Found contents")
+        expanded_answer = row("Found contents")
+        mock.push("text", " now.\n\n\n")
+        see(p, "Found contents now.")
+        mock.push("done")
+        wait_idle(p)
+        assert row("Found contents now.") == expanded_answer, txt(p)
+        assert row("Completed 2 steps") == anchor, txt(p)
+        p.write(b"\x0f")
+        not_see(p, "initial line")
+        gap("Completed 2 steps", "Found contents")
+        assert row("Completed 2 steps") == anchor and row("Found contents") == answer, txt(p)
+        send(p, "Another question")
+        wait_until(lambda: mock.ctl_requests == 3, desc="follow-up")
+        see(p, "Another question")
+        gap("Found contents", "Another question", response + 1)
+        mock.push("text", "\n\nDirect response")
+        see(p, "Direct response")
+        gap("Another question", "Direct response", response)
+        mock.push("done")
+        wait_idle(p)
+        gap("Found contents", "Another question", response + 1)
+        gap("Another question", "Direct response", response)
+        for height in (27, 28, rows):
+            resize(p, cols, height)
+            see(p, "Direct response")
+            distance = 3 if height >= 28 else 2
+            gap("Inspect file", "Completed 2 steps", distance)
+            gap("Found contents", "Another question", distance + 1)
+            gap("Another question", "Direct response", distance)
+
+
+def sc_turn_controls(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    """Earlier answers survive new turns, prompt clicks and Ctrl+T, even during a live reply."""
+    mock.hold_chat = True
+    with h.session(cols, rows) as p:
+        def click(label: str) -> None:
+            row = next(r for r in range(rows) if label in p.screen.row_text(r))
+            x = p.screen.row_text(row).index(label) + 1
+            y = row + 1
+            p.write(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
+            p.drain(0.1)
+
+        wait_ready(p)
+        send(p, "First prompt")
+        wait_until(lambda: mock.ctl_open == 1, desc="first request")
+        see(p, "First prompt")
+        click("First prompt")
+        mock.push("text", "First reply")
+        see(p, "First reply")
+        mock.push("done")
+        wait_idle(p)
+        send(p, "Second prompt")
+        wait_until(lambda: mock.ctl_requests == 2, desc="second request")
+        mock.push("think", "Inspect earlier step")
+        mock.push("text", "Second reply")
+        see(p, "Second reply")
+        mock.push("done")
+        wait_idle(p)
+        click("First prompt")
+        p.write(b"\x1b[1;3A")  # Keyboard navigation targets only the step.
+        see(p, "▌")
+        p.write(b"\r")
+        see(p, "Inspect earlier step")
+        p.write(b"\x14")
+        p.drain(0.15)
+        assert "Inspect earlier step" in txt(p) and "▌" in txt(p), txt(p)
+        p.write(b"\r")
+        not_see(p, "Inspect earlier step")
+        p.write(b"\x1b")
+        not_see(p, "▌")
+        send(p, "Latest prompt")
+        wait_until(lambda: mock.ctl_requests == 3, desc="third request")
+        mock.push("text", "Latest reply")
+        see(p, "Latest reply")
+        click("Latest prompt")
+        click("Second prompt")
+        p.write(b"\x1b[<64;5;5M" * 3)
+        see(p, "First prompt")
+        click("First prompt")
+        p.write(b"\x1b[<65;5;5M" * 3)
+        see(p, "Latest reply")
+        for suffix in ("", " complete"):
+            if suffix:
+                mock.push("text", suffix)
+                see(p, "Latest reply complete")
+                mock.push("done")
+                wait_idle(p)
+            p.write(b"\x14")
+            p.drain(0.15)
+            assert "Latest reply" + suffix in txt(p), txt(p)
+            # Three turns can exceed a short viewport. Revisit the first answer by scrolling.
+            p.write(b"\x1b[<64;5;5M" * 3)
+            see(p, "First reply")
+            see(p, "Second reply")
+            assert "▸ First prompt" not in txt(p) and "▾ First prompt" not in txt(p), txt(p)
+            p.write(b"\x1b[<65;5;5M" * 3)
+            see(p, "Latest reply" + suffix)
+
+
 def sc_double_ctrl_c_exit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
     with h.session(cols, rows) as p:
         wait_ready(p)
@@ -466,7 +635,7 @@ SCENARIOS = [
     sc_queue_while_running, sc_queue_returned_on_error, sc_resize_storm_idle, sc_resize_during_stream,
     sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
     sc_tool_approve, sc_tool_deny, sc_tool_deny_note, sc_question_other, sc_diff_review,
-    sc_overlays, sc_scroll_big, sc_thinking, sc_double_ctrl_c_exit, sc_unicode_input,
+    sc_overlays, sc_scroll_big, sc_thinking, sc_turn_anchor, sc_turn_spacing, sc_turn_controls, sc_double_ctrl_c_exit, sc_unicode_input,
 ]
 
 

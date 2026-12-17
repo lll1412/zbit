@@ -6,7 +6,7 @@
 //! machine-readable export; a test keeps both in sync with this file.
 //!
 //! Structure: `State` (interaction machine, product of orthogonal dims) × `View` (sidebar, size
-//! class and fold modes). `step` takes an event in a `State` and returns every possible successor;
+//! class and detail visibility). `step` takes an event in a `State` and returns every possible successor;
 //! `View` is advanced by `viewStep`, but only for events the interaction machine lets through
 //! (`Succ.view == true`), mirroring the real priority chain in input.zig.
 //!
@@ -143,13 +143,11 @@ pub const State = packed struct {
 
 pub const Size = enum(u2) { narrow, normal, wide };
 pub const Detail = enum(u2) { inherit, expanded, collapsed };
-pub const TurnFold = enum(u2) { auto, all, off };
 
 pub const View = packed struct {
     size: Size = .normal,
     sidebar_hidden: bool,
     details: Detail = .inherit,
-    turns: TurnFold = .auto,
 };
 
 pub const Event = enum(u8) {
@@ -170,7 +168,7 @@ pub const Event = enum(u8) {
     ctrl_p,
     ctrl_b,
     ctrl_o,
-    ctrl_t,
+    ctrl_t, // Unbound in the transcript. Exercise it while a step has focus.
     ctrl_q,
     ctrl_d,
     ctrl_s,
@@ -379,6 +377,16 @@ fn canon(in: State) State {
         s.qact = .follow;
         s.draft_saved = false;
         s.qwait = false;
+    }
+    // An active completion and a selected transcript row cannot both own Enter.
+    if (s.block and !s.dismissed and s.qf == .none and s.base == .main and s.overlay == .none) {
+        switch (s.composer) {
+            .s1, .s1o, .sx, .arg => s.block = false,
+            .at => if (s.layout == .focus) {
+                s.block = false;
+            },
+            else => {},
+        }
     }
     if (s.layout != .focus or isRunning(s)) s.qwait = false;
     switch (s.base) {
@@ -1954,7 +1962,7 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .alt_enter, .ch_s => {
-                    if (!running) return one(s, .none);
+                    if (!running or (s.attach and !s.aprev)) return one(s, .none);
                     s.queue -= 1;
                     s.qact = .follow;
                     s.hist = true;
@@ -1967,7 +1975,7 @@ fn mainKey(s0: State, e: Event) Out {
                         return one(s, .none);
                     }
                     if (s.qact == .steer) {
-                        if (!running) return one(s, .none);
+                        if (!running or (s.attach and !s.aprev)) return one(s, .none);
                         s.queue -= 1;
                         s.qact = .follow;
                         s.hist = true;
@@ -2043,11 +2051,6 @@ fn mainKey(s0: State, e: Event) Out {
         return one(s, .attachment);
     }
     if (e == .ctrl_g or e == .ctrl_y) return one(s, .none);
-    if (e == .ctrl_t) {
-        var r = one(s, .none);
-        r.items[0].view = true;
-        return r;
-    }
     if (e == .shift_tab or e == .alt_e) return one(s, .config_set);
 
     // Priority 5: popups (only while the queue list is not focused)
@@ -2670,6 +2673,13 @@ fn composerKey(s0: State, e: Event, in_edit: bool) Out {
             return one(s, .none);
         },
         .down => {
+            if (!in_edit and !s.browsing and s.composer == .text and s.layout == .focus) {
+                // Vertical movement in a multi-line draft can land in an @ query.
+                o.add(.{ .s = canon(s) });
+                s.composer = .at;
+                o.add(.{ .s = canon(s), .pick = true });
+                return o;
+            }
             if (!in_edit and s.browsing) {
                 o.add(.{ .s = canon(s), .pick = true }); // multi-line history entry
                 s.browsing = false;
@@ -3620,11 +3630,6 @@ pub fn viewStep(v: View, e: Event, l: Layout) View {
             .expanded => .collapsed,
             .collapsed => .inherit,
         },
-        .ctrl_t => n.turns = switch (v.turns) {
-            .auto => .all,
-            .all => .off,
-            .off => .auto,
-        },
         else => {},
     }
     return n;
@@ -3636,7 +3641,7 @@ pub fn sidebarVisible(v: View) bool {
 
 pub fn isViewEvent(e: Event) bool {
     return switch (e) {
-        .ctrl_b, .ctrl_o, .ctrl_t, .resize_narrow, .resize_normal, .resize_wide => true,
+        .ctrl_b, .ctrl_o, .resize_narrow, .resize_normal, .resize_wide => true,
         else => false,
     };
 }
@@ -3661,7 +3666,7 @@ test "view component: exhaustive reachability and independence" {
                 try queue.append(gpa, n);
             }
         }
-        try std.testing.expectEqual(@as(usize, 3 * 2 * 3 * 3), queue.items.len);
+        try std.testing.expectEqual(@as(usize, 3 * 2 * 3), queue.items.len);
         for (queue.items) |v| {
             for ([_]Event{ .resize_narrow, .resize_normal, .resize_wide }) |e| {
                 var a = viewStep(v, e, l);

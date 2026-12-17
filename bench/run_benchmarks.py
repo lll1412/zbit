@@ -409,22 +409,22 @@ def main() -> int:
             "",
             "### TUI 80x24 `renderFrame` Scaling",
             "",
-            "| Turns | `turn_fold` | Visual Rows | Frame Allocs | Frame Arena (KiB) | Cache Arena (KiB) | Cold (ms) | Hot p50 (ms) | Hot p95 (ms) | CPU p50 (ms) |",
+            "| Turns | Details | Visual Rows | Frame Allocs | Frame Arena (KiB) | Cache Arena (KiB) | Cold (ms) | Hot p50 (ms) | Hot p95 (ms) | CPU p50 (ms) |",
             "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for tc in layer1["tui_render"]:
             lines.append(
-                f"| {tc['turns']} | `{tc['fold_mode']}` | {tc['visual_rows']} | {tc['frame_allocs']} | "
+                f"| {tc['turns']} | `{tc['details']}` | {tc['visual_rows']} | {tc['frame_allocs']} | "
                 f"{tc['peak_frame_bytes']/1024:.1f} | {tc.get('peak_cache_bytes', 0)/1024:.1f} | "
                 f"{tc.get('cold_wall_ns', 0)/1e6:.3f} | {tc['wall_p50_ns']/1e6:.3f} | {tc['wall_p95_ns']/1e6:.3f} | {tc['cpu_p50_ns']/1e6:.3f} |"
             )
 
         for layout, workload in layouts.items():
             lines.extend(["", f"### TUI 120x32 {layout}", "",
-                          "| Turns | Fold | Cold (ms) | Hot p50 (ms) | Hot p95 (ms) |",
+                          "| Turns | Details | Cold (ms) | Hot p50 (ms) | Hot p95 (ms) |",
                           "| ---: | --- | ---: | ---: | ---: |"])
             for tc in workload["tui_render"]:
-                lines.append(f"| {tc['turns']} | {tc['fold_mode']} | {tc['cold_wall_ns']/1e6:.3f} | "
+                lines.append(f"| {tc['turns']} | {tc['details']} | {tc['cold_wall_ns']/1e6:.3f} | "
                              f"{tc['wall_p50_ns']/1e6:.3f} | {tc['wall_p95_ns']/1e6:.3f} |")
 
         lines.extend(

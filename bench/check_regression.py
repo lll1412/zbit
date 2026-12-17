@@ -37,11 +37,17 @@ def validate(report):
         workload = report["tui_workbench"][layout]
         require(workload["tui_layout"] == layout, f"wrong layout for {layout}")
         cases = workload["tui_render"]
-        require(len(cases) == 4 and {(t["turns"], t["fold_mode"]) for t in cases}
-                == {(n, f) for n in (100, 1000) for f in ("auto", "off")}, f"incomplete {layout}")
+        # A legacy baseline measured all turns only in its "off" case.
+        legacy = bool(cases) and "fold_mode" in cases[0]
+        field, modes = ("fold_mode", ("auto", "off")) if legacy else ("details", ("inherit", "expanded"))
+        require(len(cases) == 4 and {(t["turns"], t[field]) for t in cases}
+                == {(n, mode) for n in (100, 1000) for mode in modes}, f"incomplete {layout}")
         for t in cases:
             require(t["samples"] > 0 and t["cache_hits"] > 0, f"{layout} not warmed")
-            key = f"{layout}_{t['turns']}_{t['fold_mode']}"
+            if legacy and t[field] == "auto":
+                continue
+            mode = "inherit" if legacy else t[field]
+            key = f"{layout}_{t['turns']}_{mode}"
             metrics[key + "_p95_us"] = t["wall_p95_ns"] / 1000
             metrics[key + "_frame_bytes"] = t["peak_frame_bytes"]
     for key, value in metrics.items():

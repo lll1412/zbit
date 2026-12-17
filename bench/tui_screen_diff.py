@@ -2,8 +2,8 @@
 """Visual-equivalence check: run the same scripted session through two zbit binaries and compare screens.
 
 Both binaries talk to a deterministic mock server (fixed-length streamed answer) in a real PTY; after the
-session settles, the emulated screen text is captured for several views (end of stream, scrolled back, folded
-turns, details toggled) and compared row by row. Used to prove a perf change does not alter what is drawn.
+session settles, the emulated screen text is compared row by row after streaming, scrolling and cycling
+step details. Used to verify that a performance change preserves what is drawn.
 
     python3 bench/tui_screen_diff.py --a BASELINE_BIN --b NEW_BIN [--turns 12]
 """
@@ -57,12 +57,12 @@ def session(bin_path: Path, port: int, ms: m.MockState, turns: int, cols: int, r
             p.write(b"\x1b[<65;40;10M")  # wheel down
             p.run_for(0.03)
         views["scrolled_to_end"] = capture(p)
-        p.write(b"\x14")  # Ctrl+T cycles turn fold
-        views["turn_fold_cycled"] = capture(p)
         p.write(b"\x0f")  # Ctrl+O toggles details
         views["details_toggled"] = capture(p)
-        p.write(b"\x14\x14")
-        views["fold_cycled_again"] = capture(p)
+        p.write(b"\x0f")
+        views["details_collapsed"] = capture(p)
+        p.write(b"\x0f")
+        views["details_restored"] = capture(p)
         p.close()
     finally:
         env.cleanup()

@@ -30,19 +30,19 @@ pub const PillPlan = struct {
 };
 
 /// Plans the one-row pill above the composer. Degrades by width like the status bar:
-/// queue ` ⧗ N queued · Ctrl+Q ` → ` ⧗ N queued ` → ` ⧗ N ` → hidden; todo item text is truncated, then ` ☑ d/t ` stays.
+/// queue ` ↳ N queued · Ctrl+Q ` → ` ↳ N queued ` → ` ↳ N ` → hidden; todo item text is truncated, then ` ≡ d/t ` stays.
 /// Returned slices are allocated in `fa` (frame arena).
 pub fn planPill(fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total: usize, current: ?[]const u8, queued: usize) !PillPlan {
     return planPillFor(false, fa, width, todo_done, todo_total, current, queued);
 }
 fn planPillFor(focus: bool, fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total: usize, current: ?[]const u8, queued: usize) !PillPlan {
     const w: usize = width;
-    const badge: []const u8 = if (todo_total > 0) try fa.print(" ☑ {d}/{d} ", .{ todo_done, todo_total }) else "";
+    const badge: []const u8 = if (todo_total > 0) try fa.print(" " ++ theme.Glyph.plan ++ " {d}/{d} ", .{ todo_done, todo_total }) else "";
     const badge_w = utf8DisplayWidth(badge);
     const rights = [_][]const u8{
-        if (queued > 0 and focus) try fa.print(" ⧗ 待发 {d} · Ctrl+Q ", .{queued}) else if (queued > 0) try fa.print(" ⧗ {d} queued · Ctrl+Q ", .{queued}) else "",
-        if (queued > 0 and focus) try fa.print(" ⧗ 待发 {d} ", .{queued}) else if (queued > 0) try fa.print(" ⧗ {d} queued ", .{queued}) else "",
-        if (queued > 0) try fa.print(" ⧗ {d} ", .{queued}) else "",
+        if (queued > 0 and focus) try fa.print(" " ++ theme.Glyph.queued ++ " 待发 {d} · Ctrl+Q ", .{queued}) else if (queued > 0) try fa.print(" " ++ theme.Glyph.queued ++ " {d} queued · Ctrl+Q ", .{queued}) else "",
+        if (queued > 0 and focus) try fa.print(" " ++ theme.Glyph.queued ++ " 待发 {d} ", .{queued}) else if (queued > 0) try fa.print(" " ++ theme.Glyph.queued ++ " {d} queued ", .{queued}) else "",
+        if (queued > 0) try fa.print(" " ++ theme.Glyph.queued ++ " {d} ", .{queued}) else "",
         "",
     };
     for (rights) |r| {
@@ -96,7 +96,7 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
     if (plan.left_badge.len > 0) {
         const all_done = total > 0 and done == total;
         const badge_st: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .reverse = true, .bold = true }
+            tokens.selectionStyle()
         else
             .{
                 .fg = if (all_done) tokens.ok else tokens.fg_primary,
@@ -116,7 +116,7 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
     }
     if (plan.right.len > 0) {
         const q_st: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .reverse = true, .bold = true }
+            tokens.selectionStyle()
         else
             .{ .fg = tokens.warn, .bg = tokens.bg_warn_soft, .bold = true };
         _ = strip_win.printSegment(.{ .text = plan.right, .style = q_st }, .{ .col_offset = plan.right_col });
@@ -135,9 +135,9 @@ pub fn withPlan(fa: std.mem.Allocator, state: *const TuiAppState, status_lines: 
     try out.append(fa, if (state.language() == .zh) try fa.print("  ── 计划 ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }) else try fa.print("  ── Plan ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }));
     for (todos) |it| {
         const mark: []const u8 = switch (it.status) {
-            .done => "☑",
-            .in_progress => "▸",
-            .pending => "☐",
+            .done => theme.Glyph.done,
+            .in_progress => theme.Glyph.active,
+            .pending => theme.Glyph.waiting,
         };
         try out.append(fa, try fa.print("  {s} {s}", .{ mark, it.text }));
     }
@@ -243,12 +243,7 @@ fn drawGradientLine(
         const ch = text[i..next_i];
         const gw = win.gwidth(ch);
         if (!std.mem.eql(u8, ch, " ")) {
-            const fg = if (tokens.mode == .no_color)
-                tokens.fg_primary
-            else if (total_cols > 2 and vis_idx * 2 < total_cols)
-                theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (total_cols + 1) / 2)
-            else
-                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx -| (total_cols / 2), total_cols -| (total_cols / 2));
+            const fg = tokens.logoColor(vis_idx, total_cols);
             _ = win.printSegment(.{
                 .text = ch,
                 .style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = true },
@@ -643,7 +638,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             const pcol = h_col + @as(u16, @intCast(utf8DisplayWidth(brand_hdr))) + 1;
             if (pcol < x0 + area_w) {
                 const pst: vaxis.Style = if (tokens.mode == .no_color)
-                    .{ .reverse = true }
+                    tokens.selectionStyle()
                 else
                     .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = try truncateUtf8ToWidth(fa, ver_pill, (x0 + area_w) -| pcol), .style = pst }, .{ .row_offset = urow, .col_offset = pcol });
@@ -685,7 +680,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             if (meta_w <= area_w) {
                 const mcol: u16 = x0 + @as(u16, @intCast((@as(usize, area_w) -| meta_w) / 2));
                 const pst: vaxis.Style = if (tokens.mode == .no_color)
-                    .{ .reverse = true }
+                    tokens.selectionStyle()
                 else
                     .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = ver_pill, .style = pst }, .{ .row_offset = row, .col_offset = mcol });
@@ -710,7 +705,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             const hcol: u16 = x0 + @as(u16, @intCast((@as(usize, area_w) -| hdr_w) / 2));
             drawGradientLine(body, row, hcol, brand_hdr, utf8DisplayWidth(brand_hdr), tokens);
             const pst: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true }
+                tokens.selectionStyle()
             else
                 .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
             _ = body.printSegment(.{
@@ -773,10 +768,10 @@ test "planPill degrades by width and never overflows" {
         }
     }
     const wide = try planPill(fa, 120, 2, 5, "build it", 3);
-    try std.testing.expectEqualStrings(" ☑ 2/5 · build it", wide.left);
-    try std.testing.expectEqualStrings(" ⧗ 3 queued · Ctrl+Q ", wide.right);
+    try std.testing.expectEqualStrings(" ≡ 2/5 · build it", wide.left);
+    try std.testing.expectEqualStrings(" ↳ 3 queued · Ctrl+Q ", wide.right);
     const narrow = try planPill(fa, 24, 2, 5, "build it", 3);
-    try std.testing.expect(std.mem.startsWith(u8, narrow.left, " ☑ 2/5"));
+    try std.testing.expect(std.mem.startsWith(u8, narrow.left, " ≡ 2/5"));
     try std.testing.expect(narrow.right.len > 0 and !std.mem.containsAtLeast(u8, narrow.right, 1, "Ctrl"));
 }
 
@@ -786,9 +781,9 @@ test "planPill queue only and todo only" {
     const fa = arena.allocator();
     const q = try planPill(fa, 40, 0, 0, null, 2);
     try std.testing.expectEqualStrings("", q.left);
-    try std.testing.expectEqualStrings(" ⧗ 2 queued · Ctrl+Q ", q.right);
+    try std.testing.expectEqualStrings(" ↳ 2 queued · Ctrl+Q ", q.right);
     const t = try planPill(fa, 40, 1, 2, "x", 0);
-    try std.testing.expectEqualStrings(" ☑ 1/2 · x", t.left);
+    try std.testing.expectEqualStrings(" ≡ 1/2 · x", t.left);
     try std.testing.expectEqualStrings("", t.right);
 }
 
@@ -1079,10 +1074,7 @@ fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color:
         if (std.mem.eql(u8, ch, " ")) {
             try writer.writeByte(' ');
         } else {
-            const fg = if (vis_idx * 2 < zbit_logo_cols)
-                theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (zbit_logo_cols + 1) / 2)
-            else
-                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx -| (zbit_logo_cols / 2), zbit_logo_cols -| (zbit_logo_cols / 2));
+            const fg = tokens.logoColor(vis_idx, zbit_logo_cols);
             switch (fg) {
                 .rgb => |rgb| {
                     if (prev_rgb == null or !std.meta.eql(prev_rgb.?, rgb)) {

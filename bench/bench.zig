@@ -160,11 +160,11 @@ const BenchReport = struct {
     wal_fsync_wait_p95_ns: u64 = 0,
     wal_fsync_wait_p99_ns: u64 = 0,
 
-    // 6. TUI 80x24 renderFrame scaling (100 & 1000 turns x auto & off fold)
-    tui_100_auto: tui_mod.TuiBenchMetrics = undefined,
-    tui_100_off: tui_mod.TuiBenchMetrics = undefined,
-    tui_1000_auto: tui_mod.TuiBenchMetrics = undefined,
-    tui_1000_off: tui_mod.TuiBenchMetrics = undefined,
+    // 6. TUI 80x24 renderFrame scaling (100 & 1000 turns x default & expanded details)
+    tui_100_inherit: tui_mod.TuiBenchMetrics = undefined,
+    tui_100_expanded: tui_mod.TuiBenchMetrics = undefined,
+    tui_1000_inherit: tui_mod.TuiBenchMetrics = undefined,
+    tui_1000_expanded: tui_mod.TuiBenchMetrics = undefined,
 
     // 7. TUI streaming-delta / newline incremental rebuild & inline O(L) guard
     tui_streaming: TuiStreamingMetrics = .{},
@@ -1039,10 +1039,10 @@ fn benchTuiRenderFrames(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport
     const mode = report.tui_layout;
     const short: usize = if (mode == .legacy) 25 else 151;
     const long: usize = if (mode == .legacy) 15 else 151;
-    report.tui_100_auto = try tui_mod.benchmarkRenderScenario(io, gpa, 100, .auto, short, mode);
-    report.tui_100_off = try tui_mod.benchmarkRenderScenario(io, gpa, 100, .off, short, mode);
-    report.tui_1000_auto = try tui_mod.benchmarkRenderScenario(io, gpa, 1000, .auto, long, mode);
-    report.tui_1000_off = try tui_mod.benchmarkRenderScenario(io, gpa, 1000, .off, long, mode);
+    report.tui_100_inherit = try tui_mod.benchmarkRenderScenario(io, gpa, 100, .inherit, short, mode);
+    report.tui_100_expanded = try tui_mod.benchmarkRenderScenario(io, gpa, 100, .expanded, short, mode);
+    report.tui_1000_inherit = try tui_mod.benchmarkRenderScenario(io, gpa, 1000, .inherit, long, mode);
+    report.tui_1000_expanded = try tui_mod.benchmarkRenderScenario(io, gpa, 1000, .expanded, long, mode);
 }
 
 fn benchTuiStreamingDeltas(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
@@ -1261,19 +1261,19 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
     }
 
     const tui_cases = [_]tui_mod.TuiBenchMetrics{
-        r.tui_100_auto,
-        r.tui_100_off,
-        r.tui_1000_auto,
-        r.tui_1000_off,
+        r.tui_100_inherit,
+        r.tui_100_expanded,
+        r.tui_1000_inherit,
+        r.tui_1000_expanded,
     };
     const grid = if (r.tui_layout == .legacy) "80x24" else "120x32";
     try w.print("\n[6] TUI {s} {s} Vaxis renderFrame (dual-arena cache + per-frame wall/cpu)\n", .{ grid, @tagName(r.tui_layout) });
     for (tui_cases) |tc| {
         try w.print(
-            "    turns={d:<4} fold={s:<4} n={d:<2} vrows={d:<5} allocs={d:<5} frame_B={d:<7} cache_B={d:<8} cold_us={d:<7.1} hot_p50_us={d:.2} p95={d:.2} p99={d:.2} hits={d} misses={d} | cpu_us={d:.2}\n",
+            "    turns={d:<4} details={s:<8} n={d:<2} vrows={d:<5} allocs={d:<5} frame_B={d:<7} cache_B={d:<8} cold_us={d:<7.1} hot_p50_us={d:.2} p95={d:.2} p99={d:.2} hits={d} misses={d} | cpu_us={d:.2}\n",
             .{
                 tc.turns,
-                @tagName(tc.fold_mode),
+                @tagName(tc.details),
                 tc.samples,
                 tc.visual_rows,
                 tc.frame_allocs,
@@ -1553,20 +1553,20 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
         );
     }
     const tui_cases = [_]tui_mod.TuiBenchMetrics{
-        r.tui_100_auto,
-        r.tui_100_off,
-        r.tui_1000_auto,
-        r.tui_1000_off,
+        r.tui_100_inherit,
+        r.tui_100_expanded,
+        r.tui_1000_inherit,
+        r.tui_1000_expanded,
     };
     if (r.tui_layout != .legacy) try w.print("\"tui_layout\":\"{s}\",", .{@tagName(r.tui_layout)});
     try w.writeAll("\"tui_render\":[");
     for (tui_cases, 0..) |tc, i| {
         if (i > 0) try w.writeByte(',');
         try w.print(
-            "{{\"turns\":{d},\"fold_mode\":\"{s}\",\"samples\":{d},\"visual_rows\":{d},\"frame_allocs\":{d},\"peak_frame_bytes\":{d},\"peak_cache_bytes\":{d},\"cold_wall_ns\":{d},\"hot_hit_p50_ns\":{d},\"cache_hits\":{d},\"cache_misses\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}}",
+            "{{\"turns\":{d},\"details\":\"{s}\",\"samples\":{d},\"visual_rows\":{d},\"frame_allocs\":{d},\"peak_frame_bytes\":{d},\"peak_cache_bytes\":{d},\"cold_wall_ns\":{d},\"hot_hit_p50_ns\":{d},\"cache_hits\":{d},\"cache_misses\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}}",
             .{
                 tc.turns,
-                @tagName(tc.fold_mode),
+                @tagName(tc.details),
                 tc.samples,
                 tc.visual_rows,
                 tc.frame_allocs,
