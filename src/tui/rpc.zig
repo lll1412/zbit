@@ -504,6 +504,8 @@ pub fn sendConfigSetFieldRpc(
     }
 }
 
+/// Sends a `model/select` RPC for `provider_opt`/`model_id`/`effort_opt`.
+/// `client`, `state`, `provider_opt`, `model_id`, and `effort_opt` are `borrowed_in_cb` (never retained after serialization).
 pub fn sendModelSelectRpc(
     l0: std.mem.Allocator,
     client: *serve.Client,
@@ -515,6 +517,8 @@ pub fn sendModelSelectRpc(
     return sendModelSelectRpcOpts(l0, client, state, provider_opt, model_id, effort_opt, false);
 }
 
+/// Sends an effort-only `model/select` RPC for the active provider and model spec.
+/// `client`, `state`, and `effort` are `borrowed_in_cb` (only serialized during this call; `effort` is not retained).
 pub fn sendEffortSelectRpc(
     l0: std.mem.Allocator,
     client: *serve.Client,
