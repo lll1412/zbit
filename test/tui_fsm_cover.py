@@ -119,13 +119,16 @@ class WorkerEnv:
             # Turn 2: second clean turn for history recall and 2-turn `/rewind` indexing (`Turn 0`, `Turn 1`, `Turn 2`).
             p.write(b"ctl turn2\r")
             self._wait_ctl_req(p, 2)
+            # Keyboard focus requires a step with details, even on a restored session.
+            self.mock.push("tool", "read", {"path": "a.txt"})
+            self._wait_ctl_req(p, 3)
             self.mock.push("text", "T2_OK\n")
             self.mock.push("done")
             p.wait_for(lambda s: "T2_OK" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=8.0, desc="template turn 2")
             if layout == "classic":
                 # Classic `/rewind` witnesses follow `turns_active_json` (`Turn 0..3`, initial selection `Turn 2`).
                 p.write(b"ctl turn3\r")
-                self._wait_ctl_req(p, 3)
+                self._wait_ctl_req(p, 4)
                 self.mock.push("text", "T3_OK\n")
                 self.mock.push("done")
                 p.wait_for(lambda s: "T3_OK" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=8.0, desc="template turn 3")

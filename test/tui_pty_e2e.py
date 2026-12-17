@@ -10,8 +10,8 @@ Verifies:
 5. Mock OpenAI SSE turn with reasoning_content + real `bash` tool call + rich Markdown
    (H1, bold, inline code, fenced zig card, aligned table) and default-collapsed thinking/tool + Ctrl+O toggling the latest Activity group.
 6. Mouse wheel scrolling, `↑ scrolled` notice, and sticky scrolled user prompt header pinned at top.
-7. Multi-turn folding (`auto` folds Turn 1 across 3 turns, `Ctrl+T` -> `all` folds Turns 1 & 2).
-8. `Ctrl+P` grouped Config panel (`── Appearance ──`, `detail level`, `turn fold`) & `Esc` close.
+7. Earlier replies stay available when new prompts arrive, including after Ctrl+T.
+8. `Ctrl+P` grouped Config panel (`── Appearance ──`, `detail level`) & `Esc` close.
 9. Light theme persistence across restart (`tui.theme = light`, light canvas RGB `48;2;250;247;242`).
 10. Clean double-Ctrl+C exit (code 0) with zero SafeAllocator / memory leak reports.
 """
@@ -1147,7 +1147,7 @@ def main() -> int:
                 timeout=5.0,
                 desc="sticky scrolled Turn #1 header and scroll indicator",
             )
-            assert "▎ ▸ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
+            assert "▎ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
 
             # Scroll slightly more up to see top of Turn 1 reply (Markdown + OpenCode grouped activity block)
             for _ in range(7):
@@ -1232,7 +1232,7 @@ def main() -> int:
                 desc="Click collapses group header symmetrically",
             )
 
-            # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
+            # Scroll back to bottom, submit Turn 2 & Turn 3 and verify history stays open
             for _ in range(12):
                 pty_sess.write(b"\x1b[<65;20;10M")
             pty_sess.drain(0.05)
@@ -1241,12 +1241,16 @@ def main() -> int:
             pty_sess.write(b"third prompt\r")
             pty_sess.wait_for(lambda s: "Reply three body" in s.full_text(), timeout=8.0, desc="Turn 3 reply")
 
-            # In auto fold mode, Turn 1 is folded
-            assert "▸ Turn 1:" in pty_sess.screen.full_text(), f"Turn 1 should auto-fold:\n{pty_sess.screen.full_text()}"
-
-            # Ctrl+T -> all: Turn 2 also folds
             pty_sess.write(b"\x14")
-            pty_sess.wait_for(lambda s: "▸ Turn 2:" in s.full_text(), timeout=5.0, desc="Ctrl+T fold all")
+            pty_sess.drain(0.2)
+            assert "Reply two body" in pty_sess.screen.full_text()
+            assert "Reply three body" in pty_sess.screen.full_text()
+            for _ in range(16):
+                pty_sess.write(b"\x1b[<64;20;10M")
+            pty_sess.wait_for(lambda s: "Mock Heading" in s.full_text(), timeout=5.0, desc="First reply remains readable")
+            for _ in range(16):
+                pty_sess.write(b"\x1b[<65;20;10M")
+            pty_sess.wait_for(lambda s: "Reply three body" in s.full_text(), timeout=5.0, desc="Back at latest reply")
 
             # 6. Ctrl+P Config panel (fixed tabs, single footer, composer hidden while panel open)
             pty_sess.write(b"\x10")

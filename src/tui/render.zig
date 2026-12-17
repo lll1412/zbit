@@ -212,14 +212,11 @@ fn renderTimelineUserBubble(
     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
     const sent = sentMessageStyle(tokens, focus);
     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sent });
-    _ = row_win.printSegment(.{
-        .text = if (focus and vr.fold_key != null and !vr.no_focus) "▾" else if (focus and !vaxis.Color.eql(sent.bg, tokens.bg_canvas)) " " else "┃",
-        .style = .{ .fg = if (focus) tokens.fg_secondary else tokens.accent, .bg = sent.bg, .bold = true },
-    }, .{ .col_offset = 0 });
-    if (!focus) _ = row_win.printSegment(.{
-        .text = vr.prefix,
-        .style = .{ .fg = if (focus) tokens.fg_secondary else tokens.accent, .bg = sent.bg, .bold = true },
-    }, .{ .col_offset = 1 });
+    if (!focus) {
+        const marker: vaxis.Style = .{ .fg = tokens.accent, .bg = sent.bg, .bold = true };
+        _ = row_win.printSegment(.{ .text = "┃", .style = marker }, .{ .col_offset = 0 });
+        _ = row_win.printSegment(.{ .text = vr.prefix, .style = marker }, .{ .col_offset = 1 });
+    }
 
     var text_limit: u16 = card_w;
     if (!focus and std.mem.eql(u8, vr.prefix, "> ") and vr.turn_num > 0 and card_w >= 28) {
@@ -228,13 +225,9 @@ fn renderTimelineUserBubble(
         const badge_w = row_win.gwidth(badge);
         if (card_w > badge_w + 5) {
             text_limit = card_w -| badge_w -| 1;
-            const badge_st: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true, .bold = true }
-            else
-                .{ .fg = tokens.accent, .bg = tokens.bg_card_header, .bold = true };
             _ = row_win.printSegment(.{
                 .text = badge,
-                .style = badge_st,
+                .style = .{ .fg = tokens.accent, .bg = sent.bg, .bold = true },
             }, .{ .col_offset = card_w -| badge_w });
         }
     }
@@ -1395,7 +1388,6 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
             .global_detail_fold = state.global_detail_fold,
-            .effective_turn_fold = state.effectiveTurnFold(),
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
@@ -1524,11 +1516,10 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const shown_turn: u64 = if (hdr_meta.turn_id > 0) hdr_meta.turn_id else @as(u64, @intCast(sticky_turn));
             const right_tag = if (state.focus_layout) "" else if (state.language() == .zh) try fa.print("第 {d} 轮 ", .{shown_turn}) else try fa.print("Turn #{d} ", .{shown_turn});
             const tag_width = row_win.gwidth(right_tag);
-            const prompt_budget: usize = if (state.focus_layout) body_text_w else @as(usize, card_w) -| (tag_width + 6);
+            const prompt_budget: usize = if (state.focus_layout) body_text_w else @as(usize, card_w) -| (tag_width + 4);
             const short_p = try truncateUtf8ToWidth(fa, hdr_meta.prompt_snippet, @max(@as(usize, 4), prompt_budget));
-            const left_txt = if (state.focus_layout) short_p else try fa.print("▸ {s}", .{short_p});
             _ = row_win.printSegment(.{
-                .text = left_txt,
+                .text = short_p,
                 .style = .{ .fg = tokens.fg_primary, .bg = sent.bg, .bold = true },
             }, .{ .col_offset = if (state.focus_layout) Layout.timeline_col_offset else 2 });
             if (right_tag.len > 0 and card_w > tag_width + 4) {
@@ -1569,15 +1560,6 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .user_padding => {
                     const pad = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
                     pad.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sentMessageStyle(tokens, true) });
-                },
-                .folded_turn => {
-                    const row_win = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
-                    const band = if (state.focus_layout) sentMessageStyle(tokens, true) else tokens.barStyle();
-                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = band });
-                    _ = row_win.printSegment(.{
-                        .text = vr.text,
-                        .style = .{ .fg = if (state.focus_layout) tokens.fg_secondary else tokens.fg_muted, .bg = band.bg, .italic = true },
-                    }, .{ .col_offset = if (state.focus_layout) 0 else 1 });
                 },
                 .user_message => try renderTimelineUserBubble(state.language(), fa, body, tokens, vr, row, marker_x, marked_w, hit_opt, state.focus_layout),
                 .activity_summary => try renderTimelineActivityBar(fa, body, tokens, state, vr, row, marker_x, marked_w),
@@ -3404,23 +3386,6 @@ fn focusHints3(state: *const TuiAppState) [3][]const u8 {
         }
         // Slash and `@` popups use the 4-tier table in `focusHints`.
         return .{ "", "", "" };
-    }
-    if (state.focus_key) |key| {
-        if (key >> 48 == 1) {
-            const lang = state.language();
-            for (state.visible_hits[0..state.visible_hit_rows]) |hit| {
-                if (hit.fold_key != key) continue;
-                return if (hit.fold_is_folded) .{
-                    lang.text("Alt+↑↓ Select · Enter Expand turn · Esc Back", "Alt+↑↓ 选择 · Enter 展开本轮 · Esc 返回"),
-                    lang.text("Enter Expand turn · Esc Back", "Enter 展开本轮 · Esc 返回"),
-                    lang.text("Enter Expand turn", "Enter 展开本轮"),
-                } else .{
-                    lang.text("Alt+↑↓ Select · Enter Fold turn · Esc Back", "Alt+↑↓ 选择 · Enter 折叠本轮 · Esc 返回"),
-                    lang.text("Enter Fold turn · Esc Back", "Enter 折叠本轮 · Esc 返回"),
-                    lang.text("Enter Fold turn", "Enter 折叠本轮"),
-                };
-            }
-        }
     }
     if (state.focus_key != null) return .{
         state.language().text("Alt+↑↓ Move   Enter Toggle   Esc Back ", "Alt+↑↓ 移动   Enter 切换   Esc 返回 "),
@@ -6941,8 +6906,8 @@ fn renderCtrlPHelpTab(
         .{ .key = "Shift+Tab", .desc = (state.language().text("Cycle permissions (ask / auto / full)", "切换权限模式")) },
         .{ .key = "Alt+E", .desc = (state.language().text("Cycle reasoning effort", "切换思考强度")) },
         .{ .key = "Ctrl+Q", .desc = (state.language().text("Focus queue · Tab mode · Esc back", "待发队列 · Tab 切换 · Esc 返回")) },
-        .{ .key = "Alt+↑/↓", .desc = (state.language().text("Select a turn or step · Enter toggle", "选择轮次或步骤 · Enter 展开或折叠")) },
-        .{ .key = if (state.focus_layout) state.language().text("Click row", "点击行") else state.language().text("Click ▸/▾", "点击 ▸/▾"), .desc = (state.language().text("Toggle one earlier turn or step", "点历史提问或步骤，单独展开或折叠")) },
+        .{ .key = "Alt+↑/↓", .desc = (state.language().text("Select a step · Enter toggle", "选择步骤 · Enter 展开或折叠")) },
+        .{ .key = if (state.focus_layout) state.language().text("Click row", "点击行") else state.language().text("Click ▸/▾", "点击 ▸/▾"), .desc = (state.language().text("Toggle step details", "点击步骤，展开或折叠详情")) },
     } ++ actions[1..].*;
     const approval_entries = [_]HelpEntry{
         .{ .is_hdr = true, .key = (state.language().text("▎ Approval", "▎ 授权")) },

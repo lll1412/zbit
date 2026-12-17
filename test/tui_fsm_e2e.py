@@ -548,7 +548,7 @@ def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> Non
 
 
 def sc_turn_controls(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
-    """Click a single turn, use keyboard focus, then toggle loaded history during a live reply."""
+    """Earlier answers survive new turns, prompt clicks and Ctrl+T, even during a live reply."""
     mock.hold_chat = True
     with h.session(cols, rows) as p:
         def click(label: str) -> None:
@@ -567,40 +567,52 @@ def sc_turn_controls(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> No
         see(p, "First reply")
         mock.push("done")
         wait_idle(p)
-        p.write(b"\x14")
-        see(p, "No earlier turns")
-        click("First prompt")
-        assert "First reply" in txt(p), txt(p)
-        send(p, "Latest prompt")
+        send(p, "Second prompt")
         wait_until(lambda: mock.ctl_requests == 2, desc="second request")
-        see(p, "▾ First prompt")
+        mock.push("think", "Inspect earlier step")
+        mock.push("text", "Second reply")
+        see(p, "Second reply")
+        mock.push("done")
+        wait_idle(p)
+        click("First prompt")
+        p.write(b"\x1b[1;3A")  # Keyboard navigation targets only the step.
+        see(p, "▌")
+        p.write(b"\r")
+        see(p, "Inspect earlier step")
+        p.write(b"\x14")
+        p.drain(0.15)
+        assert "Inspect earlier step" in txt(p) and "▌" in txt(p), txt(p)
+        p.write(b"\r")
+        not_see(p, "Inspect earlier step")
+        p.write(b"\x1b")
+        not_see(p, "▌")
+        send(p, "Latest prompt")
+        wait_until(lambda: mock.ctl_requests == 3, desc="third request")
         mock.push("text", "Latest reply")
         see(p, "Latest reply")
         click("Latest prompt")
-        assert "Latest reply" in txt(p), txt(p)
+        click("Second prompt")
+        p.write(b"\x1b[<64;5;5M" * 3)
+        see(p, "First prompt")
         click("First prompt")
-        see(p, "▸ First prompt")
-        not_see(p, "First reply")
-        assert "Latest reply" in txt(p), txt(p)
-        p.write(b"\x1b[1;3A")  # Alt+Up selects the previous prompt, skipping the latest.
-        see(p, "Enter Expand turn")
-        p.write(b"\r")
-        see(p, "Enter Fold turn")
-        see(p, "First reply")
-        for _ in range(2):
+        p.write(b"\x1b[<65;5;5M" * 3)
+        see(p, "Latest reply")
+        for suffix in ("", " complete"):
+            if suffix:
+                mock.push("text", suffix)
+                see(p, "Latest reply complete")
+                mock.push("done")
+                wait_idle(p)
             p.write(b"\x14")
-            see(p, "Collapsed all earlier turns")
-            not_see(p, "First reply")
-            assert "Latest reply" in txt(p), txt(p)
-            p.write(b"\x14")
-            see(p, "Expanded all earlier turns")
+            p.drain(0.15)
+            assert "Latest reply" + suffix in txt(p), txt(p)
+            # Three turns can exceed a short viewport. Revisit the first answer by scrolling.
+            p.write(b"\x1b[<64;5;5M" * 3)
             see(p, "First reply")
-        mock.push("text", " complete")
-        see(p, "Latest reply complete")
-        mock.push("done")
-        wait_idle(p)
-        click("Latest prompt")
-        assert "Latest reply complete" in txt(p), txt(p)
+            see(p, "Second reply")
+            assert "▸ First prompt" not in txt(p) and "▾ First prompt" not in txt(p), txt(p)
+            p.write(b"\x1b[<65;5;5M" * 3)
+            see(p, "Latest reply" + suffix)
 
 
 def sc_double_ctrl_c_exit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:

@@ -3981,6 +3981,7 @@ test "workbench margins protect both edges in light and dark themes including fo
         try h.state.md.appendUserMessage(gpa, "问题" ++ long);
         try h.state.md.feedText(gpa, "正文\n- 列表项" ++ long ++ "\n");
         try h.state.md.appendUserMessage(gpa, "下一轮");
+        try h.state.md.feedThinking(gpa, "细节");
         try h.state.md.feedText(gpa, "回答\n");
         for ([_]theme.ThemeMode{ .light, .dark }) |mode| {
             h.state.theme_mode = mode;
@@ -4019,69 +4020,94 @@ test "workbench margins protect both edges in light and dark themes including fo
     }
 }
 
-test "workbench Ctrl+T toggles history only and a selected prompt controls just that turn" {
+test "wrapped prompts keep one background across padding, links and line breaks in both layouts" {
     const gpa = std.testing.allocator;
-    var h = try Harness.init(gpa, std.testing.io, 100, 36);
-    defer h.deinit();
-    h.state.focus_layout = true;
-    const toggle: vaxis.Key = .{ .codepoint = 't', .mods = .{ .ctrl = true } };
-    try h.state.md.appendUserMessage(gpa, "第一问");
-    h.state.is_running = true;
-    try h.render();
-    const first = try locate(&h, "第一问");
-    try clickAt(&h, first.col, first.row);
-    try h.state.md.feedText(gpa, "第一答\n");
-    h.state.is_running = false;
-    try h.render();
-    try std.testing.expect(try h.screenHas("第一答"));
-    try press(&h, toggle);
-    try h.render();
-    try std.testing.expect(try h.screenHas("暂无历史轮次"));
-    try std.testing.expect(h.state.turn_fold_override == null);
-    try h.state.md.appendUserMessage(gpa, "第二问");
-    try h.state.md.feedText(gpa, "第二答\n");
-    try h.state.md.appendUserMessage(gpa, "最新提问");
-    try h.state.md.feedText(gpa, "最新回答\n");
-    try h.render();
-    try std.testing.expect(try h.screenHas("▸ 第一问"));
-    try std.testing.expect(try h.screenHas("▾ 第二问"));
-    try std.testing.expect(!try h.screenHas("▾ 最新提问"));
-    try std.testing.expect(!try h.screenHas("Ctrl+T"));
-    const latest = try locate(&h, "最新提问");
-    try mouseAt(&h, latest.col, latest.row, .motion);
-    try std.testing.expectEqual(.default, h.vx.screen.mouse_shape);
-    try clickAt(&h, latest.col, latest.row);
-    try h.render();
-    try std.testing.expect(try h.screenHas("最新回答"));
-    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
-    try h.render();
-    try std.testing.expect(try h.screenHas("Enter 折叠本轮"));
-    const selected = try locate(&h, "▌ 第二问");
-    try press(&h, .{ .codepoint = vaxis.Key.enter });
-    try h.render();
-    try std.testing.expectEqual(selected, try locate(&h, "▌ 第二问"));
-    try std.testing.expect(!try h.screenHas("第二答"));
-    try std.testing.expect(try h.screenHas("Enter 展开本轮"));
-    try std.testing.expect(try h.screenHas("最新回答"));
-    try press(&h, .{ .codepoint = vaxis.Key.escape });
-    try h.render();
-    try std.testing.expectEqual(selected, try locate(&h, "▸ 第二问"));
-    // All earlier turns are now folded by hand. The next bulk action must expand them.
-    try press(&h, toggle);
-    try h.render();
-    try std.testing.expect(try h.screenHas("第一答"));
-    try std.testing.expect(try h.screenHas("第二答"));
-    try std.testing.expect(try h.screenHas("已展开全部历史轮次"));
-    try clickAt(&h, first.col, first.row);
-    try h.render();
-    try std.testing.expect(try h.screenHas("▸ 第一问"));
-    try std.testing.expect(try h.screenHas("第二答"));
-    try press(&h, toggle);
-    try h.render();
-    try std.testing.expect(try h.screenHas("▸ 第一问"));
-    try std.testing.expect(try h.screenHas("▸ 第二问"));
-    try std.testing.expect(try h.screenHas("已折叠全部历史轮次"));
-    try std.testing.expect(try h.screenHas("最新回答"));
+    for ([_]bool{ true, false }) |focus| {
+        var h = try Harness.init(gpa, std.testing.io, 48, 32);
+        defer h.deinit();
+        h.state.focus_layout = focus;
+        h.state.theme_mode = .light;
+        try h.state.md.appendUserMessage(gpa, "开始 https://example.org/test 请检查这一段很长的提问换行之后的显示效果\n最后一行");
+        try h.state.md.feedText(gpa, "第一答\n");
+        try h.state.md.appendUserMessage(gpa, "第二问");
+        try h.state.md.feedText(gpa, "第二答\n");
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        try std.testing.expect(h.state.focus_key == null);
+        const first = try locate(&h, "开始");
+        const last = try locate(&h, "最后一行");
+        try std.testing.expect(last.row >= first.row + 2);
+        const pad: u16 = @intFromBool(focus);
+        const tokens = h.state.tokens();
+        const bg = if (focus) tokens.bg_input else tokens.cardStyle().bg;
+        for (first.row - pad..last.row + pad + 1) |row| {
+            const hit = h.state.visible_hits[row - h.state.visible_hit_top_y];
+            try std.testing.expect(hit.fold_key == null);
+            for (h.state.visible_body_x0..h.state.visible_body_x1) |x| {
+                const cell = h.vx.screen.readCell(@intCast(x), @intCast(row)).?;
+                try std.testing.expectEqual(bg, cell.style.bg);
+            }
+        }
+    }
+}
+
+test "workbench turns stay visible and prompt padding matches the text even when navigating steps" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 24, 34 }) |height| {
+        var h = try Harness.init(gpa, std.testing.io, 80, height);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.timeline_prefs = TuiAppState.focus_defaults;
+        try h.state.md.appendUserMessage(gpa, "第一问");
+        try h.state.md.feedThinking(gpa, "查看目录");
+        try h.state.md.feedText(gpa, "第一答\n");
+        try h.state.md.appendUserMessage(gpa, "第二问");
+        try h.state.md.feedText(gpa, "第二答\n");
+        try h.state.md.appendUserMessage(gpa, "最新提问");
+        try h.state.md.feedText(gpa, "最新回答\n");
+        for ([_]theme.ThemeMode{ .light, .dark }) |mode| {
+            h.state.theme_mode = mode;
+            try h.render();
+            const answer = try locate(&h, "第一答");
+            for ([_][]const u8{ "第一问", "第二问", "最新提问" }) |label| {
+                const pos = try locate(&h, label);
+                try std.testing.expect(h.state.visible_hits[pos.row - h.state.visible_hit_top_y].fold_key == null);
+                try mouseAt(&h, pos.col, pos.row, .motion);
+                try std.testing.expectEqual(.default, h.vx.screen.mouse_shape);
+                try clickAt(&h, pos.col, pos.row);
+                try h.render();
+                try std.testing.expectEqual(answer, try locate(&h, "第一答"));
+            }
+            try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+            try h.render();
+            const step = h.state.focus_key orelse return error.MissingStep;
+            try press(&h, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
+            try h.render();
+            try std.testing.expectEqual(step, h.state.focus_key.?);
+            try std.testing.expectEqual(answer, try locate(&h, "第一答"));
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try h.render();
+            try std.testing.expect(try h.screenHas("查看目录"));
+            for ([_][]const u8{ "第一问", "第二问", "最新提问" }) |label| {
+                const pos = try locate(&h, label);
+                const pad: u16 = if (height >= 28) 1 else 0;
+                for (pos.row - pad..pos.row + pad + 1) |row| {
+                    for (h.state.visible_body_x0..h.state.visible_body_x1) |x| {
+                        const cell = h.vx.screen.readCell(@intCast(x), @intCast(row)).?;
+                        try std.testing.expectEqual(h.state.tokens().bg_input, cell.style.bg);
+                    }
+                }
+            }
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try h.render();
+            try std.testing.expect(!try h.screenHas("查看目录"));
+            try std.testing.expectEqual(answer, try locate(&h, "第一答"));
+            try std.testing.expect(try h.screenHas("第二答"));
+            try std.testing.expect(try h.screenHas("最新回答"));
+        }
+    }
 }
 
 test "workbench keeps grouped actions anchored and never reintroduces a waiting row" {

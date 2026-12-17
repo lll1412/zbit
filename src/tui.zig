@@ -20,7 +20,6 @@ const render = @import("tui/render.zig");
 // ════════════════ § 1 公共 API ════════════════
 
 pub const ThemeMode = theme.ThemeMode;
-pub const TurnFoldMode = theme.TurnFoldMode;
 pub const ViewMode = theme.ViewMode;
 pub const ThemeTokens = theme.ThemeTokens;
 pub const resolveTheme = theme.resolveTheme;
@@ -325,7 +324,7 @@ pub fn runWithOptions(
 
 pub const TuiBenchMetrics = struct {
     turns: usize,
-    fold_mode: TurnFoldMode,
+    details: state_mod.GlobalDetailFold,
     samples: usize,
     visual_rows: usize,
     wall_p50_ns: u64,
@@ -349,17 +348,17 @@ pub fn benchmarkRenderFrames(
     io: std.Io,
     gpa: std.mem.Allocator,
     turns: usize,
-    fold_mode: TurnFoldMode,
+    details: state_mod.GlobalDetailFold,
     sample_iters: usize,
 ) !TuiBenchMetrics {
-    return benchmarkRenderScenario(io, gpa, turns, fold_mode, sample_iters, .legacy);
+    return benchmarkRenderScenario(io, gpa, turns, details, sample_iters, .legacy);
 }
 
 pub fn benchmarkRenderScenario(
     io: std.Io,
     gpa: std.mem.Allocator,
     turns: usize,
-    fold_mode: TurnFoldMode,
+    details: state_mod.GlobalDetailFold,
     sample_iters: usize,
     scenario: TuiBenchLayout,
 ) !TuiBenchMetrics {
@@ -367,7 +366,7 @@ pub fn benchmarkRenderScenario(
     var state = TuiAppState.init(false);
     defer state.deinit(gpa);
     state.view_mode = .compact;
-    state.turn_fold_override = fold_mode;
+    state.setGlobalDetailFold(details);
     if (scenario != .legacy) {
         state.focus_layout = true;
         state.chrome.sidebar_hidden = true;
@@ -434,7 +433,7 @@ pub fn benchmarkRenderScenario(
 
     return .{
         .turns = turns,
-        .fold_mode = fold_mode,
+        .details = details,
         .samples = samples,
         .visual_rows = state.timeline_vp.total_items,
         .wall_p50_ns = wall_p50,
@@ -505,7 +504,6 @@ pub fn benchmarkFrameScenario(
     var state = TuiAppState.init(false);
     defer state.deinit(l0);
     state.view_mode = .compact;
-    state.turn_fold_override = .auto;
     state.focus_layout = true;
     state.chrome.sidebar_hidden = true;
     state.timeline_prefs = TuiAppState.focus_defaults;
@@ -1578,7 +1576,7 @@ fn frameTickerTask(
 
 test "workbench benchmark includes per-turn metrics, settings navigation and a stable row cache" {
     for ([_]TuiBenchLayout{ .focus, .settings }) |scenario| {
-        const m = try benchmarkRenderScenario(std.testing.io, std.testing.allocator, 6, .auto, 8, scenario);
+        const m = try benchmarkRenderScenario(std.testing.io, std.testing.allocator, 6, .inherit, 8, scenario);
         try std.testing.expect(m.visual_rows > 0);
         try std.testing.expectEqual(1, m.cache_misses);
         try std.testing.expectEqual(10, m.cache_hits);
@@ -1586,7 +1584,7 @@ test "workbench benchmark includes per-turn metrics, settings navigation and a s
 }
 
 test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
-    const m = try benchmarkRenderFrames(std.testing.io, std.testing.allocator, 6, .auto, 3);
+    const m = try benchmarkRenderFrames(std.testing.io, std.testing.allocator, 6, .inherit, 3);
     try std.testing.expectEqual(@as(usize, 6), m.turns);
     try std.testing.expect(m.visual_rows > 0);
     try std.testing.expect(m.peak_frame_bytes > 0);

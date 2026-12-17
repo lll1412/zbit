@@ -10,7 +10,6 @@ const chrome_data = @import("chrome_data.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
-const TurnFoldMode = theme.TurnFoldMode;
 const ViewMode = theme.ViewMode;
 const resolveTheme = theme.resolveTheme;
 const ListViewport = theme.ListViewport;
@@ -45,7 +44,6 @@ const slashCmdHasArgPicker = comp.slashCmdHasArgPicker;
 
 pub const VisualRowKind = enum {
     blank,
-    folded_turn,
     user_padding,
     user_message,
     activity_summary,
@@ -491,7 +489,6 @@ pub const ViewPreviewSnapshot = struct {
     view_mode: ViewMode,
     global_detail_fold: GlobalDetailFold,
     details_expanded: bool,
-    turn_fold_override: ?TurnFoldMode,
     timeline_detail: theme.TimelineDetail,
     fold_overrides: std.AutoHashMapUnmanaged(u64, FoldOverride) = .empty,
 
@@ -507,7 +504,6 @@ pub const VisualRowCacheKey = struct {
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
-    effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
     path_generation: u64 = 0,
@@ -524,7 +520,6 @@ pub const VisualRowCacheKey = struct {
             a.view_mode == b.view_mode and
             a.details_expanded == b.details_expanded and
             a.global_detail_fold == b.global_detail_fold and
-            a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
             a.path_generation == b.path_generation and
@@ -543,7 +538,6 @@ pub const PrefixRowCacheKey = struct {
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
-    effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
     path_generation: u64 = 0,
@@ -560,7 +554,6 @@ pub const PrefixRowCacheKey = struct {
             a.view_mode == b.view_mode and
             a.details_expanded == b.details_expanded and
             a.global_detail_fold == b.global_detail_fold and
-            a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
             a.path_generation == b.path_generation and
@@ -1635,7 +1628,6 @@ pub const TuiAppState = struct {
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
-    turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, FoldOverride) = .empty,
     fold_override_gen: u64 = 0,
     /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
@@ -2940,10 +2932,6 @@ pub const TuiAppState = struct {
         return self.last_opened_uri_buf[0..self.last_opened_uri_len];
     }
 
-    pub fn effectiveTurnFold(self: *const TuiAppState) TurnFoldMode {
-        return self.turn_fold_override orelse if (self.view_mode == .verbose) .off else .auto;
-    }
-
     pub fn clearFoldOverrides(self: *TuiAppState) void {
         if (self.fold_overrides.count() > 0) {
             self.fold_overrides.clearRetainingCapacity();
@@ -2987,8 +2975,8 @@ pub const TuiAppState = struct {
     }
 
     fn usesTemporaryFold(self: *const TuiAppState, key: u64) bool {
-        // Activity group, thought, tool and its output. Turns and long messages
-        // have their own folding rules and are independent of Ctrl+O.
+        // Ctrl+O covers activity groups, thoughts, tools and their output.
+        // The optional long-message preview has its own limit.
         const tag = key >> 48;
         return self.focus_layout and self.global_detail_fold != .inherit and tag >= 2 and tag <= 5;
     }
@@ -3677,7 +3665,6 @@ pub const TuiAppState = struct {
                 .view_mode = self.view_mode,
                 .global_detail_fold = self.global_detail_fold,
                 .details_expanded = self.details_expanded,
-                .turn_fold_override = self.turn_fold_override,
                 .timeline_detail = self.timeline_prefs.detail,
             };
             snap.fold_overrides = self.fold_overrides.clone(alloc) catch .{};
@@ -3718,7 +3705,6 @@ pub const TuiAppState = struct {
             self.view_mode = snap.view_mode;
             self.global_detail_fold = snap.global_detail_fold;
             self.details_expanded = snap.details_expanded;
-            self.turn_fold_override = snap.turn_fold_override;
             self.timeline_prefs.detail = snap.timeline_detail;
             self.fold_overrides.deinit(alloc);
             self.fold_overrides = snap.fold_overrides;
@@ -3902,7 +3888,6 @@ pub fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
 pub fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
     state.view_mode = vm;
     state.setGlobalDetailFold(.inherit);
-    state.turn_fold_override = null;
     state.clearFoldOverrides();
     state.timeline_prefs.detail = theme.TimelineDetail.fromViewMode(vm);
     state.bumpTimelinePrefs();
@@ -3977,7 +3962,6 @@ pub const discoverable = [_]Discovery{
     .{ .name = "preview-image", .en = "Preview a local image", .zh = "预览本地图片", .shortcut = "Alt+I", .key = .{ .codepoint = 'i', .mods = .{ .alt = true } } },
     .{ .name = "editor", .en = "Edit draft in external editor", .zh = "用外部编辑器修改草稿", .shortcut = "Ctrl+G", .key = .{ .codepoint = 'g', .mods = .{ .ctrl = true } } },
     .{ .name = "sidebar", .en = "Toggle sidebar (120+ columns)", .zh = "切换侧栏（至少 120 列）", .shortcut = "Ctrl+B", .key = .{ .codepoint = 'b', .mods = .{ .ctrl = true } }, .aliases = "侧边栏" },
-    .{ .name = "turn-fold", .en = "Fold or unfold all earlier turns", .zh = "折叠或展开全部历史轮次", .shortcut = "Ctrl+T", .key = .{ .codepoint = 't', .mods = .{ .ctrl = true } } },
     .{ .name = "details", .en = "Expand, collapse or restore steps", .zh = "展开、收起或还原操作步骤", .shortcut = "Ctrl+O", .key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } } },
     .{ .name = "retry", .en = "Recall a failed request", .zh = "取回失败请求并编辑", .shortcut = "Ctrl+R", .key = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } },
     .{ .name = "undo-queue", .en = "Undo queue removal", .zh = "撤销移除待发消息", .shortcut = "Ctrl+Z", .key = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } },

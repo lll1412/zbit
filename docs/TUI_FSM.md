@@ -40,7 +40,7 @@ edges first so exported replay paths are reproducible on a live PTY.
 | subagents & WAL | `child`, `subag`, `ucall`, `rpres` | `child_view.active`, `subagents`, `unknown_calls`, `reconcile_review.presented` |
 | misc | `block`, `stash`, `esc_armed`, `cc_armed`, `prov`, `typed`, `aws`, `ktyped`, `aprefill`, `mode`, `psel`, `mswitch`, `sel`, `row`, `qsel`, `asel`, `apseen`, `subnote`, `otyped`, `ows`, `pnl`, `fromset`, `preset`, `origin`, `orig_s1`, `direct`, `rv_under`, `diff`, `retry`, `attach`, `aprev`, `hist`, `browsing` | `focus_key`, `stash`, `esc_count`, `ctrl_c_armed`, `switching_model`, `command_origin`, … |
 
-`View` (sidebar visibility, window size class, details fold, turn fold) is a separate small machine: it only
+`View` (sidebar visibility, window size class, step detail visibility) is a separate small machine: it only
 sees an event when the interaction machine lets it through (`Succ.view`), which mirrors where `Ctrl+B/O/T` sit in
 the real priority chain. Window events always reach it.
 
@@ -72,7 +72,7 @@ Enumerating the full product (> 10⁹ states) is infeasible, so each run fixes t
 
 Slices are justified by the *freeze lemma* test: while an overlay or modal base is active, no key event may touch
 composer, queue, focus or stash (it fails the build on any leak). 13.3 M transitions are evaluated per run
-(5.70 M handled, 7.61 M explicit ignores across 152,753 slice states).
+(5.69 M handled, 7.62 M explicit ignores across 152,753 slice states).
 
 1. **All states reachable**: every value of `Base` (33), `Overlay` (8), `IQueue` (3), `Phase` (4), `Composer` (8), `QFocus` (3), `QAct` (3) is reached and every event is handled (non-ignored) in at least one state.
 2. **Every event is explicitly handled in every state**: `step` is total, never empty, and an *ignore* leaves the state unchanged (apart from disarming the Ctrl+C / Esc prefixes). Counts are printed by the test.
@@ -80,7 +80,7 @@ composer, queue, focus or stash (it fails the build on any leak). 13.3 M transit
 4. **Modal mutual exclusion**: only one layer reacts to a key (overlay > agents > rewind > review > setup > reconcile > panel > child_view > main); everything below it is frozen.
 5. **Cancel always ends idle**: from every running state at most 5 Ctrl+C presses (Esc first when an image preview swallows Ctrl+C) reach `interrupting`; from `interrupting` the backend's `done` (ok or error) or a disconnect lands in `idle` with no interaction overlay.
 6. **Resize never changes logical state**: all three resize events are identity on the interaction machine and only change `View.size`.
-7. **View independence**: all 54 view states are reachable in both layouts; non-view events never change the view.
+7. **View independence**: all 18 view states are reachable in both layouts; non-view events never change the view.
 
 ## Interaction metrics: shortest key path per task
 

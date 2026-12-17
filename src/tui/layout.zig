@@ -1321,45 +1321,11 @@ const TurnSlice = struct {
 const LayoutRange = struct {
     start_li: usize,
     stop_li: usize,
-    /// Emit the turn separator, `turn_meta_slot` and the folded summary (first range of the turn only).
+    /// Emit the turn separator and `turn_meta_slot` (first range of the turn only).
     header: bool = true,
     /// Kind of the row preceding this range when `visual_rows` starts empty.
     prev_vkind: ?VisualRowKind = null,
 };
-
-fn historyFolded(state: *const TuiAppState, turn_num: usize, total: usize, key: u64) bool {
-    return state.foldOverride(key) orelse switch (state.effectiveTurnFold()) {
-        .off => false,
-        .auto => turn_num + Layout.auto_fold_keep_recent_turns <= total,
-        .all => true,
-    };
-}
-
-fn turnIsFolded(state: *const TuiAppState, t: TurnSlice, total_turns: usize) bool {
-    // The live turn stays readable even after a rewind reuses a previously folded ID.
-    if (t.turn_num == 0 or t.turn_num >= total_turns) return false;
-    return historyFolded(state, t.turn_num, total_turns, makeFoldKey(1, @intCast(t.turn_id)));
-}
-
-/// Toggle history in the active transcript (state borrowed_in_cb). The result
-/// is the new policy, or null when there is no earlier turn to change.
-pub fn toggleHistory(state: *TuiAppState) ?theme.TurnFoldMode {
-    const md = if (state.child_view.active) &state.child_view.md else &state.md;
-    const total = md.turn_starts.items.len;
-    if (total < 2) return null;
-    // Check actual visibility before clearing each manual choice. Steps,
-    // long messages and tool outputs all retain their own expansion state.
-    var collapse = false;
-    var cleared = false;
-    for (0..total - 1) |i| {
-        const key = makeFoldKey(1, @intCast(md.turnIdAt(i)));
-        if (!collapse and !historyFolded(state, i + 1, total, key)) collapse = true;
-        if (state.fold_overrides.remove(key)) cleared = true;
-    }
-    if (cleared) state.fold_override_gen +%= 1;
-    state.turn_fold_override = if (collapse) .all else .off;
-    return state.turn_fold_override;
-}
 
 /// `session_id` is borrowed_in_cb for hashing only; nothing is retained.
 pub fn subagentFoldKey(session_id: []const u8) u64 {
@@ -1574,8 +1540,7 @@ fn appendTurnRows(
     range: LayoutRange,
 ) !void {
     const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
-    const turn_fk = makeFoldKey(1, @as(usize, @intCast(shown_turn)));
-    // The header (turn separator, meta, fold summary) is emitted once, with the turn's first range.
+    // The header (turn separator and metadata) is emitted once, with the turn's first range.
     if (range.header) {
         if (state.focus_layout and t.turn_num > 1) {
             try visual_rows.appendNTimes(ca, .{ .vkind = .blank, .turn_num = t.turn_num }, Layout.turn_gap_rows);
@@ -1583,7 +1548,6 @@ fn appendTurnRows(
         if (row_cache.roomy and t.turn_num > 0) {
             try visual_rows.append(ca, .{ .vkind = .user_padding, .turn_num = t.turn_num });
         }
-        const is_folded: bool = turnIsFolded(state, t, total_turns);
         const snip_owned = if (t.prompt_snippet.len > 0) try ca.dupe(u8, t.prompt_snippet) else "";
         turn_meta_slot.* = .{
             .first_row = row_base_offset + visual_rows.items.len,
@@ -1591,54 +1555,6 @@ fn appendTurnRows(
             .turn_id = shown_turn,
             .prompt_snippet = snip_owned,
         };
-
-        if (is_folded) {
-            var tool_count: usize = 0;
-            var reply_lines: usize = 0;
-            for (lines_slice[t.user_end_li..t.end_li]) |rln| {
-                switch (rln.kind) {
-                    .tool_running, .tool_ok, .tool_err => tool_count += 1,
-                    .paragraph => if (rln.text.len > 0) {
-                        reply_lines += 1;
-                    },
-                    else => reply_lines += 1,
-                }
-            }
-            const prompt = if (snip_owned.len > 0) snip_owned else state.language().text("(prompt)", "（提问）");
-            const summary = if (state.focus_layout) blk: {
-                const lang = state.language();
-                var tbuf: [48]u8 = undefined;
-                const tools = if (tool_count > 0)
-                    (std.fmt.bufPrint(&tbuf, " · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) catch try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }))
-                else
-                    "";
-                var dbuf: [96]u8 = undefined;
-                const detail = std.fmt.bufPrint(&dbuf, " · {d} {s}{s}", .{ reply_lines, lang.text("lines", "行"), tools }) catch "";
-                const detail_w = utf8DisplayWidth(detail);
-                const show_detail = body_text_w >= detail_w + 18;
-                const suffix = if (show_detail) detail else "";
-                const short = try truncateUtf8ToWidth(ca, prompt, if (show_detail) body_text_w - detail_w else body_text_w);
-                break :blk try ca.print("▸ {s}{s}", .{ short, suffix });
-            } else blk: {
-                const short = try truncateUtf8ToWidth(ca, prompt, @max(@as(usize, 10), body_text_w -| 36));
-                break :blk if (tool_count > 0)
-                    try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools)", .{ shown_turn, short, reply_lines, tool_count })
-                else
-                    try ca.print("▸ Turn {d}: {s} ({d} lines)", .{ shown_turn, short, reply_lines });
-            };
-            try visual_rows.append(ca, .{
-                .vkind = .folded_turn,
-                .turn_num = t.turn_num,
-                .turn_id = shown_turn,
-                .fold_key = turn_fk,
-                .fold_is_folded = true,
-                .text = summary,
-                .source_id = turn_fk,
-                .source_offset = 0,
-            });
-            if (row_cache.roomy) try visual_rows.append(ca, .{ .vkind = .user_padding, .turn_num = t.turn_num });
-            return;
-        }
     }
 
     var li: usize = range.start_li;
@@ -2018,8 +1934,6 @@ fn appendTurnRows(
                             .vkind = .user_message,
                             .turn_num = t.turn_num,
                             .turn_id = shown_turn,
-                            .fold_key = if (t.turn_num > 0 and t.turn_num < total_turns and u_li == t.start_li and ci == 0) turn_fk else null,
-                            .fold_is_folded = false,
                             .prefix = if (is_first and ci == 0) "> " else "  ",
                             .text = chunk,
                             .links = proj.links,
@@ -2345,7 +2259,7 @@ fn findStableBoundary(md: *const md_mod.MarkdownStreamState, lines: []const Rend
 }
 
 /// Extends (or restarts) `row_cache.stable_*` so it covers every finished segment of the active turn `t`.
-/// Leaves `stable_valid` false when nothing is stable yet, the turn is folded, or the turn has no number.
+/// Leaves `stable_valid` false when nothing is stable yet or the turn has no number.
 fn advanceStableRows(
     l0: std.mem.Allocator,
     state: *TuiAppState,
@@ -2366,7 +2280,7 @@ fn advanceStableRows(
     prefix_len: usize,
 ) !void {
     const min_stable_turn_lines: usize = 16;
-    if (t.turn_num == 0 or turnIsFolded(state, t, total_turns) or (t.end_li -| t.start_li) < min_stable_turn_lines) {
+    if (t.turn_num == 0 or (t.end_li -| t.start_li) < min_stable_turn_lines) {
         if (rc.stable_valid) {
             rc.stable_valid = false;
             if (rc.stable_arena) |*sar| _ = sar.reset(.{ .retain_with_limit = 128 * 1024 });
@@ -2385,7 +2299,6 @@ fn advanceStableRows(
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
             .global_detail_fold = state.global_detail_fold,
-            .effective_turn_fold = state.effectiveTurnFold(),
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
@@ -2508,7 +2421,6 @@ pub fn rebuildVisualRowCacheFor(
     const total_turns = turn_starts.len;
     const num_slices: usize = (if (has_pre_turn) @as(usize, 1) else 0) + total_turns;
 
-    const eff_fold = state.effectiveTurnFold();
     var dummy_consumed = false;
     if (num_slices > 1) {
         const last_t = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, num_slices - 1);
@@ -2521,7 +2433,6 @@ pub fn rebuildVisualRowCacheFor(
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
             .global_detail_fold = state.global_detail_fold,
-            .effective_turn_fold = eff_fold,
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
@@ -2542,7 +2453,6 @@ pub fn rebuildVisualRowCacheFor(
                 pkey.view_mode == prev_pk.view_mode and
                 pkey.details_expanded == prev_pk.details_expanded and
                 pkey.global_detail_fold == prev_pk.global_detail_fold and
-                pkey.effective_turn_fold == prev_pk.effective_turn_fold and
                 pkey.fold_override_gen == prev_pk.fold_override_gen and
                 pkey.timeline_prefs_gen == prev_pk.timeline_prefs_gen and
                 pkey.path_generation == prev_pk.path_generation and
@@ -2551,23 +2461,9 @@ pub fn rebuildVisualRowCacheFor(
                 md.prefix_generation == prev_pk.prefix_generation +% @as(u64, @intCast(turn_delta)) and
                 prev_pa_cap <= 8 * 1024 * 1024;
 
-            var kept_row_count: usize = 0;
-            var first_dirty_turn: usize = 0;
-            if (can_extend_raw) {
-                first_dirty_turn = if (eff_fold == .auto)
-                    (prev_pk.total_turns + 1) -| Layout.auto_fold_keep_recent_turns
-                else
-                    prev_pk.total_turns;
-                if (first_dirty_turn >= prev_pk.total_turns) {
-                    kept_row_count = row_cache.prefix_rows.len;
-                } else if (first_dirty_turn > 0 and first_dirty_turn < row_cache.prefix_turn_meta.len and
-                    row_cache.prefix_turn_meta[first_dirty_turn].has_rows)
-                {
-                    // first_row points at the text. The rebuilt turn owns both the gap and the top padding.
-                    const gap: usize = if (state.focus_layout and first_dirty_turn > 1) Layout.turn_gap_rows else 0;
-                    kept_row_count = row_cache.prefix_turn_meta[first_dirty_turn].first_row -| gap -| @intFromBool(row_cache.roomy);
-                }
-            }
+            // Closed turns retain their layout as newer turns arrive.
+            const kept_row_count = if (can_extend_raw) row_cache.prefix_rows.len else 0;
+            const first_dirty_turn = if (can_extend_raw) prev_pk.total_turns else 0;
 
             if (row_cache.prefix_arena == null) {
                 row_cache.prefix_arena = std.heap.ArenaAllocator.init(l0);
@@ -2589,12 +2485,8 @@ pub fn rebuildVisualRowCacheFor(
                     const pt = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, est_i);
                     if (kept_row_count > 0 and pt.turn_num < first_dirty_turn) continue;
                     if (pt.turn_num >= p_meta.len) continue;
-                    if (turnIsFolded(state, pt, total_turns)) {
-                        est_p_rows += 2;
-                    } else {
-                        const tl = pt.end_li -| pt.start_li;
-                        est_p_rows += tl + tl / 4 + 4;
-                    }
+                    const tl = pt.end_li -| pt.start_li;
+                    est_p_rows += tl + tl / 4 + 4;
                 }
                 if (est_p_rows > 0) try p_rows.ensureTotalCapacityPrecise(pa, est_p_rows);
                 if (total_turns > 0) try p_focus.ensureTotalCapacityPrecise(pa, total_turns + 4);
@@ -3492,7 +3384,6 @@ const StableFixture = struct {
             .card_w = card_w,
             .body_text_w = body_w,
             .view_mode = self.st.view_mode,
-            .effective_turn_fold = self.st.effectiveTurnFold(),
             .is_running = self.st.is_running,
             .valid = true,
         };
@@ -3649,7 +3540,7 @@ test "layout: closed-prefix cache survives fold toggles, width changes and rewin
     try ref.rebuild(true);
     try expectSameCaches(&inc.st.row_cache, &ref.st.row_cache, "after tool end");
 
-    // Folding the turn through an override bumps the fold generation and must not leave stale rows.
+    // Toggling a detail override bumps the fold generation and must not leave stale rows.
     inc.st.fold_override_gen +%= 1;
     inc.st.timeline_prefs_gen +%= 1;
     try inc.rebuild(false);
@@ -3745,7 +3636,6 @@ test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and 
             .card_w = card_w,
             .body_text_w = card_w - 2,
             .view_mode = narrow.view_mode,
-            .effective_turn_fold = narrow.effectiveTurnFold(),
             .valid = true,
         };
         try rebuildVisualRowCache(gpa, &narrow, nkey, card_w - 2, card_w);

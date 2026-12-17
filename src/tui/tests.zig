@@ -45,7 +45,6 @@ fn readTestNonBlock(fd: std.posix.fd_t, buf: []u8) []const u8 {
 }
 
 const ThemeMode = theme.ThemeMode;
-const TurnFoldMode = theme.TurnFoldMode;
 const ViewMode = theme.ViewMode;
 const ThemeTokens = theme.ThemeTokens;
 const resolveTheme = theme.resolveTheme;
@@ -1020,7 +1019,6 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     h.state.md.clock_override_ms = 1000;
 
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
-    try std.testing.expectEqual(TurnFoldMode.auto, h.state.effectiveTurnFold());
     try h.state.md.appendUserMessage(gpa, "inspect tool");
     try h.state.md.feedThinking(gpa, "secret thought 1\nsecret thought 2\n");
     h.state.md.clock_override_ms = 2400;
@@ -1077,76 +1075,33 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Used 2 Thought, Shell")) != null);
 }
 
-test "renderFrame: Ctrl+T toggles all earlier turns from the initial automatic view" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var h = try TestRenderHarness.init(gpa, io, 80, 30);
-    defer h.deinit();
-
-    try std.testing.expectEqual(TurnFoldMode.auto, h.state.effectiveTurnFold());
-    try h.state.md.appendUserMessage(gpa, "Turn one prompt");
-    try h.state.md.feedText(gpa, "Reply 1A\nReply 1B\n");
-    try h.state.md.appendUserMessage(gpa, "Turn two prompt");
-    try h.state.md.feedText(gpa, "Reply 2A\n");
-    try h.state.md.appendUserMessage(gpa, "Turn three prompt");
-    try h.state.md.feedText(gpa, "Reply 3A\n");
-
-    // 1. auto: Turn 1 folded, Turns 2 & 3 expanded
-    try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1: Turn one prompt")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Reply 1A"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn two prompt")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 2A")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn three prompt")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 3A")) != null);
-
-    // 2. Ctrl+T -> all: Turns 1 & 2 folded, only Turn 3 expanded
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(TurnFoldMode.all, h.state.effectiveTurnFold());
-    try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1: Turn one prompt")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 2: Turn two prompt")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Reply 2A"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn three prompt")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 3A")) != null);
-
-    // 3. Ctrl+T -> off: all 3 turns expanded
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(TurnFoldMode.off, h.state.effectiveTurnFold());
-    try h.render();
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1:"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 1A")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 2A")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 3A")) != null);
-}
-
-test "Ctrl+T respects real turn IDs, ignores stale folds on the newest reply and leaves details intact" {
+test "Ctrl+T leaves all turns visible during streaming and after completion with gapped IDs" {
     const gpa = std.testing.allocator;
     var h = try TestRenderHarness.init(gpa, std.testing.io, 96, 30);
     defer h.deinit();
     try h.state.md.appendUserMessage(gpa, "Earlier");
     try h.state.md.feedText(gpa, "First answer\n");
+    try h.state.md.appendUserMessage(gpa, "Next");
+    try h.state.md.feedText(gpa, "Second answer\n");
     try h.state.md.appendUserMessage(gpa, "Latest");
     h.state.md.turn_ids.items[0] = 5;
     h.state.md.turn_ids.items[1] = 9;
+    h.state.md.turn_ids.items[2] = 12;
     h.state.is_running = true;
     try h.state.md.feedText(gpa, "Latest answer");
-    const latest = makeFoldKey(1, 9);
-    try h.state.toggleFoldOverride(gpa, latest, false);
-    try h.state.toggleFoldOverride(gpa, makeFoldKey(1, 5), false);
-    const detail = makeFoldKey(5, 5);
-    try h.state.toggleFoldOverride(gpa, detail, true);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 5:")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Latest answer")) != null);
-    for (h.state.visible_hits[0..h.state.visible_hit_rows]) |hit| try std.testing.expect(hit.fold_key != latest);
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
-    try h.state.md.feedText(gpa, " complete\n");
-    h.state.is_running = false;
-    try h.render();
-    try std.testing.expectEqual(TurnFoldMode.off, h.state.effectiveTurnFold());
-    try std.testing.expectEqual(false, h.state.foldOverride(detail).?);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "First answer")) != null);
+    for ([_]bool{ true, false }) |running| {
+        if (!running) {
+            try h.state.md.feedText(gpa, " complete\n");
+            h.state.is_running = false;
+        }
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
+        try h.render();
+        for ([_][]const u8{ "First answer", "Second answer", "Latest answer" }) |answer| {
+            try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, answer)) != null);
+        }
+        for (h.state.visible_hits[0..h.state.visible_hit_rows]) |hit| try std.testing.expect(hit.fold_key == null);
+    }
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Latest answer complete")) != null);
 }
 
@@ -1156,7 +1111,6 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     var h = try TestRenderHarness.init(gpa, io, 80, 20);
     defer h.deinit();
 
-    h.state.turn_fold_override = .off;
     try h.state.md.appendUserMessage(gpa, "First prompt alpha");
     for (1..26) |idx| {
         var line_buf: [32]u8 = undefined;
@@ -1189,7 +1143,7 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     try h.render();
     const sticky1 = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky1);
-    try std.testing.expect(std.mem.indexOf(u8, sticky1, "▎ ▸ First prompt alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sticky1, "▎ First prompt alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky1, "Turn #1") != null);
 
     // 3. Scrolled into Turn 2 -> sticky switches to Turn #2 at row 1
@@ -1197,7 +1151,7 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     try h.render();
     const sticky2 = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky2);
-    try std.testing.expect(std.mem.indexOf(u8, sticky2, "▎ ▸ Second prompt beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sticky2, "▎ Second prompt beta") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky2, "Turn #2") != null);
 
     // 4. Auto-scroll to bottom: sticky Turn #2 shown at row 1 AND FINAL_LINE_END is unclipped
@@ -1321,7 +1275,6 @@ test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tie
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
     try std.testing.expectEqual(ViewMode.verbose, h.state.view_mode);
-    try std.testing.expectEqual(TurnFoldMode.off, h.state.effectiveTurnFold());
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "verbose (")) != null);
 
@@ -1365,7 +1318,6 @@ test "applyConfigPayload hydrates source, locked, tui.view, normalized permissio
 
     try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
     try std.testing.expectEqual(ViewMode.verbose, state.view_mode);
-    try std.testing.expectEqual(TurnFoldMode.off, state.effectiveTurnFold());
     try std.testing.expectEqualStrings("global", state.panel.field(.theme).source);
     try std.testing.expectEqualStrings("project", state.panel.field(.view).source);
     try std.testing.expect(state.panel.field(.view).locked);
@@ -1530,7 +1482,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try std.testing.expect(!h_nc.state.shimmer_active.load(.acquire));
 }
 
-test "VisualRowCache hits on scroll/phase updates and invalidates on empty-output tool_end, Ctrl+T, resize, and reset" {
+test "VisualRowCache hits on scroll, phase updates and Ctrl+T and invalidates on empty-output tool_end, resize, and reset" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -1555,31 +1507,31 @@ test "VisualRowCache hits on scroll/phase updates and invalidates on empty-outpu
     try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "• read")) != null);
 
-    // Ctrl+T invalidates cache
+    // An unbound key must not rebuild the row cache
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
     try h.render();
-    try std.testing.expectEqual(@as(usize, 3), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
 
     // Width resize invalidates cache
     try h.vx.resize(gpa, &h.out.writer, .{ .rows = 24, .cols = 64, .x_pixel = 0, .y_pixel = 0 });
     try h.render();
-    try std.testing.expectEqual(@as(usize, 4), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 3), h.state.row_cache.misses);
 
     // /new reset invalidates cache cleanly
     h.state.md.reset(gpa);
     try h.render();
-    try std.testing.expectEqual(@as(usize, 5), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 4), h.state.row_cache.misses);
     try std.testing.expectEqual(@as(usize, 0), h.state.row_cache.rows.len);
 }
 
-test "mouse click-to-fold toggles local activity and turn folding symmetrically and sets hover pointer shape" {
+test "mouse click-to-fold only toggles activity details and sets hover pointer shape" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 90, 28);
     defer h.deinit();
     h.state.md.clock_override_ms = 500;
 
-    try h.state.md.appendUserMessage(gpa, "foldable turn prompt");
+    try h.state.md.appendUserMessage(gpa, "historical prompt");
     try h.state.md.feedThinking(gpa, "inner thought body\n");
     try h.state.md.appendToolStartWithTarget(gpa, "", "read", "src/tui.zig");
     try h.state.md.appendToolEndWithTarget(gpa, "", "read", "src/tui.zig", false, "line one content");
@@ -1725,10 +1677,10 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Used 2 Thought, Read")) != null);
 
-    // 4. A prompt is foldable once another turn has started.
+    // 4. A prompt stays passive when another turn starts.
     try h.state.md.appendUserMessage(gpa, "newest turn");
     try h.render();
-    const user_row = (try findRowContaining(gpa, &h.vx.screen, "foldable turn prompt")).?;
+    const user_row = (try findRowContaining(gpa, &h.vx.screen, "historical prompt")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(user_row),
@@ -1744,8 +1696,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .type = .release,
     });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1: foldable turn prompt")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Turn reply line"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn reply line")) != null);
 }
 
 test "auto-link detects URLs and existing workspace files/dirs with OSC 8 and Ctrl+click open" {
@@ -3822,10 +3773,12 @@ test "Warm Obsidian transcript: user Turn #N badge, state-tinted tool cards, sem
     );
     try h.render();
 
-    // 1. Turn #2 user bubble has right-aligned Turn #2 badge in bg_card_header
+    // 1. The right-aligned badge uses accent text on the same background as the prompt.
     const u2_row = (try findRowContaining(gpa, &h.vx.screen, "turn two prompt")).?;
     const badge_cell = (try findCellAtText(gpa, &h.vx.screen, u2_row, "Turn #2")).?;
-    try std.testing.expectEqual(tokens.bg_card_header, badge_cell.style.bg);
+    const prompt_cell = (try findCellAtText(gpa, &h.vx.screen, u2_row, "turn two prompt")).?;
+    try std.testing.expectEqual(tokens.bg_card, prompt_cell.style.bg);
+    try std.testing.expectEqual(prompt_cell.style.bg, badge_cell.style.bg);
     try std.testing.expectEqual(tokens.accent, badge_cell.style.fg);
 
     // 2. Flat running tool row visible directly, zero Activity prefix and zero loud [Ctrl+O] pill
@@ -5091,7 +5044,6 @@ test "P1-01: PathExistsCache + path_generation invalidation re-links Turn 1 pref
     defer h.deinit();
     h.state.io_opt = io;
     h.state.setWorkspaceAbs(ws_abs);
-    h.state.turn_fold_override = .off;
 
     // Turn 1 mentions a file that does not exist yet
     try h.state.md.appendUserMessage(gpa, "check file");
@@ -5338,7 +5290,6 @@ test "P1-07: ScrollAnchor keeps reading position anchored across fold toggle abo
     h.state.timeline_prefs.detail.tools.placement = .separate;
     h.state.timeline_prefs.detail.tools.details = .collapsed;
     h.state.bumpTimelinePrefs();
-    h.state.turn_fold_override = .off;
 
     // Turn 1: collapsible tool block above the anchor
     try h.state.md.appendUserMessage(gpa, "turn 1");
@@ -5922,7 +5873,7 @@ test "P2: 36/60/80-col code line completeness, >128 token .plain tail, Markdown 
     }
 }
 
-test "PR4: authoritative turn_id badges, sticky header, folded turns, and live turn reconciliation with branch gaps" {
+test "PR4: authoritative turn_id badges, sticky header, and live turn reconciliation with branch gaps" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -5954,7 +5905,6 @@ test "PR4: authoritative turn_id badges, sticky header, folded turns, and live t
     try std.testing.expectEqual(@as(usize, 4), h.state.md.turn_starts.items.len);
     try std.testing.expectEqualSlices(u64, &.{ 1, 2, 5, 6 }, h.state.md.turn_ids.items);
 
-    h.state.turn_fold_override = .off;
     h.state.auto_scroll = false;
     h.state.timeline_vp.scroll_offset = 0;
     try h.render();
@@ -5981,15 +5931,7 @@ test "PR4: authoritative turn_id badges, sticky header, folded turns, and live t
     try std.testing.expect(std.mem.indexOf(u8, sticky_row, "Turn #5") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky_row, "Turn #3") == null);
 
-    // Fold all earlier turns -> folded summary row displays "▸ Turn 5:" (not "▸ Turn 3:")
-    h.state.turn_fold_override = .all;
-    h.state.timeline_vp.scroll_offset = 0;
-    try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 5:")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 3:")) == null);
-
     // Next live prompt starts as Turn #7, and authoritative done.turn_id=9 reconciles badge to Turn #9
-    h.state.turn_fold_override = .off;
     try sendPromptRpc(gpa, &h.client, "live follow up", &h.state);
     try std.testing.expectEqual(@as(u64, 7), h.state.md.turn_ids.items[h.state.md.turn_ids.items.len - 1]);
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"turn_id\":9,\"ok\":true}}");
@@ -6010,7 +5952,6 @@ test "PR4: authoritative turn_id badges, sticky header, folded turns, and live t
     defer parsed_tail.deinit();
     try applySessionResumePayload(gpa, &h.state, &h.client, parsed_tail.value.object);
     try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, h.state.md.turn_ids.items);
-    h.state.turn_fold_override = .off;
     h.state.auto_scroll = false;
     h.state.timeline_vp.scroll_offset = 0;
     try h.render();
@@ -6334,13 +6275,12 @@ test "PR5: welcome limited session/list, /resume pagination+dedup+query, indepen
         h.state.clearComposerDraft(gpa);
 
         // Render initial short tail page (< viewport): top banner indicates older messages available
-        h.state.turn_fold_override = .off;
         try h.render();
         try std.testing.expect(h.state.timeline_vp.total_items <= h.state.last_body_rows);
         try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Scroll up to load older messages (4 earlier)")) != null);
 
-        // Record fold override on Turn #5 and a preference & queued item before loading older page
-        const t5_fk = makeFoldKey(1, 5);
+        // Record detail override on Turn #5 and a preference & queued item before loading older page
+        const t5_fk = makeFoldKey(5, 5);
         try h.state.fold_overrides.put(gpa, t5_fk, .{ .base = false });
         h.state.timeline_prefs.changed_files = false;
         try h.state.queue.enqueueWithEpoch(gpa, "queued follow-up", .follow_up, h.state.session_epoch);

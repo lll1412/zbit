@@ -56,19 +56,6 @@ pub const ThemeMode = enum {
     }
 };
 
-pub const TurnFoldMode = enum {
-    auto,
-    all,
-    off,
-
-    pub fn fromStr(s: []const u8) ?TurnFoldMode {
-        if (std.mem.eql(u8, s, "auto")) return .auto;
-        if (std.mem.eql(u8, s, "all")) return .all;
-        if (std.mem.eql(u8, s, "off")) return .off;
-        return null;
-    }
-};
-
 pub const ViewMode = enum {
     compact,
     normal,
@@ -1240,7 +1227,6 @@ pub const Layout = struct {
     pub const timeline_width_comfortable: u16 = 104;
     pub const normal_tool_preview_lines: usize = 3;
     pub const tool_output_cap_lines: usize = 10;
-    pub const auto_fold_keep_recent_turns: usize = 2;
     pub const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
     pub const composer_margin_x: u16 = 2;
     pub const min_margin_width: u16 = 10;

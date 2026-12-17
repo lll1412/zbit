@@ -1632,27 +1632,6 @@ fn handleKeyPressInner(
         return;
     }
 
-    if (key.matches('t', .{ .ctrl = true })) {
-        if (state.focus_key != null) leaveInspection(state);
-        const lang = state.language();
-        const mode = layout_mod.toggleHistory(state) orelse {
-            state.setFeedback(.transient, lang.text("No earlier turns", "暂无历史轮次"));
-            return;
-        };
-        const result = if (mode == .all)
-            lang.text("Collapsed all earlier turns", "已折叠全部历史轮次")
-        else
-            lang.text("Expanded all earlier turns", "已展开全部历史轮次");
-        const hint = lang.text(" · Alt+↑↓ select a prompt", " · Alt+↑↓ 选中提问");
-        var buf: [96]u8 = undefined;
-        const message = if (state.focus_layout and vx.screen.width >= 64)
-            std.fmt.bufPrint(&buf, "{s}{s}", .{ result, hint }) catch result
-        else
-            result;
-        state.setFeedback(.transient, message);
-        return;
-    }
-
     // Ctrl+Y: OSC 52 copy latest assistant reply
     if (key.matches('y', .{ .ctrl = true })) {
         if (try collectLatestAssistantReplyAlloc(l0, &state.md)) |copied_txt| {
