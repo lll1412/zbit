@@ -60,6 +60,7 @@ const sendTurnInjectRpc = rpc.sendTurnInjectRpc;
 const sendOutcomeReconcileRpc = rpc.sendOutcomeReconcileRpc;
 const sendConfigSetRpc = rpc.sendConfigSetRpc;
 const sendModelSelectRpc = rpc.sendModelSelectRpc;
+const sendEffortSelectRpc = rpc.sendEffortSelectRpc;
 const sendApprovalResolveRpc = rpc.sendApprovalResolveRpc;
 const sendQuestionRespondRpc = rpc.sendQuestionRespondRpc;
 const sendJobsListRpc = rpc.sendJobsListRpc;
@@ -635,7 +636,7 @@ fn handleConnectionKey(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         },
         .manual => if (enter) {
             const model = std.mem.trim(u8, form.query.items, " \t\r\n");
-            if (model.len == 0 or model.len > state.active_model_buf.len) {
+            if (model.len == 0 or model.len > 128) {
                 form.problem = .model;
                 return;
             }
@@ -1680,7 +1681,7 @@ fn handleKeyPressInner(
         const effort_field = state.panel.fieldPtr(.effort);
         effort_field.selected_opt = (effort_field.selected_opt + 1) % effort_field.options.len;
         if (state.focus_layout) state.setFeedback(.routine, "") else state.setNotice(effort_field.value());
-        try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), effort_field.value());
+        try sendEffortSelectRpc(l0, client, state, effort_field.value());
         return;
     }
 
@@ -3350,6 +3351,7 @@ pub fn executeSlashCommand(
                     state.syncSelectionToActiveProvider();
                 }
                 state.setActiveModelBuf(target_model);
+                state.setActiveModelSpecBuf(target_model);
                 state.syncSelectionToActiveModel();
                 try sendModelSelectRpc(l0, client, state, target_prov, target_model, null);
                 state.setNotice("model selected");
@@ -3367,7 +3369,7 @@ pub fn executeSlashCommand(
                 } else {
                     state.savePrevModelForRollback();
                     state.setEffortIdxByStr(norm_eff);
-                    try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
+                    try sendEffortSelectRpc(l0, client, state, state.activeEffortStr());
                     state.setNotice(state.activeEffortStr());
                 }
             } else {
@@ -3562,64 +3564,15 @@ pub fn executeSlashCommand(
             }
         },
         .new => {
+            if (state.switching_session or state.req_session_new != null) {
+                state.setNotice("session switch already in progress");
+                return;
+            }
             if (state.is_running) {
                 rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {};
             }
             state.revertAllPreviews(l0);
-            state.session_epoch +%= 1;
             state.switching_session = true;
-            state.active_turn_epoch = null;
-            state.clearPendingTurnPrompt(l0);
-            state.clearPendingSteerPrompt(l0);
-            state.req_turn_inject = null;
-            state.turn_interrupt_requested = false;
-            state.queue_auto_paused = false;
-            state.clearDraftMemory(l0);
-            state.queue.clear(l0);
-            state.is_running = false;
-            state.req_turn_send = null;
-            state.turn_start_ms = 0;
-            state.shimmer_active.store(false, .release);
-            state.pacer.clearRetainingCapacity();
-            state.ticker_active.store(false, .release);
-            state.md.reset(l0);
-            state.clearHistory(l0);
-            state.chrome.clearTodos(l0);
-            state.chrome.clearModifiedFiles(l0);
-            state.setGlobalDetailFold(.inherit);
-            state.clearFoldOverrides();
-            state.focus_key = null;
-            state.scroll_anchor = null;
-            state.clearRewindTurns(l0);
-            state.clearUnknownCalls(l0);
-            state.ctx_telemetry = .{};
-            state.branch_generation = 0;
-            state.rewind_vp = .{};
-            state.rewind_panel_open = false;
-            state.rewind_step = .pick_turn;
-            state.rewind_restore_files = false;
-            state.pending_approval = null;
-            state.presented_approval_id = null;
-            state.approval_preview.clear();
-            state.invalidatePathCache();
-            if (state.pending_question) |*pq| {
-                pq.deinit(l0);
-                state.pending_question = null;
-            }
-            state.prompt_tokens = 0;
-            state.cached_tokens = 0;
-            state.completion_tokens = 0;
-            state.ctx_pct = 0;
-            state.kv_pct = 0;
-            state.beginMetrics();
-            state.cache_reported = false;
-            state.prompt_estimated = false;
-            state.session_total_prompt_tokens = 0;
-            state.session_total_completion_tokens = 0;
-            state.session_total_cached_tokens = 0;
-            state.session_cache_inputs = 0;
-            state.auto_scroll = true;
-            state.row_cache.resetForNewSession();
             state.req_session_new = client.request("session/new", "{}") catch |err| {
                 state.switching_session = false;
                 return err;
@@ -3627,6 +3580,10 @@ pub fn executeSlashCommand(
             state.setNotice("starting new session...");
         },
         .resume_cmd => {
+            if (state.switching_session) {
+                state.setNotice("session switch already in progress");
+                return;
+            }
             if (state.is_running) {
                 state.setNotice("cannot resume while running (Esc to interrupt)");
                 return;
@@ -3659,8 +3616,11 @@ pub fn executeSlashCommand(
         .agents => openAgentsModal(client, state),
         .reload => {
             state.invalidatePathCache();
-            state.req_ext_reload = client.request("ext/reload", "{}") catch null;
-            state.req_ext_list = client.request("ext/list", "{}") catch null;
+            if (state.req_ext_reload == null) {
+                state.req_ext_reload = client.request("ext/reload", "{}") catch null;
+            } else {
+                state.ext_reload_queued = true;
+            }
             sendWorkspaceFilesRpc(l0, client, state, "") catch {};
             state.setNotice("reloading extensions");
         },
@@ -3953,4 +3913,17 @@ test "Wave 2a input: P0-02 preview isolation, P0-03 busy slash, P1-08 3-state fo
     try std.testing.expect(!state.panel.open);
     try std.testing.expect(!state.editingProviderSetup());
     try std.testing.expectEqual(@as(usize, 0), state.connection.key.items.len);
+
+    // Pass 26: overlapping /new preserves first req_session_new while switching_session is active.
+    state.switching_session = false;
+    state.req_session_new = null;
+    const new_cmd = comp.resolveSlashCommand("/new").?;
+    try executeSlashCommand(gpa, &vx, &null_w, &client, &state, new_cmd);
+    const first_new_req = state.req_session_new;
+    try std.testing.expect(state.switching_session);
+    try std.testing.expect(first_new_req != null);
+    try executeSlashCommand(gpa, &vx, &null_w, &client, &state, new_cmd);
+    try std.testing.expectEqual(first_new_req, state.req_session_new);
+    state.switching_session = false;
+    state.req_session_new = null;
 }

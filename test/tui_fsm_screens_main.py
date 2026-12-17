@@ -23,7 +23,13 @@ Known real-UI nuances handled here:
 from __future__ import annotations
 
 import re
+import sys
+from pathlib import Path
 from typing import Callable
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 
 # ───────────────────────────── screen parsing ─────────────────────────────
 
@@ -171,7 +177,10 @@ class Screen:
             # A background agent can keep spinning after the foreground turn
             # ends. Only the initial wait occupies a row by itself.
             return any(re.fullmatch(rf"\s*{_BRAILLE}\s*", ln) for ln in self.lines)
-        return any(re.match(rf"^\s*{_BRAILLE}\s", ln) for ln in self.lines)
+        return any(
+            re.match(rf"^\s*{_BRAILLE}\s", ln) and "Refreshing" not in ln and "刷新" not in ln
+            for ln in self.lines
+        )
 
     # overlays ---------------------------------------------------------------
     @property

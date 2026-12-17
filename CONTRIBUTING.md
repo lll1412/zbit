@@ -115,6 +115,8 @@ zig build test-all -Doptimize=Debug
 sh -n install.sh scripts/*.sh
 ```
 
+涉及浏览器协议、网关或终端挂载时，在源码根目录再执行 `zig build test-gateway -Doptimize=Debug`。该步骤使用 Bun 1.4.5 和临时工作区，不访问在线模型。详见[网关手册](gateway/README.md)。
+
 ### 合并前强制审阅门禁（Pre-Merge Review Gate）
 
 禁止在未检查 GitHub Review / Inline 评论前直接执行 `gh pr merge`。合并任何 PR 到 `main` 前，**必须**执行：
@@ -142,6 +144,7 @@ sh scripts/check-pr-ready.sh <PR_NUMBER>
 3. `test-linux`（Ubuntu）：完整 `zig build test-all -Doptimize=Debug`（含单元/DST/Golden/E2E/真实 PTY）、`ReleaseFast` 构建及 CLI 冒烟；
 4. `test-macos`（`macos-15` Apple Silicon 原生）：完整 `zig build test-all -Doptimize=Debug`、`ReleaseFast` 构建及 CLI 冒烟；
 5. `cross-build`（Ubuntu）：交叉编译校验 `aarch64-linux` 与 `x86_64-macos`。
+6. `test-gateway` 在独立的 Ubuntu 作业中构建浏览器 SDK，检查协议文件并用真实 RPC 和 PTY 运行网关测试。
 
 ### CD 自动发布（[.github/workflows/release.yml](.github/workflows/release.yml)）
 

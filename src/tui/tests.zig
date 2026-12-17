@@ -800,6 +800,101 @@ test "parseInlineMarkdown and CJK wrapTextToWidth preserve UTF-8 boundaries and 
     }
 }
 
+fn expectWrappedLines(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    max_cols: usize,
+    expected: []const []const u8,
+    enforce_col_limit: bool,
+) !void {
+    const wrapped = try wrapTextToWidth(alloc, text, max_cols);
+    defer alloc.free(wrapped);
+
+    const common = @min(expected.len, wrapped.len);
+    for (0..common) |idx| {
+        try std.testing.expectEqualStrings(expected[idx], wrapped[idx]);
+    }
+    try std.testing.expectEqual(expected.len, wrapped.len);
+
+    for (wrapped) |line| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+        if (enforce_col_limit and max_cols > 0) {
+            try std.testing.expect(utf8DisplayWidth(line) <= max_cols);
+        }
+    }
+}
+
+test "wrapTextToWidth handles full-width word separator, indentation, long words, and UTF-8 boundaries" {
+    const gpa = std.testing.allocator;
+
+    // Issue #66: exact-width word followed by a single separator space
+    try expectWrappedLines(gpa, "hello world", 5, &.{ "hello", "world" }, true);
+    try expectWrappedLines(gpa, "你好 世界", 4, &.{ "你好", "世界" }, true);
+    // Controls with spare width on first line
+    try expectWrappedLines(gpa, "hello world", 6, &.{ "hello", "world" }, true);
+    try expectWrappedLines(gpa, "你好 世界", 5, &.{ "你好", "世界" }, true);
+
+    // Consecutive full-width words and trailing space after full-width word
+    try expectWrappedLines(gpa, "hello world hello", 5, &.{ "hello", "world", "hello" }, true);
+    try expectWrappedLines(gpa, "你好 世界 你好", 4, &.{ "你好", "世界", "你好" }, true);
+    try expectWrappedLines(gpa, "hello ", 5, &.{"hello"}, true);
+    try expectWrappedLines(gpa, "你好 ", 4, &.{"你好"}, true);
+
+    // Multiple consecutive spaces: only one separator space is consumed at the wrap boundary
+    try expectWrappedLines(gpa, "hello  hi", 5, &.{ "hello", " hi" }, true);
+    try expectWrappedLines(gpa, "hello  world", 5, &.{ "hello", " worl", "d" }, true);
+    try expectWrappedLines(gpa, "hello  world", 6, &.{ "hello", " world" }, true);
+    try expectWrappedLines(gpa, "ab cd ef", 5, &.{ "ab cd", "ef" }, true);
+
+    // Leading indentation and indentation after explicit newline
+    try expectWrappedLines(gpa, "  hello", 10, &.{"  hello"}, true);
+    try expectWrappedLines(gpa, "  hello world", 10, &.{ "  hello", "world" }, true);
+    try expectWrappedLines(gpa, "  hello world", 7, &.{ "  hello", "world" }, true);
+    try expectWrappedLines(gpa, "  hello world", 5, &.{ " ", "hello", "world" }, true);
+    try expectWrappedLines(gpa, "   x", 2, &.{ " ", " x" }, true);
+    try expectWrappedLines(gpa, "\n  hello", 10, &.{"\n  hello"}, true);
+    try expectWrappedLines(gpa, "hi\n  hello", 12, &.{"hi\n  hello"}, true);
+    try expectWrappedLines(gpa, "\n  hello world", 7, &.{ "\n  hello", "world" }, true);
+    try expectWrappedLines(gpa, "a\n  bc def", 8, &.{ "a\n  bc", "def" }, true);
+
+    // Long word splitting across ASCII, CJK, and mixed multi-byte UTF-8 boundaries
+    try expectWrappedLines(gpa, "abcdefghij", 4, &.{ "abcd", "efgh", "ij" }, true);
+    try expectWrappedLines(gpa, "abcdefghij kl", 5, &.{ "abcde", "fghij", "kl" }, true);
+    try expectWrappedLines(gpa, "hello abcdefg", 5, &.{ "hello", "abcde", "fg" }, true);
+    try expectWrappedLines(gpa, "hi abcdefg", 5, &.{ "hi", "abcde", "fg" }, true);
+    try expectWrappedLines(gpa, "你好世界测试", 5, &.{ "你好", "世界", "测试" }, true);
+    try expectWrappedLines(gpa, "你好世界测试", 4, &.{ "你好", "世界", "测试" }, true);
+    try expectWrappedLines(gpa, "a你b好🚀c", 4, &.{ "a你b", "好🚀", "c" }, true);
+    try expectWrappedLines(gpa, "a你🚀 world", 5, &.{ "a你🚀", "world" }, true);
+
+    // Narrow width (1 col), width 0, and empty text edge cases
+    try expectWrappedLines(gpa, "a b", 1, &.{ "a", "b" }, true);
+    try expectWrappedLines(gpa, "ab c", 1, &.{ "a", "b", "c" }, true);
+    try expectWrappedLines(gpa, "a 界 x", 2, &.{ "a", "界", "x" }, true);
+    try expectWrappedLines(gpa, "   x", 1, &.{ " ", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "    x", 1, &.{ " ", " ", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "   ", 1, &.{ " ", " ", " " }, true);
+    try expectWrappedLines(gpa, "   a b", 1, &.{ " ", " ", " ", "a", "b" }, true);
+    try expectWrappedLines(gpa, "a   b", 1, &.{ "a", " ", " ", "b" }, true);
+    try expectWrappedLines(gpa, "x   y", 1, &.{ "x", " ", " ", "y" }, true);
+    try expectWrappedLines(gpa, "a    b", 1, &.{ "a", " ", " ", " ", "b" }, true);
+    try expectWrappedLines(gpa, "a\n  x", 1, &.{ "a\n", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "\n   x", 1, &.{ "\n", " ", " ", "x" }, true);
+    try expectWrappedLines(gpa, "a\u{0301} b", 1, &.{ "a\u{0301}", "b" }, true);
+    try expectWrappedLines(gpa, " \u{0301} x", 1, &.{ " \u{0301}", " ", "x" }, true);
+    try expectWrappedLines(gpa, "你 好", 1, &.{ "你", " ", "好" }, false);
+    try expectWrappedLines(gpa, "你 好", 2, &.{ "你", "好" }, true);
+    try expectWrappedLines(gpa, "你 好", 3, &.{ "你", "好" }, true);
+    try expectWrappedLines(gpa, "你  好", 1, &.{ "你", " ", " ", "好" }, false);
+    try expectWrappedLines(gpa, "你 ", 1, &.{ "你", " " }, false);
+    try expectWrappedLines(gpa, "你好 世界", 1, &.{ "你", "好", " ", "世", "界" }, false);
+    try expectWrappedLines(gpa, "🚀 x", 1, &.{ "🚀", " ", "x" }, false);
+    try expectWrappedLines(gpa, "🚀 x", 2, &.{ "🚀", "x" }, true);
+    try expectWrappedLines(gpa, "a 你 好", 1, &.{ "a", "你", " ", "好" }, false);
+    try expectWrappedLines(gpa, "", 5, &.{""}, true);
+    try expectWrappedLines(gpa, "hello world", 0, &.{"hello world"}, false);
+}
+
 test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts, and approval" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2733,10 +2828,22 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
     const turn_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, turn_req, "Check src/main.zig carefully") != null);
 
-    // 3. /new interrupts running turn, clears queue, resets branch_generation
+    // 3. /new preserves queue/branch_generation until matching session/new success reply
     try h.state.queue.enqueue(gpa, "queued work", .follow_up);
     h.state.branch_generation = 4;
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/new").?);
+    const first_new_id = h.state.req_session_new.?;
+    const busy_new = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32011,\"message\":\"busy\"}}}}", .{first_new_id});
+    defer gpa.free(busy_new);
+    try handleRpcEvent(gpa, &h.state, &h.client, busy_new);
+    try std.testing.expectEqual(@as(usize, 1), h.state.queue.items.items.len);
+    try std.testing.expectEqual(@as(u32, 4), h.state.branch_generation);
+
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/new").?);
+    const ok_new_id = h.state.req_session_new.?;
+    const ok_new = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_ready\":true,\"branch_generation\":0}}}}", .{ok_new_id});
+    defer gpa.free(ok_new);
+    try handleRpcEvent(gpa, &h.state, &h.client, ok_new);
     try std.testing.expect(!h.state.is_running);
     try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
     try std.testing.expectEqual(@as(u32, 0), h.state.branch_generation);
@@ -4504,11 +4611,16 @@ test "composer history is strictly session-scoped per turn, ignores built-in sla
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.down });
         try std.testing.expectEqualStrings("unsent draft", h1.state.composer.items);
 
-        // /new clears session turn history cleanly
+        // /new clears session turn history only upon matching success reply
         h1.state.composer.clearRetainingCapacity();
         try h1.state.composer.appendSlice(gpa, "/new");
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expectEqual(@as(usize, 3), h1.state.history.items.len);
+        const h1_new_id = h1.state.req_session_new.?;
+        const h1_ok = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_ready\":true,\"branch_generation\":0}}}}", .{h1_new_id});
+        defer gpa.free(h1_ok);
+        try handleRpcEvent(gpa, &h1.state, &h1.client, h1_ok);
         try std.testing.expectEqual(@as(usize, 0), h1.state.history.items.len);
     }
 
@@ -6894,6 +7006,11 @@ const Conf = struct {
         try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":{s}}}}}", .{ id, payload });
     }
 
+    fn deliverSessionNew(c: *Conf) !void {
+        const id = c.h.state.req_session_new orelse return;
+        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"s_new\",\"branch_generation\":0}}}}", .{id});
+    }
+
     fn eventEnvelope(c: *Conf, comptime params: []const u8, args: anytype) !void {
         try c.feed("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++ params ++ "}}", args);
     }
@@ -7032,6 +7149,10 @@ const Conf = struct {
         c.drain();
         if (s.req_session_turns != null) {
             try c.deliverTurns();
+            c.drain();
+        }
+        if (s.req_session_new != null) {
+            try c.deliverSessionNew();
             c.drain();
         }
         const fx = c.pendingFx();

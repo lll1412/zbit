@@ -81,6 +81,30 @@ jobs:
           cat "$RUNNER_TEMP/zbit-bench/BASELINE_REPORT.md" >> "$GITHUB_STEP_SUMMARY"
           python3 -B test/soak.py zig-out/bin/zbit --sessions 400 --turns 20 --max-fd-growth 2 --max-rss-growth-mib 16
 
+  test-gateway:
+    name: Browser SDK and Gateway
+    needs: lint-and-arch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Build the SDK for browsers and check the protocol schema
+        run: |
+          bun build sdk/typescript/client.ts --target=browser --format=esm --outfile "$RUNNER_TEMP/zbit-client.mjs"
+          python3 -m json.tool sdk/protocol.schema.json >/dev/null
+
+      - name: Run WebSocket, RPC and terminal attach tests
+        run: zig build test-gateway -Doptimize=Debug
+
   test-macos:
     name: macOS (Apple Silicon) Test Suite
     needs: lint-and-arch

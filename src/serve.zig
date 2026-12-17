@@ -160,6 +160,11 @@ pub const SubscriptionHub = struct {
 
     subscribers: std.ArrayList(SubscriberSlot) = .empty,
     pending_approvals: std.ArrayList(OwnedApproval) = .empty,
+    // At most one interactive question per session. Store the redacted wire params.
+    pending_questions: std.StringHashMapUnmanaged([]u8) = .empty,
+    live_turn: u64 = 0,
+    live_events: std.ArrayList(u8) = .empty,
+    live_truncated: bool = false,
     resolved_approvals: std.AutoHashMapUnmanaged(u64, ResolvedApproval) = .empty,
     resolved_composite_approvals: std.StringHashMapUnmanaged(ResolvedApproval) = .empty,
     tree_stream_enabled: std.atomic.Value(bool) = .init(false),
@@ -193,6 +198,13 @@ pub const SubscriptionHub = struct {
 
         for (self.pending_approvals.items) |pa| freeOwnedApproval(self.l0, pa);
         self.pending_approvals.deinit(self.l0);
+        var pending = self.pending_questions.iterator();
+        while (pending.next()) |entry| {
+            self.l0.free(entry.key_ptr.*);
+            self.l0.free(entry.value_ptr.*);
+        }
+        self.pending_questions.deinit(self.l0);
+        self.live_events.deinit(self.l0);
         self.resolved_approvals.deinit(self.l0);
         var rca_it = self.resolved_composite_approvals.iterator();
         while (rca_it.next()) |e| self.l0.free(e.key_ptr.*);
@@ -227,7 +239,7 @@ pub const SubscriptionHub = struct {
         defer old.deinit();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        inline for (.{ "history", "subscribers", "pending_approvals", "resolved_approvals", "resolved_composite_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
+        inline for (.{ "history", "subscribers", "pending_approvals", "pending_questions", "live_turn", "live_events", "live_truncated", "resolved_approvals", "resolved_composite_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
             std.mem.swap(@TypeOf(@field(self, field)), &@field(self, field), &@field(old, field));
         }
         self.session_epoch += 1;
@@ -293,15 +305,19 @@ pub const SubscriptionHub = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
+        return self.captureLocked(out_alloc, from_seq, role, true);
+    }
+
+    fn captureLocked(self: *SubscriptionHub, out_alloc: std.mem.Allocator, from_seq: u64, role: ClientRole, register: bool) !SubscriberHandle {
         if (from_seq < self.discarded_through) return error.SnapshotRequired;
         const h = self.core_seq;
-        const sub_id = self.next_sub_id;
-        self.next_sub_id += 1;
+        const sub_id = if (register) self.next_sub_id else 0;
+        if (register) self.next_sub_id += 1;
 
         const initial_state: SubscriberState = if (from_seq < h) .catching_up else .online;
         const initial_cursor: u64 = if (from_seq < h) from_seq else h;
 
-        try self.subscribers.append(self.l0, .{
+        if (register) try self.subscribers.append(self.l0, .{
             .id = sub_id,
             .role = role,
             .state = initial_state,
@@ -310,6 +326,9 @@ pub const SubscriptionHub = struct {
             .live_queue = .empty,
         });
 
+        errdefer if (register) {
+            _ = self.subscribers.pop();
+        };
         var pending = try out_alloc.alloc(PendingApproval, self.pending_approvals.items.len);
         var copied: usize = 0;
         errdefer {
@@ -998,6 +1017,75 @@ pub const SubscriptionHub = struct {
         return null;
     }
 
+    fn publishWire(self: *SubscriptionHub, ev: agent.Event, line: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (ev.seq < self.first_event_seq) return false;
+        // serializeEventNotification emits a fixed envelope. Keep just its params
+        // so replaying a snapshot and receiving a notification use one reducer.
+        const start = (std.mem.indexOf(u8, line, "\"params\":") orelse return error.InvalidEvent) + "\"params\":".len;
+        const params = line[start .. line.len - 1];
+        const sid = ev.session_id;
+        switch (ev.payload) {
+            .turn_started => |st| if (sid.len == 0) {
+                self.live_turn = st.turn_id;
+                self.live_events.clearRetainingCapacity();
+                self.live_truncated = false;
+            },
+            .question_required => {
+                const copy = try self.l0.dupe(u8, params);
+                errdefer self.l0.free(copy);
+                const key = try self.l0.dupe(u8, sid);
+                errdefer self.l0.free(key);
+                if (try self.pending_questions.fetchPut(self.l0, key, copy)) |old| {
+                    self.l0.free(old.key);
+                    self.l0.free(old.value);
+                }
+            },
+            .approval_required => |ar| {
+                _ = try self.appendPendingApprovalLocked(sid, ev.parent_session_id, ev.role, ar.approval_id, ev.branch_generation, ar.tool_name, ar.args_sha256, .{
+                    .is_escalation = ar.is_escalation,
+                    .args_summary = ar.args_summary,
+                    .reason = ar.reason,
+                    .preview_json = ar.preview_json,
+                });
+            },
+            else => {},
+        }
+        if (ev.payload == .question_resolved or ev.payload == .done) {
+            if (self.pending_questions.fetchRemove(sid)) |old| {
+                self.l0.free(old.key);
+                self.l0.free(old.value);
+            }
+        }
+        if (ev.payload == .approval_resolved or ev.payload == .done) {
+            var i = self.pending_approvals.items.len;
+            while (i > 0) {
+                i -= 1;
+                const pa = self.pending_approvals.items[i];
+                if (pa.branch_generation != ev.branch_generation or !std.mem.eql(u8, sid, pa.session_id)) continue;
+                if (ev.payload == .approval_resolved and ev.payload.approval_resolved.approval_id != pa.approval_id) continue;
+                freeOwnedApproval(self.l0, self.pending_approvals.orderedRemove(i));
+            }
+        }
+        if (sid.len == 0 and ev.payload == .done) {
+            self.live_turn = 0;
+            self.live_events.clearRetainingCapacity();
+            self.live_truncated = false;
+        }
+        if (sid.len == 0 and self.live_turn != 0 and !self.live_truncated) {
+            if (self.live_events.items.len + params.len + 1 > 4 * 1024 * 1024) {
+                self.live_truncated = true;
+            } else {
+                try self.live_events.ensureUnusedCapacity(self.l0, params.len + 1);
+                if (self.live_events.items.len > 0) self.live_events.appendAssumeCapacity(',');
+                self.live_events.appendSliceAssumeCapacity(params);
+            }
+        }
+        _ = try self.publishEventLocked(ev.seq, ev.branch_generation, line);
+        return true;
+    }
+
     fn publishEventLocked(self: *SubscriptionHub, seq_opt: u64, branch_generation: u32, payload_json: []const u8) !u64 {
         const seq = if (seq_opt != 0 and seq_opt > self.core_seq) seq_opt else self.core_seq + 1;
         if (seq_opt != 0 and seq_opt < self.first_event_seq) return self.core_seq;
@@ -1067,6 +1155,10 @@ pub const RpcDispatcher = struct {
         const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
         const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
 
+        const method = RPC_METHOD_MAP.get(method_str) orelse return rpcErr(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method");
+        // Validate before looking up receipts, including replay after a rewind.
+        if (!targetMatches(self.session, method, params_obj))
+            return rpcErr(l0, id, RpcErrorCode.stale_branch_gen, "stale session or branch");
         const client_op_id = getStringParam(params_obj, "client_op_id") orelse "";
         if (client_op_id.len > 0) {
             const prior = self.hub.lookupClientOp(l0, client_op_id) catch |err| switch (err) {
@@ -1086,11 +1178,33 @@ pub const RpcDispatcher = struct {
             .params = params_obj,
             .client_op_id = client_op_id,
         };
-        const method = RPC_METHOD_MAP.get(method_str) orelse {
-            return rpcErr(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method");
-        };
         return switch (method) {
             .initialize => dispatchInitialize(self, ctx),
+            .session_snapshot => dispatchSnapshot(self, ctx, false),
+            .session_fork => blk: {
+                if (!self.role.canMutate()) return rpcErr(l0, id, RpcErrorCode.policy_denied, "observer cannot fork");
+                if (self.hub.hasActiveAsyncCompact()) return rpcErr(l0, id, RpcErrorCode.session_busy, "active compaction");
+                const sid = self.session.forkWal(l0) catch |err| return rpcErr(l0, id, if (err == error.SessionBusy) RpcErrorCode.session_busy else RpcErrorCode.invalid_params, @errorName(err));
+                defer l0.free(sid);
+                const result = try std.json.Stringify.valueAlloc(l0, .{ .session_id = sid }, .{});
+                defer l0.free(result);
+                try self.hub.recordClientOp(ctx.client_op_id, result);
+                break :blk rpcOk(l0, id, result);
+            },
+            .session_unsubscribe => blk: {
+                const id_sub = getU64Param(ctx.params, "sub_id") orelse return rpcErr(l0, id, RpcErrorCode.invalid_params, "missing sub_id");
+                self.hub.unsubscribe(id_sub);
+                break :blk rpcOk(l0, id, "{\"ok\":true}");
+            },
+            .jobs_tail => blk: {
+                const job = getU64Param(ctx.params, "job_id") orelse return rpcErr(l0, id, RpcErrorCode.invalid_params, "missing job_id");
+                const data = try self.session.jobs.tailJobJson(l0, job) orelse return rpcErr(l0, id, RpcErrorCode.invalid_params, "unknown job");
+                defer l0.free(data);
+                const clean = try redactSecretsForWire(l0, data);
+                defer l0.free(clean);
+                break :blk rpcOk(l0, id, clean);
+            },
+            .queue_list, .queue_edit, .queue_remove => dispatchQueue(self, ctx, method),
             .session_subscribe => dispatchSessionSubscribe(self, ctx),
             .session_catch_up => dispatchSessionCatchUp(self, ctx),
             .session_new => dispatchSessionNew(self, ctx),
@@ -1123,6 +1237,16 @@ pub const RpcDispatcher = struct {
             .ext_reload => dispatchExtReload(self, ctx),
             .mcp_status => dispatchMcpStatus(self, ctx),
             .workspace_files => dispatchWorkspaceFiles(self, ctx),
+            .workspace_tree, .workspace_read => blk: {
+                if (!self.role.canMutate()) return rpcErr(l0, id, RpcErrorCode.policy_denied, "workspace access denied");
+                const path = getStringParam(ctx.params, "path") orelse "";
+                const preview = self.session.workspacePreview(l0, path, method == .workspace_tree) catch |err|
+                    return rpcErr(l0, id, RpcErrorCode.invalid_params, @errorName(err));
+                defer l0.free(preview);
+                const clean = try redactSecretsForWire(l0, preview);
+                defer l0.free(clean);
+                break :blk rpcOk(l0, id, clean);
+            },
             .attachment_import => dispatchAttachment(self, ctx, true),
             .attachment_preview => dispatchAttachment(self, ctx, false),
             .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
@@ -1130,9 +1254,15 @@ pub const RpcDispatcher = struct {
             .session_context_stats => dispatchSessionContextStats(self, ctx),
             .session_turns => dispatchSessionTurns(self, ctx),
             .session_rewind => dispatchSessionRewind(self, ctx),
-            .session_close => .{
-                .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
-                .should_stop = true,
+            .session_close => blk: {
+                if (!self.role.canMutate()) return rpcErr(l0, id, RpcErrorCode.policy_denied, "cannot close session");
+                if ((getBoolParam(params_obj, "if_idle") orelse false) and
+                    (self.hub.hasActiveAsyncCompact() or self.session.hasCancellableWork() or self.session.hasActiveTreeWork()))
+                    return rpcErr(l0, id, RpcErrorCode.session_busy, "session busy");
+                break :blk .{
+                    .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
+                    .should_stop = true,
+                };
             },
         };
     }
@@ -1159,6 +1289,7 @@ pub const Client = struct {
         };
     }
 
+    /// path is borrowed_in_cb. The returned client owns the connected descriptor.
     pub fn connectUds(l0: std.mem.Allocator, io: std.Io, path: []const u8) !Client {
         const ua = try std.Io.net.UnixAddress.init(path);
         const stream = try ua.connect(io);
@@ -1510,6 +1641,14 @@ fn formatRpcError(l0: std.mem.Allocator, id: i64, code: i32, message: []const u8
 }
 
 const RpcMethod = enum {
+    session_snapshot,
+    session_fork,
+    session_unsubscribe,
+    jobs_tail,
+    queue_list,
+    queue_edit,
+    queue_remove,
+
     initialize,
     session_subscribe,
     session_catch_up,
@@ -1542,6 +1681,8 @@ const RpcMethod = enum {
     ext_reload,
     mcp_status,
     workspace_files,
+    workspace_tree,
+    workspace_read,
     attachment_import,
     attachment_preview,
     outcome_reconcile,
@@ -1555,6 +1696,14 @@ const RpcMethod = enum {
 
 const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "initialize", .initialize },
+    .{ "session/snapshot", .session_snapshot },
+    .{ "session/fork", .session_fork },
+    .{ "session/unsubscribe", .session_unsubscribe },
+    .{ "jobs/tail", .jobs_tail },
+    .{ "queue/list", .queue_list },
+    .{ "queue/edit", .queue_edit },
+    .{ "queue/remove", .queue_remove },
+
     .{ "session/subscribe", .session_subscribe },
     .{ "session/catch_up", .session_catch_up },
     .{ "session/new", .session_new },
@@ -1590,6 +1739,8 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "mcp/status", .mcp_status },
     .{ "mcp/list", .mcp_status },
     .{ "workspace/files", .workspace_files },
+    .{ "workspace/tree", .workspace_tree },
+    .{ "workspace/read", .workspace_read },
     .{ "attachment/import", .attachment_import },
     .{ "attachment/preview", .attachment_preview },
     .{ "outcome/reconcile", .outcome_reconcile },
@@ -1640,7 +1791,7 @@ fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     }
     const snap = self.hub.currentSeq();
     const res = try ctx.l0.print(
-        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{}}}}}",
+        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{},\"session_snapshot\":true,\"queue\":true,\"jobs_tail\":true,\"target_guard\":true}}}}",
         .{ @tagName(self.role), snap, self.session.getBranchGeneration(), self.hub.isTreeStreamEnabled() },
     );
     defer ctx.l0.free(res);
@@ -1652,12 +1803,44 @@ fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
         self.hub.setTreeStreamEnabled(true);
         self.session.setTreeInteractiveEnabled(true);
     }
-    const from_seq = getU64Param(ctx.params, "from_seq") orelse 0;
-    var handle = self.hub.subscribe(ctx.l0, from_seq, self.role) catch |err| switch (err) {
-        error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
-        else => return err,
+    return dispatchSnapshot(self, ctx, true);
+}
+
+fn dispatchSnapshot(self: *RpcDispatcher, ctx: RpcCallCtx, register: bool) !RpcDispatchResult {
+    const hub = self.hub;
+    var extra: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer extra.deinit();
+    var handle = blk: {
+        hub.mutex.lockUncancelable(hub.io);
+        defer hub.mutex.unlock(hub.io);
+        try extra.writer.writeAll(",\"pending_questions\":[");
+        var it = hub.pending_questions.valueIterator();
+        var first = true;
+        while (it.next()) |q| {
+            if (!first) try extra.writer.writeByte(',');
+            first = false;
+            try extra.writer.writeAll(q.*);
+        }
+        try extra.writer.writeByte(']');
+        if (!register) {
+            const history = try self.session.snapshotHistory(ctx.l0, hub.live_turn, hub.core_seq);
+            defer ctx.l0.free(history);
+            const queue = try self.session.queueJson(ctx.l0);
+            defer ctx.l0.free(queue);
+            try extra.writer.print(",{s},\"running\":{},\"active_turn_id\":{d},\"live_events\":[{s}],\"live_truncated\":{},\"queue\":{s}", .{
+                history,            hub.live_turn != 0 or self.session.isTurnActive() or hub.active_async_compacts != 0,
+                hub.live_turn,      hub.live_events.items,
+                hub.live_truncated, queue,
+            });
+        }
+        const from = if (register) getU64Param(ctx.params, "from_seq") orelse 0 else hub.core_seq;
+        break :blk hub.captureLocked(ctx.l0, from, self.role, register) catch |err| switch (err) {
+            error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
+            else => return err,
+        };
     };
     defer handle.deinit(ctx.l0);
+    errdefer if (register) hub.unsubscribe(handle.sub_id);
 
     var snap_opt: ?agent.PendingApprovalSnapshot = self.session.getPendingApprovalSnapshot(ctx.l0) catch null;
     defer if (snap_opt) |*snap| snap.deinit(ctx.l0);
@@ -1710,7 +1893,9 @@ fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
         }
         try w.writer.writeByte('}');
     }
-    try w.writer.writeAll("]}");
+    try w.writer.writeByte(']');
+    try w.writer.writeAll(extra.written());
+    try w.writer.writeByte('}');
     const redacted = try redactSecretsForWire(ctx.l0, w.written());
     defer ctx.l0.free(redacted);
     return rpcOk(ctx.l0, ctx.id, redacted);
@@ -1757,10 +1942,15 @@ fn dispatchSessionNew(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     }
     self.session.startNewSessionWal() catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        error.PluginLockTimeout => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "plugin state is locked by another operation; retry shortly"),
         else => return err,
     };
     self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
-    const res = try ctx.l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.getBranchGeneration()});
+    const needs_refresh = self.session.needsBuiltinModelDiscovery();
+    const res = try ctx.l0.print("{{\"session_ready\":true,\"branch_generation\":{d},\"needs_model_refresh\":{}}}", .{
+        self.session.getBranchGeneration(),
+        needs_refresh,
+    });
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -1946,17 +2136,23 @@ fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         }
     }
 
-    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
+    const active_read = getBoolParam(ctx.params, "allow_active") orelse false;
+    if (!active_read and (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact())) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
-
-    const page_json = self.session.exportTranscriptPageJson(
+    const page_json = (if (active_read) self.session.readTranscriptPageJson(
         ctx.l0,
         expected_sid,
         expected_bg,
         before_index,
         limit_turns,
-    ) catch |err| switch (err) {
+    ) else self.session.exportTranscriptPageJson(
+        ctx.l0,
+        expected_sid,
+        expected_bg,
+        before_index,
+        limit_turns,
+    )) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
         error.StaleSessionId => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "stale session_id"),
@@ -2091,11 +2287,59 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     return rpcOk(ctx.l0, ctx.id, res);
 }
 
+fn targetMatches(session: *agent.Session, method: RpcMethod, params: ?std.json.ObjectMap) bool {
+    const obj = params orelse return true;
+    if (obj.contains("root_session_id") and !std.mem.eql(u8, getStringParam(params, "root_session_id") orelse return false, session.sessionId())) return false;
+    if (obj.contains("root_generation") and (getU64Param(params, "root_generation") orelse return false) != session.getBranchGeneration()) return false;
+    switch (method) {
+        .turn_interrupt => if (obj.contains("session_id")) {
+            const sid = getStringParam(params, "session_id") orelse return false;
+            if (sid.len != 0 and !std.mem.eql(u8, sid, session.sessionId())) {
+                if (!obj.contains("branch_generation") and !obj.contains("generation")) return true;
+                const entry = session.acquireTreeSessionLease(sid) orelse return false;
+                defer session.releaseTreeSessionLease(entry);
+                return generationMatches(entry.session, obj);
+            }
+        },
+        .turn_send, .turn_inject, .session_rewind, .session_compact, .session_fork, .session_new, .queue_edit, .queue_remove, .jobs_kill => {
+            if (obj.contains("session_id") and !std.mem.eql(u8, getStringParam(params, "session_id") orelse return false, session.sessionId())) return false;
+        },
+        else => return true,
+    }
+    return generationMatches(session, obj);
+}
+
+fn generationMatches(session: *agent.Session, obj: std.json.ObjectMap) bool {
+    inline for (.{ "generation", "branch_generation" }) |key| {
+        if (obj.contains(key) and (getU64Param(obj, key) orelse return false) != session.getBranchGeneration()) return false;
+    }
+    return true;
+}
+
+fn dispatchQueue(self: *RpcDispatcher, ctx: RpcCallCtx, method: RpcMethod) !RpcDispatchResult {
+    if (method != .queue_list) {
+        if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "read-only queue");
+        const id = getU64Param(ctx.params, "id") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing queue id");
+        const replacement = if (method == .queue_edit) getStringParam(ctx.params, "text") orelse "" else null;
+        if (replacement) |text| if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing text");
+        const edited = self.session.editQueue(id, replacement) catch |err| switch (err) {
+            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+            else => return err,
+        };
+        if (!edited) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "message no longer queued");
+    }
+    const data = try self.session.queueJson(ctx.l0);
+    defer ctx.l0.free(data);
+    if (method != .queue_list) try self.hub.recordClientOp(ctx.client_op_id, data);
+    return rpcOk(ctx.l0, ctx.id, data);
+}
+
 fn dispatchTurnSend(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/send");
     }
-    const prompt = getStringParam(ctx.params, "prompt") orelse "";
+    const prompt = getStringParam(ctx.params, "prompt") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing prompt");
+    if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty prompt");
     if (!self.session.hasProviderEndpoint()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "No provider configured. Set base_url with provider/set before sending a turn.");
     }
@@ -2112,9 +2356,13 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     }
     const text = getStringParam(ctx.params, "text") orelse "";
     const mode_str = getStringParam(ctx.params, "mode") orelse "follow_up";
-    const mode: agent.InjectMode = if (std.mem.eql(u8, mode_str, "steer")) .steer else .follow_up;
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
+    const mode = std.meta.stringToEnum(agent.InjectMode, mode_str) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
     const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
-    try self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } });
+    self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
+        error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+        else => return err,
+    };
     const res = try ctx.l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
     defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
@@ -2293,6 +2541,10 @@ fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     const session_resolved = target.target_session.resolveQuestion(qid, effective_answer) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
     };
+    // Keep legacy stdio answers used as annotations. A guarded client
+    // must never overwrite an answer after another tab resolved it.
+    if (!session_resolved and ctx.params != null and ctx.params.?.contains("root_session_id"))
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "question is not pending");
     try self.hub.recordQuestionAnswerForSession(
         self.role,
         target.hub_session_id,
@@ -2339,7 +2591,8 @@ fn dispatchSessionStateSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
     };
     const val = getStringParam(ctx.params, "value") orelse "null";
-    const req_gen: u32 = @intCast(getU64Param(ctx.params, "branch_generation") orelse self.session.getBranchGeneration());
+    const req_gen = std.math.cast(u32, getU64Param(ctx.params, "branch_generation") orelse self.session.getBranchGeneration()) orelse
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid branch_generation");
     // 宿主注入命名空间（忽略客户端自报的 plugin_id）
     self.hub.setState(self.role, self.host_namespace, key, val, req_gen) catch |err| switch (err) {
         error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "state mutation forbidden"),
@@ -2389,6 +2642,7 @@ fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     const persist = getBoolParam(ctx.params, "persist") orelse true;
     self.session.setConfigKey(key, val, persist) catch |err| switch (err) {
         error.PolicyLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "policy locked"),
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
     };
     const red_val = (try self.session.getConfigRedactedValueAlloc(ctx.l0, key)) orelse try ctx.l0.dupe(u8, val);
@@ -2501,7 +2755,7 @@ fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
         discovered_count = self.session.connectProvider(ticket, provider_id_opt, base_url, key, model) catch |err| {
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
         };
-    } else self.session.upsertProvider(provider_id_opt, base_url, api_key, if (set_default) false else persist) catch |err| {
+    } else self.session.upsertAndMaybeSelectProvider(provider_id_opt, base_url, api_key, set_default, persist) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
     var owned_active_prov: ?[]u8 = null;
@@ -2511,11 +2765,6 @@ fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
         owned_active_prov = ap;
         break :blk ap;
     };
-    if (probe_id == null and set_default and eff_id.len > 0) {
-        self.session.selectProvider(eff_id, persist) catch |err| {
-            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
-        };
-    }
 
     var refreshed = discovered_count > 0;
     var refresh_err_name: ?[]const u8 = null;
@@ -2648,7 +2897,15 @@ fn dispatchModelSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
         null;
     const persist = getBoolParam(ctx.params, "persist") orelse true;
     const verify = getBoolParam(ctx.params, "verify") orelse false;
-    const result = if (verify) self.session.selectVerifiedModel(provider_opt, model_id, eff_opt, persist) else self.session.selectModelForProvider(provider_opt, model_id, eff_opt, persist);
+    const effort_only = getBoolParam(ctx.params, "effort_only") orelse false;
+    const result = if (effort_only) blk: {
+        if (verify) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "effort_only cannot verify");
+        const eff = eff_opt orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing effort");
+        break :blk self.session.selectEffortOnly(eff, persist);
+    } else if (verify)
+        self.session.selectVerifiedModel(provider_opt, model_id, eff_opt, persist)
+    else
+        self.session.selectModelForProvider(provider_opt, model_id, eff_opt, persist);
     result catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
@@ -2676,15 +2933,17 @@ fn dispatchExtReload(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
-    const delta = self.session.reloadSkills(ctx.l0) catch |err| switch (err) {
+    const rep = self.session.reloadExtensions(ctx.l0) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy; cannot reload extensions during active work or pending interaction"),
+        error.PluginLockTimeout => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "plugin state is locked by a concurrent operation; retry ext/reload shortly"),
+        error.PluginDiscoveryFailed => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "plugin discovery failed; verify plugins directory permissions and state.json"),
         else => return err,
     };
-    defer ctx.l0.free(delta);
+    defer ctx.l0.free(rep.delta);
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
-    try w.writer.print("{{\"ok\":true,\"changed\":{},\"delta\":", .{delta.len > 0});
-    try std.json.Stringify.encodeJsonString(delta, .{}, &w.writer);
+    try w.writer.print("{{\"ok\":true,\"changed\":{},\"delta\":", .{rep.changed});
+    try std.json.Stringify.encodeJsonString(rep.delta, .{}, &w.writer);
     try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
@@ -2919,7 +3178,8 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         return rpcOk(ctx.l0, ctx.id, w.written());
     }
 
-    const turn_idx: u32 = @intCast(getU64Param(ctx.params, "turn_idx") orelse 0);
+    const turn_idx = std.math.cast(u32, getU64Param(ctx.params, "turn_idx") orelse 0) orelse
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_idx");
     const restore_files = getBoolParam(ctx.params, "restore_files") orelse false;
     const has_effect = self.session.hasRewindEffect(turn_idx, restore_files) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
@@ -3151,6 +3411,7 @@ fn trySpawnAsyncRpc(
 
     const id: i64 = if (obj.get("id")) |iv| if (iv == .integer) iv.integer else 0 else 0;
     const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
+    if (!targetMatches(session, if (is_session_compact) .session_compact else .models_refresh, params_obj)) return false;
     const client_op_raw = getStringParam(params_obj, "client_op_id") orelse "";
     if (client_op_raw.len > 0) {
         if (hub.lookupClientOp(l0, client_op_raw) catch return false) |cached| {
@@ -3425,25 +3686,10 @@ fn serverEventPumpTask(
             wire_ev.payload.approval_required.args_sha256 = sha;
             wire_ev.payload.approval_required.is_escalation = is_esc;
             wire_ev.payload.approval_required.reason = eff_reason;
-            hub.trackPendingApprovalForSessionWithMeta(
-                ev.session_id,
-                ev.parent_session_id,
-                ev.role,
-                ar.approval_id,
-                ev.branch_generation,
-                ar.tool_name,
-                sha,
-                .{
-                    .is_escalation = is_esc,
-                    .args_summary = ar.args_summary,
-                    .reason = eff_reason,
-                    .preview_json = ar.preview_json,
-                },
-            ) catch {};
         }
         const line = serializeEventNotification(l0, wire_ev) catch return;
         defer l0.free(line);
-        _ = hub.publishEvent(ev.seq, ev.branch_generation, std.mem.trimEnd(u8, line, "\n")) catch {};
+        if (!(hub.publishWire(wire_ev, std.mem.trimEnd(u8, line, "\n")) catch return)) continue;
         writeFrameLocked(io, out_file, write_mutex, line) catch return;
     }
 }
@@ -3507,6 +3753,16 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
     }
 
     switch (ev.payload) {
+        .turn_started => |st| {
+            try w.writer.print(",\"turn_id\":{d},\"client_op_id\":", .{st.turn_id});
+            try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"prompt\":");
+            try std.json.Stringify.encodeJsonString(st.prompt, .{}, &w.writer);
+        },
+        .question_resolved => |qr| {
+            try w.writer.print(",\"cancelled\":{},\"question_id\":", .{qr.cancelled});
+            try std.json.Stringify.encodeJsonString(qr.question_id, .{}, &w.writer);
+        },
         .text_delta => |t| {
             try w.writer.writeAll(",\"text\":");
             try std.json.Stringify.encodeJsonString(t, .{}, &w.writer);
@@ -6493,4 +6749,4957 @@ test "W6 BUG-02: session/new and session/resume reject with -32011 while async s
     try std.testing.expect(std.mem.indexOf(u8, frame, "\"Interrupted\"") != null);
     try std.testing.expect(!hub.hasActiveAsyncCompact());
     try std.testing.expect(!sess.interrupted.load(.acquire));
+}
+
+test "ext/reload reports changed:true for hook-only plugin toggles and maps plugin lock contention cleanly, while mcp/status stays bounded" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "gcfg/plugins/hkplug");
+    const gdir_z = try tmp.dir.realPathFileAlloc(io, "gcfg", gpa);
+    defer gpa.free(gdir_z);
+    for ([_][]const u8{ "plugins", "plugins/hkplug" }) |sub| {
+        const sp = try std.fs.path.join(gpa, &.{ gdir_z, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    {
+        var gd = try std.Io.Dir.openDirAbsolute(io, gdir_z, .{ .iterate = true });
+        defer gd.close(io);
+        try gd.setPermissions(io, .fromMode(0o700));
+    }
+
+    const man_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "hkplug", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"hkplug\",\"version\":\"1.0.0\",\"hooks\":\"hooks.json\"}\n");
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "hkplug", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+    const hk_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "hkplug", "hooks.json" });
+    defer gpa.free(hk_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, hk_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"rules\":[{\"id\":\"r1\",\"point\":\"pre_tool\",\"tool\":\"bash\",\"action\":\"deny\",\"value\":\"blocked\"}]}\n");
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir_z, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"mcp\":{\"enabled\":true}}\n");
+    }
+    const mcp_p = try std.fs.path.join(gpa, &.{ gdir_z, "mcp.json" });
+    defer gpa.free(mcp_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"mcpServers\":{\"s1\":{\"command\":\"/bin/sh\",\"enabled\":true},\"s2\":{\"command\":\"/bin/sh\",\"enabled\":true}}}\n");
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_z });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer sess.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // Disable hook-only plugin on disk -> ext/reload reports changed:true despite empty delta
+    const st_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "state.json" });
+    defer gpa.free(st_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, st_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[\"hkplug\"]}\n");
+    }
+    const rel_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rel_res.response_json, "\"changed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_res.response_json, "\"delta\":\"\"") != null);
+
+    // Repeat reload -> changed:false
+    const rel_noop = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel_noop.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rel_noop.response_json, "\"changed\":false") != null);
+
+    // Hold exclusive plugin lock -> mcp/status stays instant when uncached and ext/reload maps contention cleanly to -32011
+    const lock_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", ".lock" });
+    defer gpa.free(lock_p);
+    var lk_f = try std.Io.Dir.createFileAbsolute(io, lock_p, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+    defer lk_f.close(io);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.flock(lk_f.handle, @as(i32, @intCast(std.posix.LOCK.EX | std.posix.LOCK.NB)))));
+    defer _ = std.posix.system.flock(lk_f.handle, @as(i32, @intCast(std.posix.LOCK.UN)));
+
+    const st_t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const st_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"mcp/status\",\"params\":{}}");
+    defer gpa.free(st_res.response_json);
+    const st_ms = @divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds - st_t0, std.time.ns_per_ms);
+    try std.testing.expect(st_ms < 500);
+    try std.testing.expect(std.mem.indexOf(u8, st_res.response_json, "\"s1\"") != null);
+
+    const busy_rel = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(busy_rel.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, busy_rel.response_json, "-32011") != null);
+}
+
+test "ext/reload + session/new refreshes plugin defaults & frozen L0 prefix, and mcp/status reflects config/set mcp.enabled=false under lock contention" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "gcfg/plugins/ctxplug");
+    try tmp.dir.createDirPath(io, "gcfg/sessions");
+    const gdir_z = try tmp.dir.realPathFileAlloc(io, "gcfg", gpa);
+    defer gpa.free(gdir_z);
+    for ([_][]const u8{ "plugins", "plugins/ctxplug", "sessions" }) |sub| {
+        const sp = try std.fs.path.join(gpa, &.{ gdir_z, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    {
+        var gd = try std.Io.Dir.openDirAbsolute(io, gdir_z, .{ .iterate = true });
+        defer gd.close(io);
+        try gd.setPermissions(io, .fromMode(0o700));
+    }
+
+    const man_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "ctxplug", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "{\"name\":\"ctxplug\",\"version\":\"1.0.0\",\"context\":[\"CTX.md\"],\"settings\":{\"mcp\":{\"enabled\":true}},\"mcpServers\":{\"psrv\":{\"command\":\"/bin/sh\",\"enabled\":true}}}\n",
+        );
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "ctxplug", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+    const ctx_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "ctxplug", "CTX.md" });
+    defer gpa.free(ctx_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, ctx_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "PLUGIN_CTX_MARKER_14\n");
+    }
+
+    const sdir_p = try std.fs.path.join(gpa, &.{ gdir_z, "sessions" });
+    defer gpa.free(sdir_p);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_z });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try agent.Session.create(&allocs, io, .{ .sessions_dir = sdir_p }, &ext, &reg);
+    defer sess.deinit();
+
+    const sha_initial = sess.l0_prefix_sha256;
+    try std.testing.expect(std.mem.indexOf(u8, sess.l0_system_prompt, "PLUGIN_CTX_MARKER_14") != null);
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    const st_on = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"mcp/status\",\"params\":{}}");
+    defer gpa.free(st_on.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, st_on.response_json, "\"enabled\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st_on.response_json, "\"psrv\"") != null);
+
+    // Disable plugin -> ext/reload drops plugin MCP & settings, session/new rebuilds L0 prefix without CTX.md
+    const st_file_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", "state.json" });
+    defer gpa.free(st_file_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, st_file_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[\"ctxplug\"]}\n");
+    }
+    const rel_dis = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel_dis.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rel_dis.response_json, "\"changed\":true") != null);
+
+    const st_off = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"mcp/status\",\"params\":{}}");
+    defer gpa.free(st_off.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, st_off.response_json, "\"enabled\":false") != null);
+
+    const new_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(new_res.response_json);
+    try std.testing.expect(!std.mem.eql(u8, &sha_initial, &sess.l0_prefix_sha256));
+    try std.testing.expect(std.mem.indexOf(u8, sess.l0_system_prompt, "PLUGIN_CTX_MARKER_14") == null);
+
+    // Re-enable plugin, reload, then toggle mcp.enabled=false while plugins/.lock is held exclusively -> mcp/status shows enabled:false
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, st_file_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[]}\n");
+    }
+    const rel_ena = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel_ena.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rel_ena.response_json, "\"changed\":true") != null);
+
+    const lock_p = try std.fs.path.join(gpa, &.{ gdir_z, "plugins", ".lock" });
+    defer gpa.free(lock_p);
+    var lk_f = try std.Io.Dir.createFileAbsolute(io, lock_p, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+    defer lk_f.close(io);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.flock(lk_f.handle, @as(i32, @intCast(std.posix.LOCK.EX | std.posix.LOCK.NB)))));
+    defer _ = std.posix.system.flock(lk_f.handle, @as(i32, @intCast(std.posix.LOCK.UN)));
+
+    const cset_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"config/set\",\"params\":{\"key\":\"mcp.enabled\",\"value\":\"false\",\"persist\":false}}");
+    defer gpa.free(cset_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cset_res.response_json, "\"ok\":true") != null);
+
+    const st_locked = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"mcp/status\",\"params\":{}}");
+    defer gpa.free(st_locked.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, st_locked.response_json, "\"enabled\":false") != null);
+}
+
+test "pass 15: ext/reload preserves session model lifetime, model/select keeps plugin effort provenance, session/new stages/recomputes limits and reports lock contention, and OOM reload stays atomic" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Empty config: config/get returns "qwen-35b" before AND after no-op ext/reload (no UAF)
+    {
+        var ext_empty = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = "" });
+        defer ext_empty.deinit();
+        var reg_empty = try agent.Registry.init(gpa, false);
+        defer reg_empty.deinit();
+        const allocs_empty = mem_mod.Allocators.init(gpa);
+        const sess_empty = try agent.Session.create(&allocs_empty, io, .{ .model = ext_empty.config.model }, &ext_empty, &reg_empty);
+        defer sess_empty.deinit();
+        var hub_e = SubscriptionHub.init(gpa, io, 8);
+        defer hub_e.deinit();
+        var adm_e: RpcDispatcher = .{ .session = sess_empty, .hub = &hub_e, .role = .admin };
+
+        const cg1 = try adm_e.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"config/get\",\"params\":{}}");
+        defer gpa.free(cg1.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, cg1.response_json, "\"model\":\"qwen-35b\"") != null);
+
+        const er1 = try adm_e.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ext/reload\",\"params\":{}}");
+        defer gpa.free(er1.response_json);
+
+        const cg2 = try adm_e.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"config/get\",\"params\":{}}");
+        defer gpa.free(cg2.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, cg2.response_json, "\"model\":\"qwen-35b\"") != null);
+    }
+
+    // 2. Startup alias resolution, effort provenance on model/select, staged session/new + compaction/limits + lock busy
+    try tmp.dir.createDirPath(io, "gcfg15/plugins/p15");
+    try tmp.dir.createDirPath(io, "gcfg15/plugins/p15/skills/s15");
+    try tmp.dir.createDirPath(io, "gcfg15/sessions_ok");
+    const gdir = try tmp.dir.realPathFileAlloc(io, "gcfg15", gpa);
+    defer gpa.free(gdir);
+    for ([_][]const u8{ "plugins", "plugins/p15", "plugins/p15/skills", "plugins/p15/skills/s15", "sessions_ok" }) |sub| {
+        const sp = try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    {
+        var gd = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer gd.close(io);
+        try gd.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"models\":{\"old\":{\"context_window\":65536},\"qwen-35b\":{\"context_window\":8192}}}\n");
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p15", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "{\"name\":\"p15\",\"version\":\"1.0.0\",\"skills\":\"skills\",\"settings\":{\"model\":\"qwen-fn\",\"effort\":\"low\",\"compaction\":{\"enabled\":false,\"reserve_tokens\":6000,\"keep_recent_tokens\":1111}}}\n",
+        );
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p15", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+    const sk_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p15", "skills", "s15", "SKILL.md" });
+    defer gpa.free(sk_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, sk_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "---\nname: s15\ndescription: skill 15\n---\nBody\n");
+    }
+
+    const sdir_ok = try std.fs.path.join(gpa, &.{ gdir, "sessions_ok" });
+    defer gpa.free(sdir_ok);
+
+    // 2a. Startup with settings.model="qwen-fn" resolves consistently to "qwen-flash"
+    {
+        var ext_al = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+        defer ext_al.deinit();
+        var reg_al = try agent.Registry.init(gpa, false);
+        defer reg_al.deinit();
+        const allocs_al = mem_mod.Allocators.init(gpa);
+        const sess_al = try agent.Session.create(&allocs_al, io, .{ .model = ext_al.config.model, .sessions_dir = sdir_ok }, &ext_al, &reg_al);
+        defer sess_al.deinit();
+        var hub_al = SubscriptionHub.init(gpa, io, 8);
+        defer hub_al.deinit();
+        var adm_al: RpcDispatcher = .{ .session = sess_al, .hub = &hub_al, .role = .admin };
+
+        const cg_al = try adm_al.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"config/get\",\"params\":{}}");
+        defer gpa.free(cg_al.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, cg_al.response_json, "\"model\":\"qwen-flash\"") != null);
+
+        // model/select without effort must keep effort source=plugin and not write effort into config.json
+        const ms_al = try adm_al.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"model/select\",\"params\":{\"model\":\"qwen-27b\",\"persist\":true}}");
+        defer gpa.free(ms_al.response_json);
+        const exp_eff = try adm_al.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"config/explain\",\"params\":{\"key\":\"effort\"}}");
+        defer gpa.free(exp_eff.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, exp_eff.response_json, "\"source\":\"plugin\"") != null);
+        const raw_cfg = try std.Io.Dir.cwd().readFileAlloc(io, cfg_p, gpa, .limited(4096));
+        defer gpa.free(raw_cfg);
+        try std.testing.expect(std.mem.indexOf(u8, raw_cfg, "\"effort\"") == null);
+    }
+
+    // 2b. Plugin with "old" (65536) & compaction overrides -> fallback "qwen-35b" (8192) on disable
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"models\":{\"old\":{\"context_window\":65536},\"qwen-35b\":{\"context_window\":8192}}}\n");
+    }
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "{\"name\":\"p15\",\"version\":\"1.0.0\",\"skills\":\"skills\",\"settings\":{\"model\":\"old\",\"effort\":\"low\",\"compaction\":{\"enabled\":false,\"reserve_tokens\":6000,\"keep_recent_tokens\":1111}}}\n",
+        );
+    }
+    const bad_sdir = try std.fs.path.join(gpa, &.{ gdir, "bad_sessions_file" });
+    defer gpa.free(bad_sdir);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, bad_sdir, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "not a dir");
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    var allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .model = ext.config.model,
+        .sessions_dir = bad_sdir,
+        .compaction_enabled = ext.config.compaction_enabled,
+        .reserve_tokens = ext.config.compaction_reserve_tokens,
+        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    const cs_init = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/context_stats\",\"params\":{}}");
+    defer gpa.free(cs_init.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cs_init.response_json, "\"context_window\":65536") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_init.response_json, "\"reserve_tokens\":6000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_init.response_json, "\"keep_recent_tokens\":1111") != null);
+
+    // Disable plugin, test failed session/new due to bad_sessions_file -> session/config remain untouched
+    const state_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "state.json" });
+    defer gpa.free(state_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, state_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[\"p15\"]}\n");
+    }
+    try std.testing.expectError(error.NotDir, admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/new\",\"params\":{}}"));
+    const exp_after_fail = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"config/explain\",\"params\":{\"key\":\"model\"}}");
+    defer gpa.free(exp_after_fail.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, exp_after_fail.response_json, "\"source\":\"plugin\"") != null);
+
+    // Restore valid sessions_dir, hold exclusive plugin lock -> session/new returns session_busy (-32011)
+    gpa.free(sess.sessions_dir_owned);
+    sess.sessions_dir_owned = try gpa.dupe(u8, sdir_ok);
+    const lock_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", ".lock" });
+    defer gpa.free(lock_p);
+    {
+        var lk_f = try std.Io.Dir.createFileAbsolute(io, lock_p, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+        defer lk_f.close(io);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.flock(lk_f.handle, @as(i32, @intCast(std.posix.LOCK.EX | std.posix.LOCK.NB)))));
+        defer _ = std.posix.system.flock(lk_f.handle, @as(i32, @intCast(std.posix.LOCK.UN)));
+
+        const sn_busy = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_busy.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sn_busy.response_json, "-32011") != null);
+    }
+
+    // Now session/new succeeds -> model falls back to "qwen-35b", window=8192, compaction=builtin (16384/20000), effort=builtin
+    const sn_ok = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(sn_ok.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sn_ok.response_json, "\"session_ready\":true") != null);
+
+    const cs_new = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"session/context_stats\",\"params\":{}}");
+    defer gpa.free(cs_new.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cs_new.response_json, "\"context_window\":8192") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_new.response_json, "\"reserve_tokens\":16384") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_new.response_json, "\"keep_recent_tokens\":20000") != null);
+
+    const exp_eff2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"config/explain\",\"params\":{\"key\":\"effort\"}}");
+    defer gpa.free(exp_eff2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, exp_eff2.response_json, "\"source\":\"builtin\"") != null);
+
+    // 3. Re-enable plugin -> reloadExtensions under FailingAllocator keeps registries/L1 intact until retry succeeds
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, state_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[]}\n");
+    }
+    var oom_seen = false;
+    var reloaded_ok = false;
+    var r_fi: usize = 0;
+    while (r_fi < 512) : (r_fi += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = r_fi });
+        allocs.l0 = fa.allocator();
+        ext.l0 = fa.allocator();
+        ext.config.l0 = fa.allocator();
+        const r_res = sess.reloadExtensions(fa.allocator());
+        allocs.l0 = gpa;
+        ext.l0 = gpa;
+        ext.config.l0 = gpa;
+        if (r_res) |rep| {
+            fa.allocator().free(rep.delta);
+            try std.testing.expect(rep.changed);
+            reloaded_ok = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            oom_seen = true;
+            try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ext.skills.items.len);
+        }
+    }
+    try std.testing.expect(oom_seen);
+    try std.testing.expect(reloaded_ok);
+    try std.testing.expectEqual(@as(usize, 1), sess.history.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ext.skills.items.len);
+}
+
+test "pass 16: single-hop alias resolution, endpoint/max_tokens refresh on session/new, WAL active model on turn_accepted, and explicit host model preservation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "gcfg16/plugins/p16");
+    try tmp.dir.createDirPath(io, "gcfg16/sessions");
+    const gdir = try tmp.dir.realPathFileAlloc(io, "gcfg16", gpa);
+    defer gpa.free(gdir);
+    for ([_][]const u8{ "plugins", "plugins/p16", "sessions" }) |sub| {
+        const sp = try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    {
+        var gd = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer gd.close(io);
+        try gd.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "{\"models\":{\"a\":{\"api_model_id\":\"b\",\"context_window\":12345,\"max_output_tokens\":128,\"endpoint\":\"http://127.0.0.1:18111/v1\"},\"b\":{\"api_model_id\":\"c\",\"context_window\":54321,\"max_output_tokens\":999,\"endpoint\":\"http://127.0.0.1:18222/v1\"},\"qwen-35b\":{\"max_output_tokens\":1000,\"endpoint\":\"http://127.0.0.1:18333/v1\"}}}\n",
+        );
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p16", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"p16\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"a\"}}\n");
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p16", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+
+    // 1. Chained profiles a->b->c resolve once to "b", keep "a" caps/endpoint, record active model on turn_accepted, then refresh on session/new
+    {
+        var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+        defer ext.deinit();
+        var reg = try agent.Registry.init(gpa, false);
+        defer reg.deinit();
+        const allocs = mem_mod.Allocators.init(gpa);
+        const a_prof = ext.config.activeModelProfile().?;
+        const sess = try agent.Session.create(&allocs, io, .{
+            .endpoint_url = ext.config.effectiveEndpoint(),
+            .model = ext.config.model,
+            .sessions_dir = sdir,
+            .max_tokens_output = a_prof.max_output_tokens,
+            .max_tokens_output_from_profile = true,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        try std.testing.expectEqualStrings("b", sess.cfg.model);
+        try std.testing.expectEqualStrings("http://127.0.0.1:18111/v1", sess.cfg.endpoint_url);
+        try std.testing.expectEqual(@as(u32, 12345), sess.cfg.context_window);
+        try std.testing.expectEqual(@as(u32, 128), sess.cfg.max_tokens_output);
+        try std.testing.expectEqual(@as(u32, 128), sess.active_max_output_tokens);
+
+        var hub = SubscriptionHub.init(gpa, io, 8);
+        defer hub.deinit();
+        var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+        // Disable plugin -> ext/reload changes ext.config.model to qwen-35b, while active session stays on "b"
+        const st_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "state.json" });
+        defer gpa.free(st_p);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, st_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"disabled\":[\"p16\"]}\n");
+        }
+        const rel_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ext/reload\",\"params\":{}}");
+        defer gpa.free(rel_res.response_json);
+
+        try std.testing.expectEqualStrings("b", sess.cfg.model);
+        try std.testing.expectEqualStrings("qwen-35b", ext.config.model);
+
+        // session/new refreshes model ("qwen-35b"), endpoint ("http://127.0.0.1:18333/v1"), AND cfg.max_tokens_output (1000)
+        const sn_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_res.response_json);
+        try std.testing.expectEqualStrings("qwen-35b", sess.cfg.model);
+        try std.testing.expectEqualStrings("http://127.0.0.1:18333/v1", sess.cfg.endpoint_url);
+        try std.testing.expectEqual(@as(u32, 1000), sess.cfg.max_tokens_output);
+        try std.testing.expectEqual(@as(u32, 1000), sess.active_max_output_tokens);
+    }
+
+    // 2. Explicit host model override stays preserved across session/new when ext.config.model is builtin
+    {
+        var ext_h = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = "" });
+        defer ext_h.deinit();
+        var reg_h = try agent.Registry.init(gpa, false);
+        defer reg_h.deinit();
+        const allocs_h = mem_mod.Allocators.init(gpa);
+        const sess_h = try agent.Session.create(&allocs_h, io, .{
+            .model = "mock-host-model",
+            .sessions_dir = sdir,
+        }, &ext_h, &reg_h);
+        defer sess_h.deinit();
+        var hub_h = SubscriptionHub.init(gpa, io, 8);
+        defer hub_h.deinit();
+        var admin_h: RpcDispatcher = .{ .session = sess_h, .hub = &hub_h, .role = .admin };
+        const sn_h = try admin_h.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_h.response_json);
+        try std.testing.expectEqualStrings("mock-host-model", sess_h.cfg.model);
+    }
+}
+
+test "native plugin pass 17: provider switch alias re-resolution, verified model endpoint probe, and failed persist rollback" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv1 = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv1.deinit(io);
+    const url1 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv1.socket.address.getPort()});
+    defer gpa.free(url1);
+
+    var srv2 = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv2.deinit(io);
+    const url2 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv2.socket.address.getPort()});
+    defer gpa.free(url2);
+
+    const HitMock = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        count: usize,
+        payload: []const u8,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (0..self.count) |_| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ self.payload.len, self.payload },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    var mock1: HitMock = .{
+        .io = io,
+        .server = srv1,
+        .count = 2, // 1 for models/refresh on p1 + 1 for verified rollback test
+        .payload =
+        \\{"object":"list","data":[
+        \\  {"id":"model-1","context_length":16000,"max_output_tokens":2048,"supports_vision":false,"supports_reasoning":true},
+        \\  {"id":"non-reason","context_length":8000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+        ,
+    };
+    var mock2: HitMock = .{
+        .io = io,
+        .server = srv2,
+        .count = 1, // 1 for verified selection of profile a2 at url2
+        .payload =
+        \\{"object":"list","data":[
+        \\  {"id":"model-2","context_length":32000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+        ,
+    };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, HitMock.serveTask, .{&mock1});
+    try group.concurrent(io, HitMock.serveTask, .{&mock2});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "p1",
+        \\  "model": "p1/same",
+        \\  "providers": {{
+        \\    "p1": {{ "base_url": "{s}", "api_key": "sk-p1" }},
+        \\    "p2": {{ "base_url": "{s}", "api_key": "sk-p2" }}
+        \\  }},
+        \\  "models": {{
+        \\    "p1/same": {{ "api_model_id": "model-1", "context_window": 16000, "max_output_tokens": 2048, "supports_vision": false, "supports_reasoning_effort": true }},
+        \\    "p2/same": {{ "api_model_id": "model-2", "context_window": 32000, "max_output_tokens": 4096, "supports_vision": true, "supports_reasoning_effort": true }},
+        \\    "p1/a2": {{ "api_model_id": "model-2", "endpoint": "{s}", "context_window": 32000, "max_output_tokens": 4096 }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url1, url2, url2 },
+    );
+    defer gpa.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1. Provider switch re-resolves activeModelSpec ("same") to p2's "model-2" and back to "model-1"
+    try std.testing.expectEqualStrings("model-1", sess.cfg.model);
+    const sw2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"provider/select\",\"params\":{\"provider\":\"p2\",\"persist\":false,\"refresh\":false}}");
+    defer gpa.free(sw2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sw2.response_json, "\"model\":\"model-2\"") != null);
+    try std.testing.expectEqualStrings("model-2", sess.cfg.model);
+    try std.testing.expectEqual(@as(u32, 32000), sess.cfg.context_window);
+    const pg2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/get\",\"params\":{}}");
+    defer gpa.free(pg2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, pg2.response_json, "\"model\":\"model-2\"") != null);
+
+    const sw1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"provider/select\",\"params\":{\"provider\":\"p1\",\"persist\":false,\"refresh\":false}}");
+    defer gpa.free(sw1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sw1.response_json, "\"model\":\"model-1\"") != null);
+    try std.testing.expectEqualStrings("model-1", sess.cfg.model);
+
+    // 2. Refresh p1 base catalog (hits srv1 once), then selectVerifiedModel("p1", "a2") probes ONLY srv2 (hits srv1 remains 1, srv2 == 1) and preserves discovered p1/non-reason
+    const ref_p1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/refresh\",\"params\":{\"provider\":\"p1\"}}");
+    defer gpa.free(ref_p1.response_json);
+    try std.testing.expectEqual(@as(u32, 1), mock1.hits.load(.acquire));
+
+    const ver_a2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"model\":\"a2\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(ver_a2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ver_a2.response_json, "\"model\":\"model-2\"") != null);
+    try std.testing.expectEqualStrings("model-2", sess.cfg.model);
+    try std.testing.expectEqualStrings(url2, sess.cfg.endpoint_url);
+    try std.testing.expectEqual(@as(u32, 1), mock1.hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), mock2.hits.load(.acquire));
+    try std.testing.expect(ext.config.getModelProfileForProvider("p1", "non-reason") != null);
+
+    // 3. Switch to unprofiled "custom-unprofiled" with effort=.low, then force persist failure (ConfigFileTooLarge)
+    const unprof = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"model\":\"custom-unprofiled\",\"effort\":\"low\",\"persist\":false}}");
+    defer gpa.free(unprof.response_json);
+    try std.testing.expectEqualStrings("custom-unprofiled", sess.cfg.model);
+    try std.testing.expectEqual(agent.EffortLevel.low, sess.active_effort);
+
+    const big_buf = try gpa.alloc(u8, 1024 * 1024 + 64);
+    defer gpa.free(big_buf);
+    @memset(big_buf, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = big_buf });
+
+    // 3a. Non-verified persist failure rolls back cleanly leaving session owned_model/spec valid and restoring original model/effort
+    try std.testing.expectError(error.ConfigFileTooLarge, sess.selectModelForProvider("p1", "same", .high, true));
+    try std.testing.expectEqualStrings("custom-unprofiled", sess.cfg.model);
+    try std.testing.expectEqual(agent.EffortLevel.low, sess.active_effort);
+
+    // 3b. Verified persist failure to non-reasoning model restores both original model AND active_effort == .low
+    try std.testing.expectError(error.ConfigFileTooLarge, sess.selectVerifiedModel("p1", "non-reason", null, true));
+    try std.testing.expectEqualStrings("custom-unprofiled", sess.cfg.model);
+    try std.testing.expectEqual(agent.EffortLevel.low, sess.active_effort);
+    try std.testing.expectEqual(@as(u32, 2), mock1.hits.load(.acquire));
+}
+
+test "native plugin pass 18: explicit llm.endpoint override, owned prompt overrides across session/new, catalog refresh endpoint, and full rollback" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_prov = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_prov.deinit(io);
+    const url_prov = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_prov.socket.address.getPort()});
+    defer gpa.free(url_prov);
+
+    var srv_prof = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_prof.deinit(io);
+    const url_prof = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_prof.socket.address.getPort()});
+    defer gpa.free(url_prof);
+
+    const HitMock = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        count: usize,
+        payload: []const u8,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (0..self.count) |_| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ self.payload.len, self.payload },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    var mock_prov: HitMock = .{
+        .io = io,
+        .server = srv_prov,
+        .count = 2, // 1 for models/refresh while on profile endpoint + 1 for verified failure rollback
+        .payload =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":16000,"max_output_tokens":2048,"supports_vision":false,"supports_reasoning":true},
+        \\  {"id":"one/nested","context_length":32000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"extra-prov","context_length":16000,"max_output_tokens":2048,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+        ,
+    };
+    var mock_prof: HitMock = .{
+        .io = io,
+        .server = srv_prof,
+        .count = 1, // only 1 if profile endpoint probed, 0 needed if using provider endpoint for ordinary refresh
+        .payload =
+        \\{"object":"list","data":[
+        \\  {"id":"prof-only","context_length":8000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":true}
+        \\]}
+        ,
+    };
+    // We don't start mock_prof until/unless probed; verify ordinary refresh NEVER dials srv_prof!
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, HitMock.serveTask, .{&mock_prov});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+
+    // 1. Owned project_context & memory_index survive caller buffer free + mutation across session/new
+    {
+        const pc_buf = try gpa.dupe(u8, "OWNED_CTX_GUARD_V18");
+        const mi_buf = try gpa.dupe(u8, "OWNED_MEM_GUARD_V18");
+        var ext_o = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = "" });
+        defer ext_o.deinit();
+        var reg_o = try agent.Registry.init(gpa, false);
+        defer reg_o.deinit();
+        const allocs_o = mem_mod.Allocators.init(gpa);
+        const sess_o = try agent.Session.create(&allocs_o, io, .{
+            .project_context = pc_buf,
+            .memory_index = mi_buf,
+            .sessions_dir = sdir,
+        }, &ext_o, &reg_o);
+        defer sess_o.deinit();
+        @memset(pc_buf, 'X');
+        @memset(mi_buf, 'Y');
+        gpa.free(pc_buf);
+        gpa.free(mi_buf);
+
+        var hub_o = SubscriptionHub.init(gpa, io, 8);
+        defer hub_o.deinit();
+        var admin_o: RpcDispatcher = .{ .session = sess_o, .hub = &hub_o, .role = .admin };
+        const sn_o = try admin_o.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_o.response_json);
+        const rebuilt_p = sess_o.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, rebuilt_p, "OWNED_CTX_GUARD_V18") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rebuilt_p, "OWNED_MEM_GUARD_V18") != null);
+    }
+
+    // 2. Explicit llm.endpoint config/set, configured model discovery visibility, provider-wide refresh endpoint, and plugin rollback provenance
+    try tmp.dir.createDirPath(io, "plugins/p18rpc");
+    for ([_][]const u8{ "", "plugins", "plugins/p18rpc" }) |sub| {
+        const sp = if (sub.len == 0) try gpa.dupe(u8, gdir) else try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p18rpc", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"p18rpc\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"shared\"}}\n");
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p18rpc", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}", "api_key": "sk-one" }}
+        \\  }},
+        \\  "models": {{
+        \\    "one/shared": {{ "api_model_id": "shared", "endpoint": "{s}", "context_window": 48000, "max_output_tokens": 2048 }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_prov, url_prof },
+    );
+    defer gpa.free(cfg_json);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 2a. Session started at one/shared (profile endpoint url_prof); ordinary models/refresh must query url_prov and keep both one/shared & one/nested visible!
+    try std.testing.expectEqualStrings(url_prof, sess.cfg.endpoint_url);
+    const ref = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(ref.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ref.response_json, "\"api_model_id\":\"shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ref.response_json, "\"id\":\"one/nested\"") != null);
+    try std.testing.expectEqual(@as(u32, 1), mock_prov.hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), mock_prof.hits.load(.acquire));
+
+    // 2b. config/set llm.endpoint preserves explicit_endpoint_override across upsertProvider!
+    const ep_override_url = "http://127.0.0.1:19999/v1";
+    const set_ep_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"config/set\",\"params\":{{\"key\":\"llm.endpoint\",\"value\":\"{s}\",\"persist\":false}}}}", .{ep_override_url});
+    defer gpa.free(set_ep_req);
+    const set_ep = try admin.dispatchLine(gpa, set_ep_req);
+    defer gpa.free(set_ep.response_json);
+    const pg_ep = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"provider/get\",\"params\":{}}");
+    defer gpa.free(pg_ep.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, pg_ep.response_json, ep_override_url) != null);
+    try std.testing.expectEqualStrings(ep_override_url, sess.cfg.endpoint_url);
+    // Reset explicit override back via provider.base_url for rollback test below
+    const rst_ep_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"config/set\",\"params\":{{\"key\":\"provider.base_url\",\"value\":\"{s}\",\"persist\":false}}}}", .{url_prov});
+    defer gpa.free(rst_ep_req);
+    const rst_ep = try admin.dispatchLine(gpa, rst_ep_req);
+    defer gpa.free(rst_ep.response_json);
+
+    // 2c. Disable plugin supplying model default + ext/reload; active session keeps "shared", ext.config.model reverts to builtin,
+    //     and a failed persisted verified selection restores BOTH session model ("shared") AND ext.config provenance!
+    const st_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "state.json" });
+    defer gpa.free(st_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, st_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[\"p18rpc\"]}\n");
+    }
+    const rel = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel.response_json);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    const ext_model_before_fail = try gpa.dupe(u8, ext.config.model);
+    defer gpa.free(ext_model_before_fail);
+    const ext_prov_before_fail = ext.config.provenance.get("model");
+
+    const big_buf = try gpa.alloc(u8, 1024 * 1024 + 64);
+    defer gpa.free(big_buf);
+    @memset(big_buf, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = big_buf });
+
+    try std.testing.expectError(error.ConfigFileTooLarge, sess.selectVerifiedModel("one", "extra-prov", null, true));
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings(ext_model_before_fail, ext.config.model);
+    try std.testing.expectEqual(ext_prov_before_fail, ext.config.provenance.get("model"));
+    try std.testing.expectEqual(@as(u32, 2), mock_prov.hits.load(.acquire));
+}
+
+test "native plugin pass 19: empty provider base_url verify guard, chained model_spec & effort_only, colliding shared alias, provider.base_url active spec, p/p/foo single strip, and custom context_window survival" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const HitMock19 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        count: usize,
+        status: u16 = 200,
+        payload: []const u8,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (0..self.count) |_| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+                const status_text: []const u8 = if (self.status == 404) "404 Not Found" else "200 OK";
+                try w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ status_text, self.payload.len, self.payload },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_a = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_a.deinit(io);
+    const url_a = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_a.socket.address.getPort()});
+    defer gpa.free(url_a);
+
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_manual = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_manual.deinit(io);
+    const url_manual = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_manual.socket.address.getPort()});
+    defer gpa.free(url_manual);
+
+    var mock_a: HitMock19 = .{ .io = io, .server = srv_a, .count = 1, .payload = "{\"object\":\"list\",\"data\":[{\"id\":\"a-wire\",\"context_length\":32000,\"max_output_tokens\":4096}]}" };
+    var mock_one: HitMock19 = .{
+        .io = io,
+        .server = srv_one,
+        .count = 5, // models/refresh + exact colliding shared ModelNotFound + @discovered:shared verify + custom ctx refresh 1 + optional extra
+        .payload =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":32000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"m1","context_length":16000,"max_output_tokens":2048,"supports_vision":false,"supports_reasoning":true}
+        \\]}
+        ,
+    };
+    var mock_manual: HitMock19 = .{ .io = io, .server = srv_manual, .count = 1, .status = 404, .payload = "{}" };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, HitMock19.serveTask, .{&mock_a});
+    try group.concurrent(io, HitMock19.serveTask, .{&mock_one});
+    try group.concurrent(io, HitMock19.serveTask, .{&mock_manual});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "plugins/p19rpc");
+    for ([_][]const u8{ "", "plugins", "plugins/p19rpc" }) |sub| {
+        const sp = if (sub.len == 0) try gpa.dupe(u8, gdir) else try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p19rpc", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"p19rpc\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"other-default\"}}\n");
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p19rpc", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "emptyprov",
+        \\  "providers": {{
+        \\    "emptyprov": {{ "base_url": "{s}", "api_key": "sk-empty" }},
+        \\    "one": {{ "base_url": "{s}", "api_key": "sk-one" }},
+        \\    "p": {{ "base_url": "{s}", "api_key": "sk-p", "manual_model": "p/foo" }}
+        \\  }},
+        \\  "models": {{
+        \\    "emptyprov/a": {{ "api_model_id": "a-wire", "endpoint": "{s}", "context_window": 32000 }},
+        \\    "one/a": {{ "api_model_id": "b", "context_window": 48000, "supports_reasoning": true }},
+        \\    "one/b": {{ "api_model_id": "c", "context_window": 64000, "supports_reasoning": true }},
+        \\    "one/shared": {{ "api_model_id": "shared-wire", "context_window": 48000, "supports_reasoning": true }},
+        \\    "one/shared-ep": {{ "api_model_id": "m1", "endpoint": "{s}", "context_window": 48000, "supports_reasoning": true }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_a, url_one, url_manual, url_a, url_a },
+    );
+    defer gpa.free(cfg_json);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1. Empty ext endpoint + active profile `emptyprov/a` (url_a) must NOT probe url_a when verifying unconfigured `b`.
+    try sess.selectModelForProvider("emptyprov", "a", null, false);
+    try std.testing.expectEqualStrings(url_a, sess.cfg.endpoint_url);
+    if (ext.config.endpoint.len > 0) ext.config.l0.free(ext.config.endpoint);
+    ext.config.endpoint = &.{};
+    const err_b = sess.selectVerifiedModel("emptyprov", "b", null, false);
+    try std.testing.expect(if (err_b) |_| false else |_| true);
+    try std.testing.expectEqual(@as(u32, 0), mock_a.hits.load(.acquire));
+
+    // 2. Chained profiles `one/a -> b -> c`: provider/get exposes model_spec="a", and effort changes keep model="b".
+    const sel_a = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"a\",\"effort\":\"high\",\"persist\":false}}");
+    defer gpa.free(sel_a.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sel_a.response_json, "\"model\":\"b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sel_a.response_json, "\"model_spec\":\"a\"") != null);
+    try std.testing.expectEqualStrings("b", sess.cfg.model);
+
+    const eff_only = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"a\",\"effort\":\"low\",\"effort_only\":true,\"persist\":false}}");
+    defer gpa.free(eff_only.response_json);
+    try std.testing.expectEqualStrings("b", sess.cfg.model);
+    try std.testing.expectEqual(agent.EffortLevel.low, sess.active_effort);
+
+    const eff_only_stale = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"b\",\"effort\":\"medium\",\"effort_only\":true,\"persist\":false}}");
+    defer gpa.free(eff_only_stale.response_json);
+    try std.testing.expectEqualStrings("b", sess.cfg.model);
+    try std.testing.expectEqual(agent.EffortLevel.medium, sess.active_effort);
+
+    // 3. Colliding configured `one/shared` (`shared-wire`) when `/models` advertises `"shared"`: verified select of exact `"shared"` rejects cleanly, while `@discovered:shared` selects `"shared"`.
+    const ref_one = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(ref_one.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ref_one.response_json, "\"id\":\"@discovered:shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ref_one.response_json, "\"api_model_id\":\"shared\"") != null);
+    const sel_shared_err = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(sel_shared_err.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sel_shared_err.response_json, "ModelNotFound") != null);
+    const sel_shared = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(sel_shared.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sel_shared.response_json, "\"model\":\"shared\"") != null);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+
+    // 4. `config/set provider.base_url` after ext/reload resolves against session active spec (`shared-ep` -> url_a), not `ext.config.model`.
+    const sel_ep = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared-ep\",\"persist\":false}}");
+    defer gpa.free(sel_ep.response_json);
+    try std.testing.expectEqualStrings(url_a, sess.cfg.endpoint_url);
+    const st_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "state.json" });
+    defer gpa.free(st_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, st_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[\"p19rpc\"]}\n");
+    }
+    const rel = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel.response_json);
+    const upd_base = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"config/set\",\"params\":{\"key\":\"provider.base_url\",\"value\":\"http://127.0.0.1:19998/v1\",\"persist\":false}}");
+    defer gpa.free(upd_base.response_json);
+    try std.testing.expectEqualStrings(url_a, sess.cfg.endpoint_url);
+
+    // 5. `selectVerifiedModel(null, "p/p/foo", ...)` on manual model `"p/foo"` strips `"p/"` once and selects `"p/foo"`.
+    try sess.selectVerifiedModel(null, "p/p/foo", null, false);
+    try std.testing.expectEqualStrings("p/foo", sess.cfg.model);
+    try std.testing.expectEqual(@as(u32, 1), mock_manual.hits.load(.acquire));
+
+    // 6. Explicit SessionConfig.context_window=99000 survives ordinary models/refresh and effort_only updates.
+    var ext_c = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext_c.deinit();
+    try ext_c.config.setKey("model", "one/m1", .cli);
+    var reg_c = try agent.Registry.init(gpa, false);
+    defer reg_c.deinit();
+    const sess_c = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext_c.config.effectiveEndpoint(),
+        .model = ext_c.config.model,
+        .api_key = ext_c.config.api_key,
+        .context_window = 99000,
+    }, &ext_c, &reg_c);
+    defer sess_c.deinit();
+    try std.testing.expect(!sess_c.context_window_from_profile);
+
+    var admin_c: RpcDispatcher = .{ .session = sess_c, .hub = &hub, .role = .admin };
+    const ref_c = try admin_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(ref_c.response_json);
+    try std.testing.expectEqual(@as(u32, 99000), sess_c.cfg.context_window);
+    const eff_c = try admin_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"model/select\",\"params\":{\"model\":\"m1\",\"effort\":\"low\",\"effort_only\":true,\"persist\":false}}");
+    defer gpa.free(eff_c.response_json);
+    try std.testing.expectEqual(@as(u32, 99000), sess_c.cfg.context_window);
+}
+
+test "native plugin pass 20: persisted @discovered wire model survives restart, session/new retains wire endpoint under colliding discovery, and mid-request dual collision retains verified selection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const SeqMock20 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const []const u8,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |body| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_prof = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_prof.deinit(io);
+    const url_prof = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_prof.socket.address.getPort()});
+    defer gpa.free(url_prof);
+
+    const body_shared_only =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":32000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const body_dual =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":32000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"shared-wire","context_length":64000,"max_output_tokens":4096,"supports_vision":false,"supports_reasoning":true}
+        \\]}
+    ;
+    const resps = [_][]const u8{
+        body_shared_only, // hit 1: models/refresh on one
+        body_shared_only, // hit 2: models/refresh on two
+        body_dual, // hit 3: verified select of "shared" mid-request on two when shared-wire appears!
+        body_shared_only, // hit 4: persist=true select of "@discovered:shared" on two for restart check
+    };
+    var mock_one: SeqMock20 = .{ .io = io, .server = srv_one, .responses = &resps };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock20.serveTask, .{&mock_one});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "model": "shared",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}", "api_key": "sk-one" }},
+        \\    "two": {{ "base_url": "{s}", "api_key": "sk-two" }}
+        \\  }},
+        \\  "models": {{
+        \\    "one/shared": {{ "api_model_id": "shared-wire", "endpoint": "{s}", "context_window": 64000, "supports_reasoning": true }},
+        \\    "two/shared": {{ "api_model_id": "shared-wire", "context_window": 64000, "supports_reasoning": true }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_one, url_one, url_prof },
+    );
+    defer gpa.free(cfg_json);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    // 1. session/new keeps wire endpoint (url_prof) when configured `one/shared` (`shared-wire`) collides with discovered `@discovered:shared`.
+    var ext1 = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext1.deinit();
+    var reg1 = try agent.Registry.init(gpa, false);
+    defer reg1.deinit();
+    const allocs1 = mem_mod.Allocators.init(gpa);
+    const sess1 = try agent.Session.create(&allocs1, io, .{
+        .endpoint_url = ext1.config.effectiveEndpoint(),
+        .model = ext1.config.model,
+        .api_key = ext1.config.api_key,
+        .sessions_dir = sdir,
+    }, &ext1, &reg1);
+    defer sess1.deinit();
+    try std.testing.expectEqualStrings("shared-wire", sess1.cfg.model);
+    try std.testing.expectEqualStrings(url_prof, sess1.cfg.endpoint_url);
+
+    var hub1 = SubscriptionHub.init(gpa, io, 8);
+    defer hub1.deinit();
+    var admin1: RpcDispatcher = .{ .session = sess1, .hub = &hub1, .role = .admin };
+
+    const ref1 = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(ref1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ref1.response_json, "\"id\":\"@discovered:shared\"") != null);
+
+    const sn1 = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(sn1.response_json);
+    try std.testing.expectEqualStrings("shared-wire", sess1.cfg.model);
+    try std.testing.expectEqualStrings(url_prof, sess1.cfg.endpoint_url);
+
+    // 2. Mid-request dual collision on `two` (no custom endpoint): response #3 advertises BOTH "shared" and "shared-wire",
+    //    verified select of "@discovered:shared" still retains "@discovered:shared" -> wire "shared",
+    //    AND models/list keeps BOTH "two/shared" ("shared-wire") and "two/@discovered:shared" ("shared") selectable!
+    const ref2 = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"models/refresh\",\"params\":{\"provider\":\"two\"}}");
+    defer gpa.free(ref2.response_json);
+    const sel_mid = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"two\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(sel_mid.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sel_mid.response_json, "\"model\":\"shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sel_mid.response_json, "\"model_spec\":\"@discovered:shared\"") != null);
+    try std.testing.expectEqualStrings("shared", sess1.cfg.model);
+
+    const list_both = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/list\",\"params\":{}}");
+    defer gpa.free(list_both.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, list_both.response_json, "\"qualified_id\":\"two/shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_both.response_json, "\"qualified_id\":\"two/@discovered:shared\"") != null);
+
+    const sel_cfg_alias = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"two\",\"model\":\"shared\",\"persist\":false}}");
+    defer gpa.free(sel_cfg_alias.response_json);
+    try std.testing.expectEqualStrings("shared-wire", sess1.cfg.model);
+    try std.testing.expectEqualStrings(url_one, sess1.cfg.endpoint_url);
+
+    // 3. Persist `@discovered:shared` on `two` and reload fresh ExtManager + Session (without calling /models):
+    //    startup must preserve wire model "shared" instead of reverting to "shared-wire".
+    const sel_persist = try admin1.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"provider\":\"two\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":true}}");
+    defer gpa.free(sel_persist.response_json);
+    try std.testing.expectEqualStrings("shared", sess1.cfg.model);
+
+    var ext2 = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext2.deinit();
+    var reg2 = try agent.Registry.init(gpa, false);
+    defer reg2.deinit();
+    const sess2 = try agent.Session.create(&allocs1, io, .{
+        .endpoint_url = ext2.config.effectiveEndpoint(),
+        .model = ext2.config.model,
+        .api_key = ext2.config.api_key,
+    }, &ext2, &reg2);
+    defer sess2.deinit();
+    var hub2 = SubscriptionHub.init(gpa, io, 8);
+    defer hub2.deinit();
+    var admin2: RpcDispatcher = .{ .session = sess2, .hub = &hub2, .role = .admin };
+    const pg2 = try admin2.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"provider/get\",\"params\":{}}");
+    defer gpa.free(pg2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, pg2.response_json, "\"model\":\"shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg2.response_json, "\"model_spec\":\"@discovered:shared\"") != null);
+    try std.testing.expectEqualStrings(url_one, sess2.cfg.endpoint_url);
+}
+
+test "native plugin pass 21: partial profile capabilities, provider/set wire selection & endpoint isolation, disappeared alias verify rejection, unchanged plugin default across session/new, and explicit effort=off preservation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const SeqMock21 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const []const u8,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |body| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_p1 = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_p1.deinit(io);
+    const url_p1 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_p1.socket.address.getPort()});
+    defer gpa.free(url_p1);
+
+    var srv_p2 = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_p2.deinit(io);
+    const url_p2 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_p2.socket.address.getPort()});
+    defer gpa.free(url_p2);
+
+    var srv_other = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_other.deinit(io);
+    const url_other = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_other.socket.address.getPort()});
+    defer gpa.free(url_other);
+
+    const body_p1 =
+        \\{"object":"list","data":[
+        \\  {"id":"m1","context_length":32000,"max_output_tokens":4096,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"shared","context_length":16000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"reas-1","context_length":64000,"max_output_tokens":8192,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const body_p2_dual =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":16000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"shared-wire","context_length":64000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const body_p2_dropped =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":16000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const resps_p1 = [_][]const u8{
+        body_p1, // hit 1: models/refresh on p1
+        body_p1, // hit 2: provider/probe on p1
+        body_p1, // hit 3: models/refresh on p1 after plugin default test
+    };
+    const resps_p2 = [_][]const u8{
+        body_p2_dual, // hit 1: models/refresh on p2
+        body_p2_dropped, // hit 2: verified select of p2/shared after shared-wire disappeared -> ModelNotFound
+        body_p2_dual, // hit 3: provider/probe on p2
+    };
+    var mock_p1: SeqMock21 = .{ .io = io, .server = srv_p1, .responses = &resps_p1 };
+    var mock_p2: SeqMock21 = .{ .io = io, .server = srv_p2, .responses = &resps_p2 };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock21.serveTask, .{&mock_p1});
+    try group.concurrent(io, SeqMock21.serveTask, .{&mock_p2});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    try tmp.dir.createDirPath(io, "plugins/p21");
+    for ([_][]const u8{ "", "plugins", "plugins/p21" }) |sub| {
+        const sp = if (sub.len == 0) try gpa.dupe(u8, gdir) else try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p21", "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"p21\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"shared\"}}\n");
+    }
+    const inst_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "p21", ".zbit-install.json" });
+    defer gpa.free(inst_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "p1",
+        \\  "effort": "off",
+        \\  "providers": {{
+        \\    "p1": {{ "base_url": "{s}", "api_key": "sk-p1" }},
+        \\    "p2": {{ "base_url": "{s}", "api_key": "sk-p2" }}
+        \\  }},
+        \\  "models": {{
+        \\    "p1/m1": {{ "context_window": 96000 }},
+        \\    "p1/shared": {{ "api_model_id": "shared-wire", "endpoint": "{s}", "context_window": 64000, "supports_reasoning": true }},
+        \\    "p2/shared": {{ "api_model_id": "shared-wire", "context_window": 64000, "supports_reasoning": true }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_p1, url_p2, url_other },
+    );
+    defer gpa.free(cfg_json);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+        .sessions_dir = sdir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 4a. Plugin default "shared" started on configured p1/shared ("shared-wire", url_other) stays intact across refresh + session/new.
+    try std.testing.expectEqualStrings("shared-wire", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_other, sess.cfg.endpoint_url);
+    try std.testing.expectEqual(agent.EffortLevel.off, sess.active_effort);
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1 + 4b. models/refresh on p1 discovers m1 & @discovered:shared, keeping p1/m1 context_window=96000 while inheriting 4096/false/false,
+    //         AND session/new retains unchanged plugin default "shared-wire" & url_other!
+    const ref_p1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"p1\"}}");
+    defer gpa.free(ref_p1.response_json);
+    const sn_keep = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(sn_keep.response_json);
+    try std.testing.expectEqualStrings("shared-wire", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_other, sess.cfg.endpoint_url);
+
+    // 5. Explicit effort=off in config.json remains .off when selecting reasoning-capable m1->reas-1 (without effort param),
+    //    whereas selecting non-reasoning p1/m1 after explicit effort=high clamps then restores .high on reas-1.
+    const sel_m1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"p1\",\"model\":\"m1\",\"persist\":false}}");
+    defer gpa.free(sel_m1.response_json);
+    try std.testing.expectEqual(@as(u32, 96000), sess.cfg.context_window);
+    try std.testing.expectEqual(@as(u32, 4096), sess.active_max_output_tokens);
+    try std.testing.expect(!sess.active_supports_vision);
+    try std.testing.expect(!sess.active_supports_reasoning);
+    try std.testing.expectEqual(agent.EffortLevel.off, sess.active_effort);
+
+    const sel_reas_keep_off = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"p1\",\"model\":\"reas-1\",\"persist\":true}}");
+    defer gpa.free(sel_reas_keep_off.response_json);
+    try std.testing.expectEqual(agent.EffortLevel.off, sess.active_effort);
+
+    const sel_reas_high = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"p1\",\"model\":\"reas-1\",\"effort\":\"high\",\"persist\":false}}");
+    defer gpa.free(sel_reas_high.response_json);
+    try std.testing.expectEqual(agent.EffortLevel.high, sess.active_effort);
+    const sel_clamp = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"provider\":\"p1\",\"model\":\"m1\",\"persist\":false}}");
+    defer gpa.free(sel_clamp.response_json);
+    try std.testing.expectEqual(agent.EffortLevel.off, sess.active_effort);
+    const sel_restore = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"model/select\",\"params\":{\"provider\":\"p1\",\"model\":\"reas-1\",\"persist\":false}}");
+    defer gpa.free(sel_restore.response_json);
+    try std.testing.expectEqual(agent.EffortLevel.high, sess.active_effort);
+
+    // 3. Disappeared wire alias on verify:true: p2 dual discovery exposes p2/shared ("shared-wire"), next refresh drops "shared-wire" -> ModelNotFound!
+    const ref_p2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"models/refresh\",\"params\":{\"provider\":\"p2\"}}");
+    defer gpa.free(ref_p2.response_json);
+    const fail_p2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"model/select\",\"params\":{\"provider\":\"p2\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(fail_p2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, fail_p2.response_json, "\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fail_p2.response_json, "ModelNotFound") != null);
+
+    // 2a. Switch to p2 then provider/probe + provider/set choosing "shared" (where p2/shared -> shared-wire) selects wire "shared" (@discovered:shared)
+    const sel_prov2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"provider/select\",\"params\":{\"id\":\"p2\",\"persist\":false,\"refresh\":false}}");
+    defer gpa.free(sel_prov2.response_json);
+    const pr2_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"provider/probe\",\"params\":{{\"id\":\"p2\",\"base_url\":\"{s}\",\"use_existing\":true}}}}", .{url_p2});
+    defer gpa.free(pr2_req);
+    const pr2_res = try admin.dispatchLine(gpa, pr2_req);
+    defer gpa.free(pr2_res.response_json);
+    const pr2_parsed = try std.json.parseFromSlice(std.json.Value, gpa, pr2_res.response_json, .{});
+    defer pr2_parsed.deinit();
+    const pr2_id = pr2_parsed.value.object.get("result").?.object.get("probe_id").?.integer;
+    const set2_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"provider/set\",\"params\":{{\"probe_id\":{d},\"id\":\"p2\",\"base_url\":\"{s}\",\"use_existing\":true,\"model\":\"shared\"}}}}", .{ pr2_id, url_p2 });
+    defer gpa.free(set2_req);
+    const set2_res = try admin.dispatchLine(gpa, set2_req);
+    defer gpa.free(set2_res.response_json);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_p2, sess.cfg.endpoint_url);
+
+    // 2b. Switch back to p1 then provider/probe + provider/set choosing "shared" (where p1/shared had custom endpoint url_other) selects wire "shared" at url_p1!
+    const sel_prov1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"provider/select\",\"params\":{\"id\":\"p1\",\"persist\":false,\"refresh\":false}}");
+    defer gpa.free(sel_prov1.response_json);
+    const pr1_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"provider/probe\",\"params\":{{\"id\":\"p1\",\"base_url\":\"{s}\",\"use_existing\":true}}}}", .{url_p1});
+    defer gpa.free(pr1_req);
+    const pr1_res = try admin.dispatchLine(gpa, pr1_req);
+    defer gpa.free(pr1_res.response_json);
+    const pr1_parsed = try std.json.parseFromSlice(std.json.Value, gpa, pr1_res.response_json, .{});
+    defer pr1_parsed.deinit();
+    const pr1_id = pr1_parsed.value.object.get("result").?.object.get("probe_id").?.integer;
+    const set1_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"provider/set\",\"params\":{{\"probe_id\":{d},\"id\":\"p1\",\"base_url\":\"{s}\",\"use_existing\":true,\"model\":\"shared\"}}}}", .{ pr1_id, url_p1 });
+    defer gpa.free(set1_req);
+    const set1_res = try admin.dispatchLine(gpa, set1_req);
+    defer gpa.free(set1_res.response_json);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_p1, sess.cfg.endpoint_url);
+}
+
+test "native plugin pass 22: inactive provider/remove model preservation, cold slash wire verify, custom endpoint verified caps, manual alias collision, and effort-only saveSelection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp22 = struct {
+        status: []const u8 = "200 OK",
+        body: []const u8,
+    };
+    const SeqMock22 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp22,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_prof = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_prof.deinit(io);
+    const url_prof = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_prof.socket.address.getPort()});
+    defer gpa.free(url_prof);
+
+    var srv_man = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_man.deinit(io);
+    const url_man = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_man.socket.address.getPort()});
+    defer gpa.free(url_man);
+
+    const body_one =
+        \\{"object":"list","data":[
+        \\  {"id":"one/foo","context_length":12000,"max_output_tokens":1500,"supports_vision":true,"supports_reasoning":false},
+        \\  {"id":"shared","context_length":16000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const body_prof =
+        \\{"object":"list","data":[
+        \\  {"id":"ep-wire","context_length":10000,"max_output_tokens":1000,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"shared-wire","context_length":64000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const resps_one = [_]Resp22{
+        .{ .body = body_one }, // models/refresh on one
+        .{ .body = body_one }, // cold verified model/select one/foo after fresh session? Actually called before refresh on fresh sess2!
+        .{ .body = body_one }, // extra if needed
+    };
+    const resps_prof = [_]Resp22{
+        .{ .body = body_prof }, // verified select of custom_ep on url_prof
+    };
+    const resps_man = [_]Resp22{
+        .{ .status = "404 Not Found", .body = "{\"error\":\"not found\"}" }, // verify @discovered:shared
+        .{ .status = "404 Not Found", .body = "{\"error\":\"not found\"}" }, // verify shared
+    };
+
+    var mock_one: SeqMock22 = .{ .io = io, .server = srv_one, .responses = &resps_one };
+    var mock_prof: SeqMock22 = .{ .io = io, .server = srv_prof, .responses = &resps_prof };
+    var mock_man: SeqMock22 = .{ .io = io, .server = srv_man, .responses = &resps_man };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock22.serveTask, .{&mock_one});
+    try group.concurrent(io, SeqMock22.serveTask, .{&mock_prof});
+    try group.concurrent(io, SeqMock22.serveTask, .{&mock_man});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "model": "shared",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}" }},
+        \\    "two": {{ "base_url": "{s}" }},
+        \\    "man": {{ "base_url": "{s}", "manual_model": "shared" }}
+        \\  }},
+        \\  "models": {{
+        \\    "one/shared": {{ "api_model_id": "shared-wire", "endpoint": "{s}", "context_window": 64000 }},
+        \\    "one/custom_ep": {{ "api_model_id": "ep-wire", "endpoint": "{s}" }},
+        \\    "man/shared": {{ "api_model_id": "shared-wire", "endpoint": "http://127.0.0.1:9/v1" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_one, url_one, url_man, url_prof, url_prof },
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    // Session 1: verify inactive provider/remove preserves active pinned wire model/endpoint,
+    // verified select of custom_ep adopts custom endpoint's capabilities,
+    // and manual provider models/list + verified select disambiguates manual_model collision.
+    {
+        var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+        defer ext.deinit();
+        var reg = try agent.Registry.init(gpa, false);
+        defer reg.deinit();
+        const allocs = mem_mod.Allocators.init(gpa);
+        const sess = try agent.Session.create(&allocs, io, .{
+            .endpoint_url = ext.config.effectiveEndpoint(),
+            .model = ext.config.model,
+            .api_key = ext.config.api_key,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var hub = SubscriptionHub.init(gpa, io, 8);
+        defer hub.deinit();
+        var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+        const ref1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+        defer gpa.free(ref1.response_json);
+
+        // 1. Removing inactive provider `two` must preserve active `one/shared` -> `shared-wire` at `url_prof`.
+        const rm2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/remove\",\"params\":{\"id\":\"two\",\"persist\":false}}");
+        defer gpa.free(rm2.response_json);
+        try std.testing.expectEqualStrings("shared-wire", sess.cfg.model);
+        try std.testing.expectEqualStrings(url_prof, sess.cfg.endpoint_url);
+
+        // 2. Verified select of custom_ep probes url_prof and merges 10000/1000/false/false into unspecified profile fields.
+        const sel_cep = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"custom_ep\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_cep.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_cep.response_json, "\"error\"") == null);
+        try std.testing.expectEqual(@as(u32, 10000), sess.cfg.context_window);
+        try std.testing.expectEqual(@as(u32, 1000), sess.active_max_output_tokens);
+        try std.testing.expect(!sess.active_supports_vision);
+        try std.testing.expect(!sess.active_supports_reasoning);
+        try std.testing.expectEqual(agent.EffortLevel.off, sess.active_effort);
+        try std.testing.expect(!ext.config.models.contains("one/ep-wire"));
+        try std.testing.expect(!ext.config.models.get("one/custom_ep").?.discovered);
+
+        // 3. Manual model collision: models/list returns @discovered:shared with manual:true, and verifying it or bare shared
+        //    probes url_man (not dead endpoint) and pins wire model "shared".
+        const mlist = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/list\",\"params\":{}}");
+        defer gpa.free(mlist.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, mlist.response_json, "\"qualified_id\":\"man/@discovered:shared\"") != null);
+
+        const sel_mdisc = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_mdisc.response_json);
+        try std.testing.expectEqualStrings("shared", sess.cfg.model);
+        try std.testing.expectEqualStrings(url_man, sess.cfg.endpoint_url);
+
+        // Bare `shared` always resolves deterministically to configured `man/shared` (closed port -> error),
+        // leaving previously verified `@discovered:shared` active on `url_man`.
+        const sel_mbare = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_mbare.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_mbare.response_json, "\"error\"") != null);
+        try std.testing.expectEqualStrings("shared", sess.cfg.model);
+        try std.testing.expectEqualStrings(url_man, sess.cfg.endpoint_url);
+    }
+
+    // Session 2 (cold catalog): selectVerifiedModel with provider="one", model="one/foo" succeeds without prior models/refresh,
+    // AND effort_only persist uses saveSelection without touching credentials.json (verified by making credentials.json a directory!).
+    {
+        try tmp.dir.createDirPath(io, "credentials.json");
+        var ext2 = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+        defer ext2.deinit();
+        var reg2 = try agent.Registry.init(gpa, false);
+        defer reg2.deinit();
+        const allocs2 = mem_mod.Allocators.init(gpa);
+        const sess2 = try agent.Session.create(&allocs2, io, .{
+            .endpoint_url = ext2.config.effectiveEndpoint(),
+            .model = ext2.config.model,
+            .api_key = ext2.config.api_key,
+        }, &ext2, &reg2);
+        defer sess2.deinit();
+
+        var hub2 = SubscriptionHub.init(gpa, io, 8);
+        defer hub2.deinit();
+        var admin2: RpcDispatcher = .{ .session = sess2, .hub = &hub2, .role = .admin };
+
+        const sel_eff = try admin2.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"model\":\"shared\",\"effort_only\":true,\"effort\":\"low\",\"persist\":true}}");
+        defer gpa.free(sel_eff.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_eff.response_json, "\"error\"") == null);
+        try std.testing.expectEqual(agent.EffortLevel.low, sess2.active_effort);
+        const saved_cfg = try std.Io.Dir.cwd().readFileAlloc(io, cfg_p, gpa, .limited(16 * 1024));
+        defer gpa.free(saved_cfg);
+        try std.testing.expect(std.mem.indexOf(u8, saved_cfg, "\"effort\":\"low\"") != null);
+
+        const sel_slash = try admin2.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"one/foo\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_slash.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_slash.response_json, "\"error\"") == null);
+        try std.testing.expectEqualStrings("one/foo", sess2.cfg.model);
+        try std.testing.expectEqual(@as(u32, 12000), sess2.cfg.context_window);
+    }
+}
+
+test "native plugin pass 23: per-candidate endpoint verify, base wire persistence across catalog drop, ZBIT_ENDPOINT verified caps, pending plugin reload refresh guard, provider/select configured-first, and FailingAllocator listModelsJson" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp23 = struct {
+        status: []const u8 = "200 OK",
+        body: []const u8,
+    };
+    const SeqMock23 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp23,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_base = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_base.deinit(io);
+    const url_base = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_base.socket.address.getPort()});
+    defer gpa.free(url_base);
+
+    var srv_cust = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_cust.deinit(io);
+    const url_cust = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_cust.socket.address.getPort()});
+    defer gpa.free(url_cust);
+
+    var srv_ov = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_ov.deinit(io);
+    const url_ov = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_ov.socket.address.getPort()});
+    defer gpa.free(url_ov);
+
+    const body_base_wire = "{\"object\":\"list\",\"data\":[{\"id\":\"wire\",\"context_length\":10000,\"max_output_tokens\":1000,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+    const body_base_other = "{\"object\":\"list\",\"data\":[{\"id\":\"other\",\"context_length\":10000,\"max_output_tokens\":1000,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+    const body_cust_literal = "{\"object\":\"list\",\"data\":[{\"id\":\"p/foo\",\"context_length\":12000,\"max_output_tokens\":1200,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+    const body_cust_wire = "{\"object\":\"list\",\"data\":[{\"id\":\"foo-wire\",\"context_length\":14000,\"max_output_tokens\":1400,\"supports_vision\":true,\"supports_reasoning\":false}]}\n";
+    const body_ov_dual =
+        \\{"object":"list","data":[
+        \\  {"id":"alias","context_length":22000,"max_output_tokens":2000,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"wire","context_length":10000,"max_output_tokens":1000,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+    ;
+    const body_plug_refresh =
+        \\{"object":"list","data":[
+        \\  {"id":"first-m","context_length":16000,"max_output_tokens":1024,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"qwen-35b","context_length":32000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+
+    const resps_base = [_]Resp23{
+        .{ .body = body_base_other }, // 1a: p/foo verify check on base -> miss
+        .{ .body = body_base_other }, // 1b: p/foo verify retry? -> miss on base
+        .{ .body = body_base_wire }, // 2a: models/refresh -> wire
+        .{ .body = body_base_wire }, // 2b: model/select(p, wire, verify=true, persist=true)
+        .{ .body = body_base_other }, // 2c: models/refresh -> other (drops wire)
+        .{ .body = body_plug_refresh }, // 4: models/refresh after plugin disable
+    };
+    const resps_cust = [_]Resp23{
+        .{ .body = body_cust_literal }, // 1a: retry foo on cust -> only "p/foo", not "foo-wire" -> ModelNotFound
+        .{ .body = body_cust_wire }, // 1b: retry foo on cust -> "foo-wire" -> succeeds on url_cust!
+    };
+    const resps_ov = [_]Resp23{
+        .{ .body = body_ov_dual }, // 3a: ZBIT_ENDPOINT verified select of "alias" (keeps explicit ctx 4000, inherits out/vis/reas)
+        .{ .body = body_ov_dual }, // 3b: ZBIT_ENDPOINT verified select of "alias_ov" (inherits ctx 10000 too)
+    };
+
+    var mock_base: SeqMock23 = .{ .io = io, .server = srv_base, .responses = &resps_base };
+    var mock_cust: SeqMock23 = .{ .io = io, .server = srv_cust, .responses = &resps_cust };
+    var mock_ov: SeqMock23 = .{ .io = io, .server = srv_ov, .responses = &resps_ov };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock23.serveTask, .{&mock_base});
+    try group.concurrent(io, SeqMock23.serveTask, .{&mock_cust});
+    try group.concurrent(io, SeqMock23.serveTask, .{&mock_ov});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    // Subcase A (parts 1 & 2): per-candidate endpoint verification + base wire endpoint preservation across catalog drop
+    const gdir_a = try std.fs.path.join(gpa, &.{ gdir, "ga" });
+    defer gpa.free(gdir_a);
+    try tmp.dir.createDirPath(io, "ga");
+    {
+        var da = try std.Io.Dir.openDirAbsolute(io, gdir_a, .{ .iterate = true });
+        defer da.close(io);
+        try da.setPermissions(io, .fromMode(0o700));
+    }
+    const sdir_a = try std.fs.path.join(gpa, &.{ gdir_a, "sessions" });
+    defer gpa.free(sdir_a);
+    const cfg_pa = try std.fs.path.join(gpa, &.{ gdir_a, "config.json" });
+    defer gpa.free(cfg_pa);
+    const cfg_a_json = try gpa.print(
+        \\{{
+        \\  "provider": "p",
+        \\  "model": "wire",
+        \\  "providers": {{
+        \\    "p": {{ "base_url": "{s}" }}
+        \\  }},
+        \\  "models": {{
+        \\    "p/foo": {{ "api_model_id": "foo-wire", "endpoint": "{s}", "context_window": 4000 }},
+        \\    "p/alias": {{ "api_model_id": "wire", "endpoint": "{s}", "context_window": 4000 }},
+        \\    "p/alias_ov": {{ "api_model_id": "wire", "endpoint": "{s}" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_base, url_cust, url_cust, url_cust },
+    );
+    defer gpa.free(cfg_a_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_pa, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_a_json);
+    }
+
+    {
+        var ext_a = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_a });
+        defer ext_a.deinit();
+        var reg_a = try agent.Registry.init(gpa, false);
+        defer reg_a.deinit();
+        const allocs_a = mem_mod.Allocators.init(gpa);
+        const sess_a = try agent.Session.create(&allocs_a, io, .{
+            .endpoint_url = ext_a.config.effectiveEndpoint(),
+            .model = ext_a.config.model,
+            .api_key = ext_a.config.api_key,
+            .sessions_dir = sdir_a,
+        }, &ext_a, &reg_a);
+        defer sess_a.deinit();
+        var hub_a = SubscriptionHub.init(gpa, io, 8);
+        defer hub_a.deinit();
+        var adm_a: RpcDispatcher = .{ .session = sess_a, .hub = &hub_a, .role = .admin };
+
+        // 1a. p/foo NOT on base, url_cust only has "p/foo" (not "foo-wire") -> ModelNotFound!
+        const fail_pf = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"p\",\"model\":\"p/foo\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(fail_pf.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, fail_pf.response_json, "ModelNotFound") != null);
+
+        // 1b. Now url_cust has "foo-wire" -> p/foo resolves to "foo-wire" on url_cust!
+        const ok_pf = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"p\",\"model\":\"p/foo\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(ok_pf.response_json);
+        try std.testing.expectEqualStrings("foo-wire", sess_a.cfg.model);
+        try std.testing.expectEqualStrings(url_cust, sess_a.cfg.endpoint_url);
+
+        // 2a-2c. Select base "wire", persist, drop "wire" in next refresh -> session/new stays on url_base!
+        const r1 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{}}");
+        defer gpa.free(r1.response_json);
+        const sel_w = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"p\",\"model\":\"wire\",\"verify\":true,\"persist\":true}}");
+        defer gpa.free(sel_w.response_json);
+        try std.testing.expectEqualStrings("wire", sess_a.cfg.model);
+        try std.testing.expectEqualStrings(url_base, sess_a.cfg.endpoint_url);
+
+        const r2 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"models/refresh\",\"params\":{}}");
+        defer gpa.free(r2.response_json);
+        const sn = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn.response_json);
+        try std.testing.expectEqualStrings("wire", sess_a.cfg.model);
+        try std.testing.expectEqualStrings(url_base, sess_a.cfg.endpoint_url);
+    }
+    // Restart fresh ExtManager + Session with persisted "wire" and verify url_base preserved!
+    {
+        var ext_a2 = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_a });
+        defer ext_a2.deinit();
+        var reg_a2 = try agent.Registry.init(gpa, false);
+        defer reg_a2.deinit();
+        const allocs_a2 = mem_mod.Allocators.init(gpa);
+        const sess_a2 = try agent.Session.create(&allocs_a2, io, .{
+            .endpoint_url = ext_a2.config.effectiveEndpoint(),
+            .model = ext_a2.config.model,
+            .api_key = ext_a2.config.api_key,
+        }, &ext_a2, &reg_a2);
+        defer sess_a2.deinit();
+        try std.testing.expectEqualStrings("wire", sess_a2.cfg.model);
+        try std.testing.expectEqualStrings(url_base, sess_a2.cfg.endpoint_url);
+    }
+
+    // Subcase B (part 3): ZBIT_ENDPOINT override retains custom-alias verified capabilities and wire identity!
+    {
+        var ext_b = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_a, .endpoint_override = url_ov });
+        defer ext_b.deinit();
+        var reg_b = try agent.Registry.init(gpa, false);
+        defer reg_b.deinit();
+        const allocs_b = mem_mod.Allocators.init(gpa);
+        const sess_b = try agent.Session.create(&allocs_b, io, .{
+            .endpoint_url = ext_b.config.effectiveEndpoint(),
+            .model = ext_b.config.model,
+            .api_key = ext_b.config.api_key,
+        }, &ext_b, &reg_b);
+        defer sess_b.deinit();
+        var hub_b = SubscriptionHub.init(gpa, io, 8);
+        defer hub_b.deinit();
+        var adm_b: RpcDispatcher = .{ .session = sess_b, .hub = &hub_b, .role = .admin };
+
+        const sel_ov = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"p\",\"model\":\"alias\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_ov.response_json);
+        try std.testing.expectEqualStrings("wire", sess_b.cfg.model);
+        try std.testing.expectEqualStrings("alias", sess_b.owned_model_spec.?);
+        try std.testing.expectEqualStrings(url_ov, sess_b.cfg.endpoint_url);
+        try std.testing.expectEqual(@as(u32, 4000), sess_b.cfg.context_window);
+        try std.testing.expectEqual(@as(u32, 1000), sess_b.active_max_output_tokens);
+        try std.testing.expect(!sess_b.active_supports_vision);
+        try std.testing.expect(!sess_b.active_supports_reasoning);
+
+        const sel_ov2 = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"p\",\"model\":\"alias_ov\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_ov2.response_json);
+        try std.testing.expectEqualStrings("wire", sess_b.cfg.model);
+        try std.testing.expectEqualStrings("alias_ov", sess_b.owned_model_spec.?);
+        try std.testing.expectEqual(@as(u32, 10000), sess_b.cfg.context_window);
+        try std.testing.expectEqual(@as(u32, 1000), sess_b.active_max_output_tokens);
+        try std.testing.expect(!sess_b.active_supports_reasoning);
+    }
+
+    // Subcase C (parts 4, 5, 6): Pending plugin disable + models/refresh guard, provider/select configured-first,
+    // and FailingAllocator sweep on listModelsJson with manual model collisions.
+    const gdir_c = try std.fs.path.join(gpa, &.{ gdir, "gc" });
+    defer gpa.free(gdir_c);
+    try tmp.dir.createDirPath(io, "gc/plugins/p23");
+    for ([_][]const u8{ "gc", "gc/plugins", "gc/plugins/p23" }) |sub| {
+        const sp = try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(sp);
+        var d = try std.Io.Dir.openDirAbsolute(io, sp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const man_c = try std.fs.path.join(gpa, &.{ gdir_c, "plugins", "p23", "zbit-plugin.json" });
+    defer gpa.free(man_c);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_c, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"p23\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"plugin-m\"}}\n");
+    }
+    const inst_c = try std.fs.path.join(gpa, &.{ gdir_c, "plugins", "p23", ".zbit-install.json" });
+    defer gpa.free(inst_c);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, inst_c, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+    const cfg_pc = try std.fs.path.join(gpa, &.{ gdir_c, "config.json" });
+    defer gpa.free(cfg_pc);
+    const cfg_c_json = try gpa.print(
+        \\{{
+        \\  "provider": "default",
+        \\  "providers": {{
+        \\    "default": {{ "base_url": "{s}" }},
+        \\    "man": {{ "base_url": "{s}", "manual_model": "shared" }}
+        \\  }},
+        \\  "models": {{
+        \\    "man/shared": {{ "api_model_id": "shared-wire" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_base, url_base },
+    );
+    defer gpa.free(cfg_c_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_pc, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_c_json);
+    }
+
+    {
+        var ext_c = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_c });
+        defer ext_c.deinit();
+        var reg_c = try agent.Registry.init(gpa, false);
+        defer reg_c.deinit();
+        const allocs_c = mem_mod.Allocators.init(gpa);
+        const sess_c = try agent.Session.create(&allocs_c, io, .{
+            .endpoint_url = ext_c.config.effectiveEndpoint(),
+            .model = ext_c.config.model,
+            .api_key = ext_c.config.api_key,
+        }, &ext_c, &reg_c);
+        defer sess_c.deinit();
+        var hub_c = SubscriptionHub.init(gpa, io, 8);
+        defer hub_c.deinit();
+        var adm_c: RpcDispatcher = .{ .session = sess_c, .hub = &hub_c, .role = .admin };
+
+        try std.testing.expectEqualStrings("plugin-m", sess_c.cfg.model);
+        const st_c = try std.fs.path.join(gpa, &.{ gdir_c, "plugins", "state.json" });
+        defer gpa.free(st_c);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, st_c, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"disabled\":[\"p23\"]}\n");
+        }
+        const rel_res = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ext/reload\",\"params\":{}}");
+        defer gpa.free(rel_res.response_json);
+        try std.testing.expectEqualStrings("plugin-m", sess_c.cfg.model);
+
+        const ref_c = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"models/refresh\",\"params\":{\"provider\":\"default\"}}");
+        defer gpa.free(ref_c.response_json);
+        try std.testing.expectEqualStrings("plugin-m", sess_c.cfg.model);
+
+        const sn_c = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_c.response_json);
+        try std.testing.expectEqualStrings("qwen-35b", sess_c.cfg.model);
+
+        // FailingAllocator sweep on listModelsJson with manual model collision (must not double-free).
+        var fa_ok = false;
+        var fi: usize = 0;
+        while (fi < 256) : (fi += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fi });
+            if (sess_c.listModelsJson(fa.allocator())) |json_out| {
+                defer fa.allocator().free(json_out);
+                try std.testing.expect(std.mem.indexOf(u8, json_out, "\"qualified_id\":\"man/@discovered:shared\"") != null);
+                fa_ok = true;
+                break;
+            } else |err| {
+                try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            }
+        }
+        try std.testing.expect(fi > 0 and fa_ok);
+
+        // provider/select (refresh:false) preserves configured-first alias resolution over @discovered:shared.
+        const psel_c = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"shared\",\"persist\":false}}");
+        defer gpa.free(psel_c.response_json);
+        try std.testing.expectEqualStrings("shared-wire", sess_c.cfg.model);
+        try sess_c.ext.config.upsertDiscoveredModelForProvider("man", "shared", 32000, 2048, true, true);
+        const psel_re = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"provider/select\",\"params\":{\"id\":\"man\",\"persist\":false,\"refresh\":false}}");
+        defer gpa.free(psel_re.response_json);
+        try std.testing.expectEqualStrings("shared-wire", sess_c.cfg.model);
+    }
+}
+
+test "native plugin pass 24: manual-model verification symmetry, cold/warm wire verification consistency, discovery provenance vs plugin reload, and effort clamp reset on session/new" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp24 = struct {
+        status: []const u8 = "200 OK",
+        body: []const u8,
+    };
+    const SeqMock24 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp24,
+        hits: usize = 0,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                self.hits += 1;
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_base = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_base.deinit(io);
+    const url_base = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_base.socket.address.getPort()});
+    defer gpa.free(url_base);
+
+    var srv_cust = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_cust.deinit(io);
+    const url_cust = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_cust.socket.address.getPort()});
+    defer gpa.free(url_cust);
+
+    const body_shared_only = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":128000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+    const body_non_reason = "{\"object\":\"list\",\"data\":[{\"id\":\"nr-first\",\"context_length\":32000,\"max_output_tokens\":2048,\"supports_vision\":true,\"supports_reasoning\":false}]}\n";
+    const body_plug_both = "{\"object\":\"list\",\"data\":[{\"id\":\"nr-first\",\"context_length\":32000,\"max_output_tokens\":2048,\"supports_vision\":true,\"supports_reasoning\":false},{\"id\":\"plug-r\",\"context_length\":64000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+
+    const resps_base = [_]Resp24{
+        .{ .body = body_shared_only }, // 1: manual-model collision probe -> base has "shared", NOT "fast" -> ModelNotFound
+        .{ .body = body_shared_only }, // 2a: cold verify "shared" -> 128000, model_spec="shared" (NOT "fast")
+        .{ .body = body_shared_only }, // 2b: warm verify "shared" -> same 128000, model_spec="shared"
+        .{ .body = body_non_reason }, // 3a: background models/refresh -> selects nr-first (non-reasoning, provenance=.builtin)
+        .{ .body = body_plug_both }, // 3b: models/refresh after plugin sets plug-r + effort=off -> loads caps
+    };
+    var mock_base: SeqMock24 = .{ .io = io, .server = srv_base, .responses = &resps_base };
+    var mock_cust: SeqMock24 = .{ .io = io, .server = srv_cust, .responses = &.{} };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock24.serveTask, .{&mock_base});
+    try group.concurrent(io, SeqMock24.serveTask, .{&mock_cust});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    // Subcase A: manual_model collision + cold/warm wire verification consistency
+    {
+        try tmp.dir.createDirPath(io, "g24_a");
+        const ga = try std.fs.path.join(gpa, &.{ tmp_abs, "g24_a" });
+        defer gpa.free(ga);
+        {
+            var da = try std.Io.Dir.openDirAbsolute(io, ga, .{ .iterate = true });
+            defer da.close(io);
+            try da.setPermissions(io, .fromMode(0o700));
+        }
+        const cfg_pa = try std.fs.path.join(gpa, &.{ ga, "config.json" });
+        defer gpa.free(cfg_pa);
+        const cfg_a = try gpa.print(
+            \\{{
+            \\  "provider": "one",
+            \\  "model": "initial",
+            \\  "providers": {{
+            \\    "one": {{ "base_url": "{s}", "manual_model": "fast" }}
+            \\  }},
+            \\  "models": {{
+            \\    "one/fast": {{ "api_model_id": "shared", "endpoint": "{s}", "context_window": 12345 }}
+            \\  }}
+            \\}}
+            \\
+        ,
+            .{ url_base, url_cust },
+        );
+        defer gpa.free(cfg_a);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_pa, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_a);
+        }
+
+        var ext_a = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = ga });
+        defer ext_a.deinit();
+        var reg_a = try agent.Registry.init(gpa, false);
+        defer reg_a.deinit();
+        const allocs_a = mem_mod.Allocators.init(gpa);
+        const sess_a = try agent.Session.create(&allocs_a, io, .{
+            .endpoint_url = ext_a.config.effectiveEndpoint(),
+            .model = ext_a.config.model,
+            .api_key = ext_a.config.api_key,
+        }, &ext_a, &reg_a);
+        defer sess_a.deinit();
+        var hub_a = SubscriptionHub.init(gpa, io, 8);
+        defer hub_a.deinit();
+        var adm_a: RpcDispatcher = .{ .session = sess_a, .hub = &hub_a, .role = .admin };
+
+        // 1. Verifying canonical manual_model "@discovered:fast" probes base (url_base); base advertises only "shared", so matchVerifiedCandidate rejects without hitting custom endpoint!
+        const rej_fast = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"@discovered:fast\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(rej_fast.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rej_fast.response_json, "ModelNotFound") != null);
+        try std.testing.expectEqual(@as(usize, 0), mock_cust.hits);
+
+        // 2a. Cold verify of "shared" while `one/fast -> shared` has context_window 12345 on custom endpoint: must select "shared" (NOT "fast") and 128000!
+        const cold_sel = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"verify\":true,\"persist\":true}}");
+        defer gpa.free(cold_sel.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, cold_sel.response_json, "\"model\":\"shared\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cold_sel.response_json, "\"model_spec\":\"shared\"") != null);
+        try std.testing.expectEqualStrings("shared", ext_a.config.model);
+        try std.testing.expectEqual(@as(u32, 128000), sess_a.cfg.context_window);
+
+        // 2b. Warm verify of "shared" matches identically.
+        const warm_sel = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"verify\":true,\"persist\":true}}");
+        defer gpa.free(warm_sel.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, warm_sel.response_json, "\"model_spec\":\"shared\"") != null);
+        try std.testing.expectEqual(@as(u32, 128000), sess_a.cfg.context_window);
+    }
+
+    // Subcase B: background discovery keeps .builtin provenance + session/new clears stale effort_clamped_by_model on plugin upgrade
+    {
+        try tmp.dir.createDirPath(io, "g24_b/plugins");
+        try tmp.dir.createDirPath(io, "g24_b/sessions");
+        const gb = try std.fs.path.join(gpa, &.{ tmp_abs, "g24_b" });
+        defer gpa.free(gb);
+        const sb = try std.fs.path.join(gpa, &.{ gb, "sessions" });
+        defer gpa.free(sb);
+        for ([_][]const u8{ "g24_b", "g24_b/plugins", "g24_b/sessions" }) |sub| {
+            const p = try std.fs.path.join(gpa, &.{ tmp_abs, sub });
+            defer gpa.free(p);
+            var d = try std.Io.Dir.openDirAbsolute(io, p, .{ .iterate = true });
+            defer d.close(io);
+            try d.setPermissions(io, .fromMode(0o700));
+        }
+        const cfg_pb = try std.fs.path.join(gpa, &.{ gb, "config.json" });
+        defer gpa.free(cfg_pb);
+        const cfg_b = try gpa.print(
+            "{{\"provider\":\"default\",\"providers\":{{\"default\":{{\"base_url\":\"{s}\"}}}}}}\n",
+            .{url_base},
+        );
+        defer gpa.free(cfg_b);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_pb, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_b);
+        }
+
+        var ext_b = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gb });
+        defer ext_b.deinit();
+        var reg_b = try agent.Registry.init(gpa, false);
+        defer reg_b.deinit();
+        const allocs_b = mem_mod.Allocators.init(gpa);
+        const sess_b = try agent.Session.create(&allocs_b, io, .{
+            .endpoint_url = ext_b.config.effectiveEndpoint(),
+            .model = ext_b.config.model,
+            .api_key = ext_b.config.api_key,
+            .sessions_dir = sb,
+        }, &ext_b, &reg_b);
+        defer sess_b.deinit();
+        var hub_b = SubscriptionHub.init(gpa, io, 8);
+        defer hub_b.deinit();
+        var adm_b: RpcDispatcher = .{ .session = sess_b, .hub = &hub_b, .role = .admin };
+
+        // Start on default high effort, run background models/refresh -> selects non-reasoning nr-first,
+        // clamping effort to .off (effort_clamped_by_model = true) while keeping model provenance .builtin!
+        const ref_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{}}");
+        defer gpa.free(ref_b.response_json);
+        try std.testing.expectEqualStrings("nr-first", sess_b.cfg.model);
+        try std.testing.expectEqual(agent.EffortLevel.off, sess_b.active_effort);
+        try std.testing.expect(sess_b.effort_clamped_by_model);
+        try std.testing.expectEqualStrings("builtin", @tagName(ext_b.config.provenance.get("model").?.source));
+
+        // Install plugin selecting reasoning model `plug-r` AND explicit `effort: "off"`, then refresh + first session/new.
+        try tmp.dir.createDirPath(io, "g24_b/plugins/p24");
+        {
+            const p24d = try std.fs.path.join(gpa, &.{ gb, "plugins", "p24" });
+            defer gpa.free(p24d);
+            var d = try std.Io.Dir.openDirAbsolute(io, p24d, .{ .iterate = true });
+            defer d.close(io);
+            try d.setPermissions(io, .fromMode(0o700));
+        }
+        const man_p = try std.fs.path.join(gpa, &.{ gb, "plugins", "p24", "zbit-plugin.json" });
+        defer gpa.free(man_p);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"name\":\"p24\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"plug-r\",\"effort\":\"off\"}}\n");
+        }
+        const inst_p = try std.fs.path.join(gpa, &.{ gb, "plugins", "p24", ".zbit-install.json" });
+        defer gpa.free(inst_p);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, inst_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+        }
+
+        const sn_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_b.response_json);
+        try std.testing.expectEqualStrings("plug-r", sess_b.cfg.model);
+        try std.testing.expectEqual(agent.EffortLevel.off, sess_b.active_effort);
+        try std.testing.expect(!sess_b.effort_clamped_by_model);
+
+        const ref_b2 = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{}}");
+        defer gpa.free(ref_b2.response_json);
+        try std.testing.expect(sess_b.active_supports_reasoning);
+        try std.testing.expectEqual(agent.EffortLevel.off, sess_b.active_effort);
+    }
+}
+
+test "native plugin pass 25: exact one/abc verify rejection, builtin qwen-fn capability propagation, subagent model_spec inheritance, @discovered:def roundtrip, and FailingAllocator select rollback" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp25 = struct {
+        status: []const u8 = "200 OK",
+        body: []const u8,
+    };
+    const SeqMock25 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp25,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_cust = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_cust.deinit(io);
+    const url_cust = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_cust.socket.address.getPort()});
+    defer gpa.free(url_cust);
+
+    const body_both_slash =
+        \\{"object":"list","data":[
+        \\  {"id":"one/abc","context_length":32000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"abc","context_length":16000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"qwen-flash","context_length":8192,"max_output_tokens":512,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"@discovered:def","context_length":64000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":false}
+        \\]}
+    ;
+    const body_dropped_slash =
+        \\{"object":"list","data":[
+        \\  {"id":"abc","context_length":16000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"qwen-flash","context_length":8192,"max_output_tokens":512,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"@discovered:def","context_length":64000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":false}
+        \\]}
+    ;
+    const resps_one = [_]Resp25{
+        .{ .body = body_both_slash }, // 1: refresh with one/abc, abc, qwen-flash, @discovered:def
+        .{ .body = body_dropped_slash }, // 2: verify one/abc after one/abc was dropped -> must fail ModelNotFound, NOT select abc!
+        .{ .body = body_dropped_slash }, // 3: verify qwen-fn -> inherits 8192 / 512 / no vision / no reasoning!
+        .{ .body = body_dropped_slash }, // 4: verify @discovered:~L:@discovered:def persist=true
+    };
+    var mock_one: SeqMock25 = .{ .io = io, .server = srv_one, .responses = &resps_one };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock25.serveTask, .{&mock_one});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "default",
+        \\  "model": "qwen-fn",
+        \\  "providers": {{
+        \\    "default": {{ "base_url": "{s}" }},
+        \\    "one": {{ "base_url": "{s}" }}
+        \\  }},
+        \\  "models": {{
+        \\    "default/fast": {{ "api_model_id": "wire-unlisted", "endpoint": "{s}", "context_window": 48000, "supports_vision": false, "supports_reasoning": false }},
+        \\    "one/init": {{ "api_model_id": "init" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_one, url_one, url_cust },
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    {
+        var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+        defer ext.deinit();
+        var reg = try agent.Registry.init(gpa, false);
+        defer reg.deinit();
+        const allocs = mem_mod.Allocators.init(gpa);
+        const sess = try agent.Session.create(&allocs, io, .{
+            .endpoint_url = ext.config.effectiveEndpoint(),
+            .model = ext.config.model,
+            .api_key = ext.config.api_key,
+        }, &ext, &reg);
+        defer sess.deinit();
+        var hub = SubscriptionHub.init(gpa, io, 8);
+        defer hub.deinit();
+        var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+        // 1 + 2. Built-in qwen-fn inherits discovered qwen-flash caps on models/refresh + provider/get.
+        const ref1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"default\"}}");
+        defer gpa.free(ref1.response_json);
+        const pg1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/get\",\"params\":{}}");
+        defer gpa.free(pg1.response_json);
+        try std.testing.expectEqualStrings("qwen-flash", sess.cfg.model);
+        try std.testing.expectEqual(@as(u32, 8192), sess.cfg.context_window);
+        try std.testing.expectEqual(@as(u32, 512), sess.active_max_output_tokens);
+        try std.testing.expect(!sess.active_supports_reasoning);
+        try std.testing.expectEqual(agent.EffortLevel.off, sess.active_effort);
+        try std.testing.expect(std.mem.indexOf(u8, pg1.response_json, "\"context_window\":8192") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pg1.response_json, "\"supports_reasoning\":false") != null);
+
+        // Manually refresh `one` discovery cache with both `one/abc` & `abc` so `one/abc` is a known exact row.
+        ext.config.clearDiscoveredModelsForProvider("one");
+        try ext.config.upsertDiscoveredModelForProvider("one", "one/abc", 32000, 2048, true, true);
+        try ext.config.upsertDiscoveredModelForProvider("one", "abc", 16000, 1024, false, false);
+        ext.config.markConfiguredProfilesDiscoveredForProvider("one");
+
+        // Upstream drops `one/abc` before verification -> MUST fail ModelNotFound, NOT strip and pick `abc`!
+        const rej_slash = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"one/abc\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(rej_slash.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rej_slash.response_json, "ModelNotFound") != null);
+        try std.testing.expectEqualStrings("qwen-flash", sess.cfg.model);
+
+        // Re-verify qwen-fn explicitly with verify:true -> preserves qwen-fn and discovered caps.
+        const ver_qfn = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"default\",\"model\":\"qwen-fn\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(ver_qfn.response_json);
+        try std.testing.expectEqualStrings("qwen-fn", sess.owned_model_spec.?);
+        try std.testing.expectEqual(@as(u32, 8192), sess.cfg.context_window);
+
+        // 3. Subagent inheritance preserves parent `fast -> wire-unlisted` model_spec and non-vision/non-reasoning caps.
+        const sel_fast = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"default\",\"model\":\"fast\",\"persist\":false}}");
+        defer gpa.free(sel_fast.response_json);
+        try std.testing.expectEqualStrings("wire-unlisted", sess.cfg.model);
+        try std.testing.expect(!sess.active_supports_vision);
+        try std.testing.expect(!sess.active_supports_reasoning);
+
+        var sub_cfg = try sess.resolveSubagentConfig(gpa, .{ .objective = "inherit caps", .role = "explore", .mode = .background });
+        defer sub_cfg.deinit(gpa);
+        try std.testing.expectEqualStrings("wire-unlisted", sub_cfg.model);
+        try std.testing.expectEqualStrings("fast", sub_cfg.model_spec);
+
+        var child_reg = try agent.Registry.init(gpa, false);
+        defer child_reg.deinit();
+        const child_allocs = mem_mod.Allocators.init(gpa);
+        const child = try agent.Session.create(&child_allocs, io, .{
+            .endpoint_url = sess.cfg.endpoint_url,
+            .api_key = sess.cfg.api_key,
+            .model = sub_cfg.model,
+            .model_spec = sub_cfg.model_spec,
+            .context_window = sess.cfg.context_window,
+            .max_tokens_output = sess.active_max_output_tokens,
+            .lineage = sub_cfg.lineage,
+        }, &ext, &child_reg);
+        defer child.deinit();
+        try std.testing.expectEqualStrings("wire-unlisted", child.cfg.model);
+        try std.testing.expectEqualStrings("fast", child.owned_model_spec.?);
+        try std.testing.expect(!child.active_supports_vision);
+        try std.testing.expect(!child.active_supports_reasoning);
+        try std.testing.expectEqual(agent.EffortLevel.off, child.active_effort);
+
+        // 4. FailingAllocator sweep across Session.selectModelForProvider rolls back every mutation cleanly with 0 leaks.
+        const before_wire = try gpa.dupe(u8, sess.cfg.model);
+        defer gpa.free(before_wire);
+        const before_spec = try gpa.dupe(u8, sess.owned_model_spec.?);
+        defer gpa.free(before_spec);
+        const before_prov = try gpa.dupe(u8, ext.config.active_provider);
+        defer gpa.free(before_prov);
+
+        const OomAlloc = struct {
+            backing: std.mem.Allocator,
+            idx: usize = 0,
+            fail_at: ?usize = null,
+            fn vtableAlloc(ctx: *anyopaque, len: usize, align_val: std.mem.Alignment, ra: usize) ?[*]u8 {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (s.fail_at) |fa| {
+                    if (s.idx == fa) {
+                        s.idx += 1;
+                        return null;
+                    }
+                    s.idx += 1;
+                }
+                return s.backing.rawAlloc(len, align_val, ra);
+            }
+            fn vtableResize(ctx: *anyopaque, buf: []u8, align_val: std.mem.Alignment, new_len: usize, ra: usize) bool {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (s.fail_at != null and new_len > buf.len) return false;
+                return s.backing.rawResize(buf, align_val, new_len, ra);
+            }
+            fn vtableRemap(ctx: *anyopaque, buf: []u8, align_val: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (s.fail_at) |fa| {
+                    if (s.idx == fa) {
+                        s.idx += 1;
+                        return null;
+                    }
+                    s.idx += 1;
+                }
+                return s.backing.rawRemap(buf, align_val, new_len, ra);
+            }
+            fn vtableFree(ctx: *anyopaque, buf: []u8, align_val: std.mem.Alignment, ra: usize) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                s.backing.rawFree(buf, align_val, ra);
+            }
+            fn allocator(s: *@This()) std.mem.Allocator {
+                return .{ .ptr = s, .vtable = &.{ .alloc = vtableAlloc, .resize = vtableResize, .remap = vtableRemap, .free = vtableFree } };
+            }
+        };
+        var oa: OomAlloc = .{ .backing = gpa };
+        const oom_gpa = oa.allocator();
+        var ext_oom = try agent.ExtManager.load(oom_gpa, io, ".", .{ .global_dir = gdir });
+        defer ext_oom.deinit();
+        var reg_oom = try agent.Registry.init(gpa, false);
+        defer reg_oom.deinit();
+        const allocs_oom = mem_mod.Allocators.init(oom_gpa);
+        const sess_oom = try agent.Session.create(&allocs_oom, io, .{
+            .endpoint_url = ext_oom.config.effectiveEndpoint(),
+            .model = "fast",
+            .api_key = ext_oom.config.api_key,
+        }, &ext_oom, &reg_oom);
+        defer sess_oom.deinit();
+        try sess_oom.selectModelForProvider("default", "fast", null, false);
+        try std.testing.expectEqualStrings("wire-unlisted", sess_oom.cfg.model);
+        try std.testing.expectEqualStrings("fast", sess_oom.owned_model_spec.?);
+        try std.testing.expectEqualStrings(url_cust, sess_oom.cfg.endpoint_url);
+
+        var oom_i: usize = 0;
+        var saw_success = false;
+        var saw_oom = false;
+        while (oom_i < 128) : (oom_i += 1) {
+            oa.idx = 0;
+            oa.fail_at = oom_i;
+            if (sess_oom.selectModelForProvider("one", "init", .low, false)) |_| {
+                oa.fail_at = null;
+                saw_success = true;
+                break;
+            } else |err| {
+                oa.fail_at = null;
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+                try std.testing.expectEqualStrings("wire-unlisted", sess_oom.cfg.model);
+                try std.testing.expectEqualStrings("fast", sess_oom.owned_model_spec.?);
+                try std.testing.expectEqualStrings("default", ext_oom.config.active_provider);
+                try std.testing.expectEqualStrings("fast", ext_oom.config.model);
+                try std.testing.expectEqualStrings(url_cust, sess_oom.cfg.endpoint_url);
+            }
+        }
+        try std.testing.expect(saw_oom and saw_success);
+
+        // 5. Literal `@discovered:def` survives models/refresh -> models/list -> verified model/select (persist:true) -> cold restart.
+        const mlist_lit = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"models/list\",\"params\":{}}");
+        defer gpa.free(mlist_lit.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, mlist_lit.response_json, "\"id\":\"@discovered:~L:@discovered:def\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mlist_lit.response_json, "\"api_model_id\":\"@discovered:def\"") != null);
+
+        const sel_lit = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"@discovered:~L:@discovered:def\",\"verify\":true,\"persist\":true}}");
+        defer gpa.free(sel_lit.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_lit.response_json, "\"model\":\"@discovered:def\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sel_lit.response_json, "\"model_spec\":\"@discovered:~L:@discovered:def\"") != null);
+        try std.testing.expectEqualStrings("@discovered:def", sess.cfg.model);
+        try std.testing.expectEqualStrings(url_one, sess.cfg.endpoint_url);
+        try std.testing.expect(!std.mem.eql(u8, before_wire, sess.cfg.model));
+        try std.testing.expect(!std.mem.eql(u8, before_spec, sess.owned_model_spec.?));
+        try std.testing.expect(!std.mem.eql(u8, before_prov, ext.config.active_provider));
+    }
+
+    // Cold reload after restart preserves literal wire `@discovered:def` without `/models`.
+    {
+        var ext2 = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+        defer ext2.deinit();
+        var reg2 = try agent.Registry.init(gpa, false);
+        defer reg2.deinit();
+        const allocs2 = mem_mod.Allocators.init(gpa);
+        const sess2 = try agent.Session.create(&allocs2, io, .{
+            .endpoint_url = ext2.config.effectiveEndpoint(),
+            .model = ext2.config.model,
+            .api_key = ext2.config.api_key,
+        }, &ext2, &reg2);
+        defer sess2.deinit();
+        try std.testing.expectEqualStrings("one", ext2.config.active_provider);
+        try std.testing.expectEqualStrings("@discovered:~L:@discovered:def", ext2.config.model);
+        try std.testing.expectEqualStrings("@discovered:def", sess2.cfg.model);
+    }
+}
+
+test "native plugin pass 26: disappeared @discovered:shared rejected with ModelNotFound when literal @discovered:shared remains" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp26 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock26 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp26,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const url = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(url);
+
+    const resps = [_]Resp26{
+        .{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"@discovered:shared\",\"context_length\":32000,\"supports_vision\":false,\"supports_reasoning\":false}]}" },
+    };
+    var mock: SeqMock26 = .{ .io = io, .server = srv, .responses = &resps };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock26.serveTask, .{&mock});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        "{{\"provider\":\"one\",\"model\":\"init\",\"providers\":{{\"one\":{{\"base_url\":\"{s}\"}}}},\"models\":{{\"one/init\":{{\"api_model_id\":\"init\"}},\"one/shared\":{{\"api_model_id\":\"other\"}},\"one/@discovered:shared\":{{\"api_model_id\":\"different\"}}}}}}\n",
+        .{url},
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    const resp = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(resp.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, resp.response_json, "ModelNotFound") != null);
+    try std.testing.expectEqualStrings("init", sess.cfg.model);
+}
+
+test "native plugin pass 27: qualified one/nested consistency across active providers and @discovered:shared custom-endpoint isolation across session/new" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp27 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock27 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp27,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_cust = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_cust.deinit(io);
+    const url_cust = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_cust.socket.address.getPort()});
+    defer gpa.free(url_cust);
+
+    const models_body =
+        \\{"object":"list","data":[
+        \\  {"id":"one/nested","context_length":24000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"shared","context_length":32000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const resps = [_]Resp27{
+        .{ .body = models_body },
+        .{ .body = models_body },
+        .{ .body = models_body },
+        .{ .body = models_body },
+    };
+    var mock: SeqMock27 = .{ .io = io, .server = srv_one, .responses = &resps };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock27.serveTask, .{&mock});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    for ([_][]const u8{ gdir, sdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "two",
+        \\  "model": "init",
+        \\  "providers": {{
+        \\    "two": {{ "base_url": "{s}" }},
+        \\    "one": {{ "base_url": "{s}" }}
+        \\  }},
+        \\  "models": {{
+        \\    "two/init": {{ "api_model_id": "init" }},
+        \\    "one/nested": {{ "api_model_id": "shared", "context_window": 16000 }},
+        \\    "one/shared": {{ "api_model_id": "other", "context_window": 9000 }},
+        \\    "one/@discovered:shared": {{ "api_model_id": "shared", "endpoint": "{s}", "context_window": 11111 }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_one, url_one, url_cust },
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p27.wal" });
+    defer gpa.free(wal_p);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1. Qualified "one/nested" without provider selects provider="one", model="shared", model_spec="nested" from two AND when repeated on one.
+    const r1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"model\":\"one/nested\",\"verify\":true,\"persist\":true}}");
+    defer gpa.free(r1.response_json);
+    try std.testing.expectEqualStrings("one", ext.config.active_provider);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings("nested", sess.owned_model_spec.?);
+
+    const r2 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"model\":\"one/nested\",\"verify\":true,\"persist\":true}}");
+    defer gpa.free(r2.response_json);
+    try std.testing.expectEqualStrings("one", ext.config.active_provider);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings("nested", sess.owned_model_spec.?);
+
+    // 2. Explicit {"provider":"one","model":"one/nested"} keeps literal slash ID.
+    const r3 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"one/nested\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r3.response_json);
+    try std.testing.expectEqualStrings("one/nested", sess.cfg.model);
+    try std.testing.expectEqualStrings("one/nested", sess.owned_model_spec.?);
+
+    // 3. Verified @discovered:shared keeps base url_one and discovered 32000 window across model/select and session/new.
+    const r4 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":true}}");
+    defer gpa.free(r4.response_json);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings("@discovered:shared", sess.owned_model_spec.?);
+    try std.testing.expectEqualStrings(url_one, sess.cfg.endpoint_url);
+    try std.testing.expectEqual(@as(u32, 32000), sess.cfg.context_window);
+
+    const r5 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(r5.response_json);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings("@discovered:shared", sess.owned_model_spec.?);
+    try std.testing.expectEqualStrings(url_one, sess.cfg.endpoint_url);
+    try std.testing.expectEqual(@as(u32, 32000), sess.cfg.context_window);
+}
+
+test "native plugin pass 28: primary endpoint failure never falls back to stripped alias and custom-endpoint colliding alias stays listed & selectable" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp28 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock28 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp28,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_cust = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_cust.deinit(io);
+    const url_cust = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_cust.socket.address.getPort()});
+    defer gpa.free(url_cust);
+
+    const models_one =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":32000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"one/nested","context_length":24000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+    ;
+    const models_cust =
+        \\{"object":"list","data":[
+        \\  {"id":"nested-wire","context_length":16000,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"one/nested","context_length":11111,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+    ;
+    const resps_one = [_]Resp28{
+        .{ .status = "500 Internal Server Error", .body = "{\"error\":\"upstream outage\"}" }, // 1: primary one/nested verify fails 500
+        .{ .body = models_one }, // 2: models/refresh on one
+        .{ .body = models_one }, // 3: verified select of @discovered:shared
+    };
+    const resps_cust = [_]Resp28{
+        .{ .body = models_cust }, // 1: verified select of one/shared after refresh
+    };
+    var mock_one: SeqMock28 = .{ .io = io, .server = srv_one, .responses = &resps_one };
+    var mock_cust: SeqMock28 = .{ .io = io, .server = srv_cust, .responses = &resps_cust };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock28.serveTask, .{&mock_one});
+    try group.concurrent(io, SeqMock28.serveTask, .{&mock_cust});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "model": "init",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}" }}
+        \\  }},
+        \\  "models": {{
+        \\    "one/init": {{ "api_model_id": "init" }},
+        \\    "one/nested": {{ "api_model_id": "nested-wire", "endpoint": "{s}", "context_window": 16000 }},
+        \\    "one/shared": {{ "api_model_id": "one/nested", "endpoint": "{s}", "context_window": 11111 }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_one, url_cust, url_cust },
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1. HTTP 500 on primary endpoint must return error instead of falling back to nested/nested-wire on url_cust.
+    const r_fail = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"one/nested\",\"verify\":true,\"persist\":true}}");
+    defer gpa.free(r_fail.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_fail.response_json, "\"error\"") != null);
+    try std.testing.expectEqualStrings("init", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_one, sess.cfg.endpoint_url);
+
+    // 2. Unverified select of colliding custom alias one/shared BEFORE refresh -> one/nested on url_cust.
+    const r_pre = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"persist\":false}}");
+    defer gpa.free(r_pre.response_json);
+    try std.testing.expectEqualStrings("one/nested", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_cust, sess.cfg.endpoint_url);
+
+    // 3. After models/refresh, models/list keeps BOTH one/shared and one/@discovered:shared,
+    //    and unverified + verified selects of one/shared keep picking one/nested on url_cust,
+    //    while one/@discovered:shared selects base shared on url_one.
+    const r_ref = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(r_ref.response_json);
+
+    const r_list = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/list\",\"params\":{}}");
+    defer gpa.free(r_list.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_list.response_json, "\"qualified_id\":\"one/shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_list.response_json, "\"qualified_id\":\"one/@discovered:shared\"") != null);
+
+    const r_post_unv = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"persist\":false}}");
+    defer gpa.free(r_post_unv.response_json);
+    try std.testing.expectEqualStrings("one/nested", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_cust, sess.cfg.endpoint_url);
+
+    const r_post_ver = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r_post_ver.response_json);
+    try std.testing.expectEqualStrings("one/nested", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_cust, sess.cfg.endpoint_url);
+
+    const r_disc = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r_disc.response_json);
+    try std.testing.expectEqualStrings("shared", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_one, sess.cfg.endpoint_url);
+}
+
+test "native plugin pass 29: failed verified model/select syncs active capabilities and session/new flags unavailable builtin refresh" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp29 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock29 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp29,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (self.responses) |r| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var rd = stream.reader(self.io, &rbuf);
+                while (try rd.interface.takeDelimiter('\n')) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wbuf: [4096]u8 = undefined;
+                var wr = stream.writer(self.io, &wbuf);
+                try wr.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                );
+                try wr.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    const resps = [_]Resp29{
+        .{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":262144,\"supports_vision\":true,\"supports_reasoning\":true}]}" },
+        .{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":128000,\"supports_vision\":false,\"supports_reasoning\":false}]}" },
+    };
+    var mock: SeqMock29 = .{ .io = io, .server = srv_one, .responses = &resps };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock29.serveTask, .{&mock});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins/def29");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    const pdir = try std.fs.path.join(gpa, &.{ gdir, "plugins", "def29" });
+    defer gpa.free(pdir);
+    for ([_][]const u8{ gdir, sdir, plugins_d, pdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        "{{\"provider\":\"one\",\"providers\":{{\"one\":{{\"base_url\":\"{s}\"}}}}}}\n",
+        .{url_one},
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ pdir, "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"def29\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"shared\"}}\n");
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p29.wal" });
+    defer gpa.free(wal_p);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1. Refresh shared (262144, reasoning=true), then fail verified select of missing model
+    //    when upstream downgraded shared to (128000, reasoning=false): provider/get must stay in sync with models/list.
+    const r1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(r1.response_json);
+    try std.testing.expectEqual(@as(u32, 262144), sess.cfg.context_window);
+    try std.testing.expect(sess.active_supports_reasoning);
+
+    const r2 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"missing-m\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r2.response_json, "ModelNotFound") != null);
+
+    const pg = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"provider/get\",\"params\":{}}");
+    defer gpa.free(pg.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, pg.response_json, "\"context_window\":128000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg.response_json, "\"supports_reasoning\":false") != null);
+
+    // 2. Disable plugin providing `model: shared` and call session/new -> reverts to builtin `qwen-35b`
+    //    and reports `needs_model_refresh: true` since `one` does not advertise `qwen-35b`.
+    const st_p = try std.fs.path.join(gpa, &.{ gdir, "plugins", "state.json" });
+    defer gpa.free(st_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, st_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"disabled\":[\"def29\"]}\n");
+    }
+    const sn = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(sn.response_json);
+    try std.testing.expectEqualStrings("qwen-35b", sess.cfg.model);
+    try std.testing.expect(std.mem.indexOf(u8, sn.response_json, "\"needs_model_refresh\":true") != null);
+}
+
+test "native plugin pass 30: unsupported /models 404 preserves active discovered capabilities and retry verify never flips wire model" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp30 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock30 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp30,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |r| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    const body_custom = "{\"object\":\"list\",\"data\":[{\"id\":\"m-custom\",\"context_length\":12000,\"max_output_tokens\":2048,\"supports_vision\":false,\"supports_reasoning\":false}]}\n";
+    const body_dual = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":32000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":true},{\"id\":\"shared-wire\",\"context_length\":48000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+    const body_shared_only = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":32000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+
+    const resps = [_]Resp30{
+        .{ .body = body_custom }, // 1: refresh -> m-custom (12000, reasoning=false)
+        .{ .body = body_custom }, // 2: verified select m-custom
+        .{ .status = "404 Not Found", .body = "{\"error\":\"not found\"}" }, // 3: verified select other-model -> 404 ModelNotFound, must preserve 12000/false!
+        .{ .body = body_dual }, // 4: refresh -> shared + shared-wire
+        .{ .body = body_shared_only }, // 5: first verify "shared" after shared-wire dropped -> ModelNotFound
+        .{ .body = body_shared_only }, // 6: second verify "shared" retry -> must STILL be ModelNotFound (no wire flip!)
+    };
+    var mock_one: SeqMock30 = .{ .io = io, .server = srv_one, .responses = &resps };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock30.serveTask, .{&mock_one});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "providers": {{ "one": {{ "base_url": "{s}" }} }},
+        \\  "models": {{
+        \\    "one/shared": {{ "api_model_id": "shared-wire", "context_window": 48000 }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{url_one},
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p30.wal" });
+    defer gpa.free(wal_p);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // Subcase 1: /models 404 on failed verified select preserves active discovered model caps
+    const r1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(r1.response_json);
+    const r2 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"m-custom\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r2.response_json);
+    try std.testing.expectEqual(@as(u32, 12000), sess.cfg.context_window);
+    try std.testing.expect(!sess.active_supports_reasoning);
+
+    const r3 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"other-model\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r3.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r3.response_json, "ModelNotFound") != null);
+    try std.testing.expectEqualStrings("m-custom", sess.cfg.model);
+    try std.testing.expectEqual(@as(u32, 12000), sess.cfg.context_window);
+    try std.testing.expect(!sess.active_supports_reasoning);
+
+    // Subcase 2: verified select retry of configured `shared -> shared-wire` never flips to wire `shared`
+    const r4 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(r4.response_json);
+    const r5 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r5.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r5.response_json, "ModelNotFound") != null);
+    try std.testing.expectEqualStrings("m-custom", sess.cfg.model);
+
+    const r6 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+    defer gpa.free(r6.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r6.response_json, "ModelNotFound") != null);
+    try std.testing.expectEqualStrings("m-custom", sess.cfg.model);
+}
+
+test "native plugin pass 31: trailing-slash profile endpoint capability merge, manual_model provider prefix on unverified select, and effort_only persist isolation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp31 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock31 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp31,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |r| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    const body_one = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":128000,\"max_output_tokens\":2048,\"supports_vision\":false,\"supports_reasoning\":false},{\"id\":\"other\",\"context_length\":64000,\"max_output_tokens\":2048,\"supports_vision\":true,\"supports_reasoning\":true}]}\n";
+    const resps = [_]Resp31{.{ .body = body_one }};
+    var mock_one: SeqMock31 = .{ .io = io, .server = srv_one, .responses = &resps };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock31.serveTask, .{&mock_one});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "model": "shared",
+        \\  "effort": "high",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}" }},
+        \\    "man": {{ "base_url": "http://127.0.0.1:9/v1", "manual_model": "man/nested" }}
+        \\  }},
+        \\  "models": {{
+        \\    "one/shared": {{ "api_model_id": "shared", "endpoint": "{s}/" }},
+        \\    "man/fast": {{ "api_model_id": "man/nested" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_one, url_one },
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p31.wal" });
+    defer gpa.free(wal_p);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    // 1. Trailing-slash profile endpoint merges discovered caps without duplicating @discovered:shared
+    const r1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(r1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r1.response_json, "\"id\":\"@discovered:shared\"") == null);
+    try std.testing.expectEqual(@as(u32, 128000), sess.cfg.context_window);
+    try std.testing.expect(!sess.active_supports_reasoning);
+
+    // 2. Unverified select with provider='man' preserves manual_model 'man/nested'
+    const r2 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"man/nested\",\"persist\":false}}");
+    defer gpa.free(r2.response_json);
+    try std.testing.expectEqualStrings("man/nested", sess.cfg.model);
+
+    // 3. Transient persist:false switch followed by effort_only:true,persist:true updates only effort on disk
+    const r3 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"one\",\"model\":\"other\",\"persist\":false}}");
+    defer gpa.free(r3.response_json);
+    try std.testing.expectEqualStrings("other", sess.cfg.model);
+    const r4 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"model\":\"other\",\"effort\":\"low\",\"effort_only\":true,\"persist\":true}}");
+    defer gpa.free(r4.response_json);
+
+    var ext_disk = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext_disk.deinit();
+    try std.testing.expectEqualStrings("one", ext_disk.config.active_provider);
+    try std.testing.expectEqualStrings("shared", ext_disk.config.model);
+    try std.testing.expectEqual(agent.EffortLevel.low, ext_disk.config.effort);
+}
+
+test "native plugin pass 32: profile-only builtin qwen-35b refresh retains routable selection when endpoint advertises unmapped model" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp32 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock32 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp32,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |r| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_mock = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_mock.deinit(io);
+    const url_mock = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_mock.socket.address.getPort()});
+    defer gpa.free(url_mock);
+
+    const resps = [_]Resp32{.{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"shared\",\"context_length\":32000,\"max_output_tokens\":2048,\"supports_vision\":true,\"supports_reasoning\":true}]}\n" }};
+    var mock_one: SeqMock32 = .{ .io = io, .server = srv_mock, .responses = &resps };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock32.serveTask, .{&mock_one});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "models": {{
+        \\    "qwen-35b": {{ "endpoint": "{s}" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{url_mock},
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p32.wal" });
+    defer gpa.free(wal_p);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    const r1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"default\"}}");
+    defer gpa.free(r1.response_json);
+    try std.testing.expectEqualStrings("qwen-35b", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_mock, sess.cfg.endpoint_url);
+}
+
+test "native plugin pass 33: base models/refresh preserves custom-endpoint active builtin model, provider/get preserves base_url, and config/set persist failure rolls back" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp33 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock33 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp33,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |r| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_base = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_base.deinit(io);
+    const url_base = try gpa.print("http://127.0.0.1:{d}/base", .{srv_base.socket.address.getPort()});
+    defer gpa.free(url_base);
+
+    const resps_base = [_]Resp33{.{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"base-only\",\"context_length\":64000,\"max_output_tokens\":2048,\"supports_vision\":true,\"supports_reasoning\":true}]}\n" }};
+    var mock_base: SeqMock33 = .{ .io = io, .server = srv_base, .responses = &resps_base };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock33.serveTask, .{&mock_base});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const url_custom = "http://127.0.0.1:9/custom";
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cfg_json = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}", "api_key": "sk-base" }}
+        \\  }},
+        \\  "models": {{
+        \\    "one/qwen-35b": {{ "api_model_id": "qwen-35b", "endpoint": "{s}" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_base, url_custom },
+    );
+    defer gpa.free(cfg_json);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_json);
+    }
+
+    var ext = try agent.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p33.wal" });
+    defer gpa.free(wal_p);
+    const sess = try agent.Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var adm: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    try std.testing.expectEqualStrings("qwen-35b", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_custom, sess.cfg.endpoint_url);
+
+    // 1. Refreshing base endpoint must discover `base-only` while preserving custom-endpoint `qwen-35b`!
+    const ref_out = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+    defer gpa.free(ref_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ref_out.response_json, "base-only") != null);
+    try std.testing.expectEqualStrings("qwen-35b", sess.cfg.model);
+    try std.testing.expectEqualStrings(url_custom, sess.cfg.endpoint_url);
+
+    // 2. provider/get preserves provider base_url separately from active model's effective_endpoint.
+    const pg_out = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/get\",\"params\":{}}");
+    defer gpa.free(pg_out.response_json);
+    const expect_burl = try gpa.print("\"base_url\":\"{s}\"", .{url_base});
+    defer gpa.free(expect_burl);
+    const expect_eff = try gpa.print("\"effective_endpoint\":\"{s}\"", .{url_custom});
+    defer gpa.free(expect_eff);
+    try std.testing.expect(std.mem.indexOf(u8, pg_out.response_json, expect_burl) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg_out.response_json, expect_eff) != null);
+
+    // 3. config/set with persist:true against malformed config.json returns error & rolls back effort and mcp alias.
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{broken");
+    }
+    const prev_eff = sess.active_effort;
+    const cs1 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"config/set\",\"params\":{\"key\":\"effort\",\"value\":\"low\",\"persist\":true}}");
+    defer gpa.free(cs1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cs1.response_json, "\"error\":") != null);
+    try std.testing.expectEqual(prev_eff, sess.active_effort);
+    try std.testing.expectEqual(prev_eff, sess.ext.config.effort);
+
+    const prev_mcp = sess.ext.config.mcp_enabled;
+    const cs2 = try adm.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"config/set\",\"params\":{\"key\":\"mcp\",\"value\":\"true\",\"persist\":true}}");
+    defer gpa.free(cs2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cs2.response_json, "\"error\":") != null);
+    try std.testing.expectEqual(prev_mcp, sess.ext.config.mcp_enabled);
+}
+
+test "native plugin pass 34: repeatable manual collision select, profile-only session/new discovery, sibling profile cap refresh, and explicit empty-base qualified select" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp34 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock34 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp34,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |r| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_man = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_man.deinit(io);
+    const url_man = try gpa.print("http://127.0.0.1:{d}/man", .{srv_man.socket.address.getPort()});
+    defer gpa.free(url_man);
+
+    var srv_prof = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_prof.deinit(io);
+    const url_prof = try gpa.print("http://127.0.0.1:{d}/prof", .{srv_prof.socket.address.getPort()});
+    defer gpa.free(url_prof);
+
+    const body_man =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":32000,"max_output_tokens":2048,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"one/nested","context_length":64000,"max_output_tokens":4096,"supports_vision":false,"supports_reasoning":true}
+        \\]}
+    ;
+    const body_prof =
+        \\{"object":"list","data":[
+        \\  {"id":"prof-wire","context_length":128000,"max_output_tokens":4096,"supports_vision":false,"supports_reasoning":false},
+        \\  {"id":"shared","context_length":128000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":false}
+        \\]}
+    ;
+    const resps_man = [_]Resp34{
+        .{ .body = body_man }, // verified shared #1 -> one/nested
+        .{ .body = body_man }, // verified shared #2 -> one/nested
+        .{ .body = body_man }, // verified @discovered:shared #1 -> shared
+        .{ .body = body_man }, // verified @discovered:shared #2 -> shared
+    };
+    const resps_prof = [_]Resp34{
+        .{ .body = body_prof }, // profile-only models/refresh
+        .{ .body = body_prof }, // verified default + default/prof-m
+    };
+    var mock_man: SeqMock34 = .{ .io = io, .server = srv_man, .responses = &resps_man };
+    var mock_prof: SeqMock34 = .{ .io = io, .server = srv_prof, .responses = &resps_prof };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock34.serveTask, .{&mock_man});
+    try group.concurrent(io, SeqMock34.serveTask, .{&mock_prof});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "A/sessions");
+    try tmp.dir.createDirPath(io, "A/plugins");
+    try tmp.dir.createDirPath(io, "B/sessions");
+    try tmp.dir.createDirPath(io, "B/plugins");
+    for ([_][]const u8{ "A", "A/sessions", "A/plugins", "B", "B/sessions", "B/plugins" }) |sub| {
+        const dp = try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(dp);
+        var d = try std.Io.Dir.openDirAbsolute(io, dp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    // Subcase A: manual_model="shared" + configured alias shared -> one/nested must stay repeatable across repeated verified selects.
+    const cfg_a_p = try std.fs.path.join(gpa, &.{ gdir, "A", "config.json" });
+    defer gpa.free(cfg_a_p);
+    const cfg_a = try gpa.print(
+        \\{{
+        \\  "provider": "man",
+        \\  "providers": {{ "man": {{ "base_url": "{s}", "manual_model": "shared" }} }},
+        \\  "models": {{ "man/shared": {{ "api_model_id": "one/nested" }} }}
+        \\}}
+        \\
+    ,
+        .{url_man},
+    );
+    defer gpa.free(cfg_a);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_a_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_a);
+    }
+    {
+        const gdir_a = try std.fs.path.join(gpa, &.{ gdir, "A" });
+        defer gpa.free(gdir_a);
+        const sdir_a = try std.fs.path.join(gpa, &.{ gdir, "A", "sessions" });
+        defer gpa.free(sdir_a);
+        const wal_a = try std.fs.path.join(gpa, &.{ sdir_a, "a.wal" });
+        defer gpa.free(wal_a);
+        var ext_a = try agent.ExtManager.load(gpa, io, gdir_a, .{ .global_dir = gdir_a });
+        defer ext_a.deinit();
+        var reg_a = try agent.Registry.init(gpa, false);
+        defer reg_a.deinit();
+        const allocs_a = mem_mod.Allocators.init(gpa);
+        const sess_a = try agent.Session.create(&allocs_a, io, .{
+            .cwd = gdir_a,
+            .wal_path = wal_a,
+            .sessions_dir = sdir_a,
+            .endpoint_url = ext_a.config.effectiveEndpoint(),
+            .model = ext_a.config.model,
+            .api_key = ext_a.config.api_key,
+        }, &ext_a, &reg_a);
+        defer sess_a.deinit();
+        var hub_a = SubscriptionHub.init(gpa, io, 8);
+        defer hub_a.deinit();
+        var adm_a: RpcDispatcher = .{ .session = sess_a, .hub = &hub_a, .role = .admin };
+
+        for (1..3) |_| {
+            const s1 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+            defer gpa.free(s1.response_json);
+            try std.testing.expectEqualStrings("one/nested", sess_a.cfg.model);
+        }
+        for (1..3) |_| {
+            const s2 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"@discovered:shared\",\"verify\":true,\"persist\":false}}");
+            defer gpa.free(s2.response_json);
+            try std.testing.expectEqualStrings("shared", sess_a.cfg.model);
+        }
+    }
+
+    // Subcase B: profile-only `default` (empty base_url) with configured `qwen-35b`, `prof-s`, and `prof-m`:
+    //   1. session/new returns `needs_model_refresh: true` when qwen-35b has custom endpoint
+    //   2. models/refresh discovers `prof-s` (`shared`) & `prof-m` (`prof-wire`), updating BOTH profiles' capabilities
+    //   3. verified model/select(provider="default", model="default/prof-m") retries stripped alias and succeeds!
+    const cfg_b_p = try std.fs.path.join(gpa, &.{ gdir, "B", "config.json" });
+    defer gpa.free(cfg_b_p);
+    const cfg_b = try gpa.print(
+        \\{{
+        \\  "models": {{
+        \\    "qwen-35b": {{ "endpoint": "{s}" }},
+        \\    "prof-s": {{ "api_model_id": "shared", "endpoint": "{s}" }},
+        \\    "prof-m": {{ "api_model_id": "prof-wire", "endpoint": "{s}" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_prof, url_prof, url_prof },
+    );
+    defer gpa.free(cfg_b);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_b_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_b);
+    }
+    {
+        const gdir_b = try std.fs.path.join(gpa, &.{ gdir, "B" });
+        defer gpa.free(gdir_b);
+        const sdir_b = try std.fs.path.join(gpa, &.{ gdir, "B", "sessions" });
+        defer gpa.free(sdir_b);
+        const wal_b = try std.fs.path.join(gpa, &.{ sdir_b, "b.wal" });
+        defer gpa.free(wal_b);
+        var ext_b = try agent.ExtManager.load(gpa, io, gdir_b, .{ .global_dir = gdir_b });
+        defer ext_b.deinit();
+        var reg_b = try agent.Registry.init(gpa, false);
+        defer reg_b.deinit();
+        const allocs_b = mem_mod.Allocators.init(gpa);
+        const sess_b = try agent.Session.create(&allocs_b, io, .{
+            .cwd = gdir_b,
+            .wal_path = wal_b,
+            .sessions_dir = sdir_b,
+            .endpoint_url = ext_b.config.effectiveEndpoint(),
+            .model = ext_b.config.model,
+            .api_key = ext_b.config.api_key,
+        }, &ext_b, &reg_b);
+        defer sess_b.deinit();
+        var hub_b = SubscriptionHub.init(gpa, io, 8);
+        defer hub_b.deinit();
+        var adm_b: RpcDispatcher = .{ .session = sess_b, .hub = &hub_b, .role = .admin };
+
+        const sn = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sn.response_json, "\"needs_model_refresh\":true") != null);
+
+        const ref_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"models/refresh\",\"params\":{}}");
+        defer gpa.free(ref_b.response_json);
+        try std.testing.expectEqualStrings("prof-m", sess_b.owned_model_spec.?);
+        try std.testing.expectEqualStrings("prof-wire", sess_b.cfg.model);
+        // Sibling `prof-s` on the same endpoint ALSO received discovered capabilities (128000, reasoning=false)!
+        const sib = ext_b.config.getModelProfileForProviderExact("default", "prof-s").?;
+        try std.testing.expectEqual(@as(u32, 128000), sib.context_window);
+        try std.testing.expect(!sib.supports_reasoning_effort);
+        try std.testing.expect(!sess_b.needsBuiltinModelDiscovery());
+
+        // Explicit provider="default" + qualified "default/prof-m" retries stripped alias and succeeds.
+        const sel_q = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"default\",\"model\":\"default/prof-m\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_q.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_q.response_json, "\"error\"") == null);
+        try std.testing.expectEqualStrings("prof-wire", sess_b.cfg.model);
+        try std.testing.expectEqualStrings(url_prof, sess_b.cfg.endpoint_url);
+        try std.testing.expectEqual(@as(u32, 128000), sess_b.cfg.context_window);
+        try std.testing.expect(!sess_b.active_supports_reasoning);
+    }
+}
+
+test "native plugin pass 35: set_default credential persist, manual fallback on empty catalog, rollback of discovered models, unadvertised plugin fallback refresh, and manual list dedup" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const Resp35 = struct { status: []const u8 = "200 OK", body: []const u8 };
+    const SeqMock35 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const Resp35,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |r| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ r.status, r.body.len, r.body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_empty = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_empty.deinit(io);
+    const url_empty = try gpa.print("http://127.0.0.1:{d}/empty", .{srv_empty.socket.address.getPort()});
+    defer gpa.free(url_empty);
+
+    var srv_two = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_two.deinit(io);
+    const url_two = try gpa.print("http://127.0.0.1:{d}/two", .{srv_two.socket.address.getPort()});
+    defer gpa.free(url_two);
+
+    const resps_empty = [_]Resp35{
+        .{ .status = "404 Not Found", .body = "{\"error\":\"no models\"}\n" },
+    };
+    const resps_two = [_]Resp35{
+        .{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"m1\",\"context_length\":64000},{\"id\":\"m2\",\"context_length\":128000}]}\n" },
+        .{ .body = "{\"object\":\"list\",\"data\":[{\"id\":\"prof-wire\",\"context_length\":128000,\"max_output_tokens\":4096,\"supports_vision\":false,\"supports_reasoning\":false}]}\n" },
+    };
+    var mock_empty: SeqMock35 = .{ .io = io, .server = srv_empty, .responses = &resps_empty };
+    var mock_two: SeqMock35 = .{ .io = io, .server = srv_two, .responses = &resps_two };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock35.serveTask, .{&mock_empty});
+    try group.concurrent(io, SeqMock35.serveTask, .{&mock_two});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "A/sessions");
+    try tmp.dir.createDirPath(io, "A/plugins");
+    try tmp.dir.createDirPath(io, "B/sessions");
+    try tmp.dir.createDirPath(io, "B/plugins/p35");
+    for ([_][]const u8{ "A", "A/sessions", "A/plugins", "B", "B/sessions", "B/plugins", "B/plugins/p35" }) |sub| {
+        const dp = try std.fs.path.join(gpa, &.{ gdir, sub });
+        defer gpa.free(dp);
+        var d = try std.Io.Dir.openDirAbsolute(io, dp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    // Subcase A: manual_model + custom-endpoint configured alias on 404, models/list dedup, and rollback of discovered catalog.
+    const cfg_ap = try std.fs.path.join(gpa, &.{ gdir, "A", "config.json" });
+    defer gpa.free(cfg_ap);
+    const cfg_a = try gpa.print(
+        \\{{
+        \\  "provider": "one",
+        \\  "providers": {{
+        \\    "one": {{ "base_url": "{s}" }},
+        \\    "man": {{ "base_url": "http://127.0.0.1:9/base", "manual_model": "shared" }},
+        \\    "mandup": {{ "base_url": "http://127.0.0.1:9/base", "manual_model": "shared" }}
+        \\  }},
+        \\  "models": {{
+        \\    "man/shared": {{ "api_model_id": "custom_wire", "endpoint": "{s}", "context_window": 10000, "supports_vision": false }},
+        \\    "mandup/shared": {{ "api_model_id": "shared", "context_window": 10000, "supports_vision": false }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_two, url_empty },
+    );
+    defer gpa.free(cfg_a);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_ap, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_a);
+    }
+    const gdir_a = try std.fs.path.join(gpa, &.{ gdir, "A" });
+    defer gpa.free(gdir_a);
+    const sdir_a = try std.fs.path.join(gpa, &.{ gdir, "A", "sessions" });
+    defer gpa.free(sdir_a);
+    {
+        const wal_a = try std.fs.path.join(gpa, &.{ sdir_a, "a.wal" });
+        defer gpa.free(wal_a);
+        var ext_a = try agent.ExtManager.load(gpa, io, gdir_a, .{ .global_dir = gdir_a });
+        defer ext_a.deinit();
+        var reg_a = try agent.Registry.init(gpa, false);
+        defer reg_a.deinit();
+        const allocs_a = mem_mod.Allocators.init(gpa);
+        const sess_a = try agent.Session.create(&allocs_a, io, .{
+            .cwd = gdir_a,
+            .wal_path = wal_a,
+            .sessions_dir = sdir_a,
+            .endpoint_url = ext_a.config.effectiveEndpoint(),
+            .model = ext_a.config.model,
+            .api_key = ext_a.config.api_key,
+        }, &ext_a, &reg_a);
+        defer sess_a.deinit();
+        var hub_a = SubscriptionHub.init(gpa, io, 8);
+        defer hub_a.deinit();
+        var adm_a: RpcDispatcher = .{ .session = sess_a, .hub = &hub_a, .role = .admin };
+
+        // 1. Empty/404 custom endpoint for colliding configured alias rejects with ModelNotFound (not @discovered:shared on base!).
+        const sel_man = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"man\",\"model\":\"shared\",\"verify\":true,\"persist\":false}}");
+        defer gpa.free(sel_man.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sel_man.response_json, "ModelNotFound") != null);
+
+        // 2. mandup/shared deduplicates with manual_model "shared" (no duplicate 262144 synthetic row).
+        const mlist_a = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"models/list\",\"params\":{}}");
+        defer gpa.free(mlist_a.response_json);
+        const needle = "\"qualified_id\":\"mandup/shared\"";
+        const first_pos = std.mem.indexOf(u8, mlist_a.response_json, needle) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOfPos(u8, mlist_a.response_json, first_pos + needle.len, needle) == null);
+
+        // 3. Refresh `one` to populate `m1`/`m2`, then corrupt config.json and fail persistent `provider.base_url`: m1/m2 stay intact!
+        const ref1 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+        defer gpa.free(ref1.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, ref1.response_json, "\"m1\"") != null);
+
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_ap, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{broken");
+        }
+        const fail_ep = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"config/set\",\"params\":{\"key\":\"provider.base_url\",\"value\":\"http://127.0.0.1:9/new\",\"persist\":true}}");
+        defer gpa.free(fail_ep.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, fail_ep.response_json, "\"error\"") != null);
+        const mlist_after = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"models/list\",\"params\":{}}");
+        defer gpa.free(mlist_after.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, mlist_after.response_json, "\"m1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mlist_after.response_json, "\"m2\"") != null);
+
+        // 4. Restore valid config.json, then provider/set with set_default:true, persist:true, refresh:false persists credentials!
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_ap, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_a);
+        }
+        const ps_req = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"provider/set\",\"params\":{{\"id\":\"two\",\"base_url\":\"{s}\",\"api_key\":\"sk-two-saved\",\"set_default\":true,\"persist\":true,\"refresh\":false}}}}",
+            .{url_two},
+        );
+        defer gpa.free(ps_req);
+        const ps_res = try adm_a.dispatchLine(gpa, ps_req);
+        defer gpa.free(ps_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, ps_res.response_json, "\"error\"") == null);
+    }
+    {
+        var ext_a2 = try agent.ExtManager.load(gpa, io, gdir_a, .{ .global_dir = gdir_a });
+        defer ext_a2.deinit();
+        var reg_a2 = try agent.Registry.init(gpa, false);
+        defer reg_a2.deinit();
+        const allocs_a2 = mem_mod.Allocators.init(gpa);
+        const sess_a2 = try agent.Session.create(&allocs_a2, io, .{
+            .cwd = gdir_a,
+            .wal_path = "",
+            .sessions_dir = "",
+            .endpoint_url = ext_a2.config.effectiveEndpoint(),
+            .model = ext_a2.config.model,
+            .api_key = ext_a2.config.api_key,
+        }, &ext_a2, &reg_a2);
+        defer sess_a2.deinit();
+        const pg2 = try sess_a2.getProviderJson(gpa);
+        defer gpa.free(pg2);
+        try std.testing.expect(std.mem.indexOf(u8, pg2, "\"id\":\"two\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pg2, "\"has_api_key\":true") != null);
+    }
+
+    // Subcase B: profile-only provider with plugin default `start` + unadvertised `qwen-35b` on same custom endpoint ->
+    // refreshing `start`, disabling plugin, and calling `session/new` returns `needs_model_refresh: true`.
+    const gdir_b = try std.fs.path.join(gpa, &.{ gdir, "B" });
+    defer gpa.free(gdir_b);
+    const sdir_b = try std.fs.path.join(gpa, &.{ gdir, "B", "sessions" });
+    defer gpa.free(sdir_b);
+    const pman_b = try std.fs.path.join(gpa, &.{ gdir, "B", "plugins", "p35", "zbit-plugin.json" });
+    defer gpa.free(pman_b);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, pman_b, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"p35\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"start\"}}\n");
+    }
+    const pinst_b = try std.fs.path.join(gpa, &.{ gdir, "B", "plugins", "p35", ".zbit-install.json" });
+    defer gpa.free(pinst_b);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, pinst_b, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+    }
+    const cfg_bp = try std.fs.path.join(gpa, &.{ gdir, "B", "config.json" });
+    defer gpa.free(cfg_bp);
+    const cfg_b = try gpa.print(
+        \\{{
+        \\  "models": {{
+        \\    "qwen-35b": {{ "endpoint": "{s}" }},
+        \\    "start": {{ "api_model_id": "prof-wire", "endpoint": "{s}" }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ url_two, url_two },
+    );
+    defer gpa.free(cfg_b);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_bp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, cfg_b);
+    }
+    {
+        const wal_b = try std.fs.path.join(gpa, &.{ sdir_b, "b.wal" });
+        defer gpa.free(wal_b);
+        var ext_b = try agent.ExtManager.load(gpa, io, gdir_b, .{ .global_dir = gdir_b });
+        defer ext_b.deinit();
+        var reg_b = try agent.Registry.init(gpa, false);
+        defer reg_b.deinit();
+        const allocs_b = mem_mod.Allocators.init(gpa);
+        const sess_b = try agent.Session.create(&allocs_b, io, .{
+            .cwd = gdir_b,
+            .wal_path = wal_b,
+            .sessions_dir = sdir_b,
+            .endpoint_url = ext_b.config.effectiveEndpoint(),
+            .model = ext_b.config.model,
+            .api_key = ext_b.config.api_key,
+        }, &ext_b, &reg_b);
+        defer sess_b.deinit();
+        var hub_b = SubscriptionHub.init(gpa, io, 8);
+        defer hub_b.deinit();
+        var adm_b: RpcDispatcher = .{ .session = sess_b, .hub = &hub_b, .role = .admin };
+
+        const ref_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{}}");
+        defer gpa.free(ref_b.response_json);
+
+        const pst_b = try std.fs.path.join(gpa, &.{ gdir_b, "plugins", "state.json" });
+        defer gpa.free(pst_b);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, pst_b, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"disabled\":[\"p35\"]}\n");
+        }
+        const rel_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ext/reload\",\"params\":{}}");
+        defer gpa.free(rel_b.response_json);
+
+        const sn_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_b.response_json);
+        try std.testing.expectEqualStrings("qwen-35b", sess_b.cfg.model);
+        try std.testing.expect(std.mem.indexOf(u8, sn_b.response_json, "\"needs_model_refresh\":true") != null);
+    }
+}
+
+test "native plugin pass 36: ZBIT_ENDPOINT cross-provider persisted model/select rollback restores catalog, and plugin disable + session/new recovers manual_model" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const SeqMock36 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const []const u8,
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |body| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    var srv_two = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_two.deinit(io);
+    const url_two = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_two.socket.address.getPort()});
+    defer gpa.free(url_two);
+
+    const body_one =
+        \\{"object":"list","data":[
+        \\  {"id":"shared","context_length":128000,"supports_vision":true,"supports_reasoning":true},
+        \\  {"id":"one/nested","context_length":64000,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const body_two =
+        \\{"object":"list","data":[
+        \\  {"id":"two-m","context_length":32000,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+    ;
+    const resps_one = [_][]const u8{
+        body_one, // Subcase A: models/refresh under ZBIT_ENDPOINT
+        body_one, // Subcase B: initial models/refresh before disabling plugin
+    };
+    const resps_two = [_][]const u8{
+        body_two, // Subcase A: verified cross-provider select of two/two-m before saveSelection fails
+    };
+    var mock_one: SeqMock36 = .{ .io = io, .server = srv_one, .responses = &resps_one };
+    var mock_two: SeqMock36 = .{ .io = io, .server = srv_two, .responses = &resps_two };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock36.serveTask, .{&mock_one});
+    try group.concurrent(io, SeqMock36.serveTask, .{&mock_two});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    for ([_][]const u8{ "A/sessions", "A/plugins", "B/sessions", "B/plugins/p36b", "C/sessions", "C/plugins/p36c" }) |rel| {
+        try tmp.dir.createDirPath(io, rel);
+    }
+    for ([_][]const u8{
+        "",
+        "A",
+        "A/sessions",
+        "A/plugins",
+        "B",
+        "B/sessions",
+        "B/plugins",
+        "B/plugins/p36b",
+        "C",
+        "C/sessions",
+        "C/plugins",
+        "C/plugins/p36c",
+    }) |rel| {
+        const dp = if (rel.len == 0) try gpa.dupe(u8, gdir) else try std.fs.path.join(gpa, &.{ gdir, rel });
+        defer gpa.free(dp);
+        var d = try std.Io.Dir.openDirAbsolute(io, dp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    // Subcase A: ZBIT_ENDPOINT active + corrupt config.json -> cross-provider persisted model/select
+    // fails cleanly and restores active provider `one` AND its discovered catalog (`shared`, `one/nested`).
+    {
+        const gdir_a = try std.fs.path.join(gpa, &.{ gdir, "A" });
+        defer gpa.free(gdir_a);
+        const sdir_a = try std.fs.path.join(gpa, &.{ gdir, "A", "sessions" });
+        defer gpa.free(sdir_a);
+        const wal_a = try std.fs.path.join(gpa, &.{ sdir_a, "a.wal" });
+        defer gpa.free(wal_a);
+        const cfg_ap = try std.fs.path.join(gpa, &.{ gdir_a, "config.json" });
+        defer gpa.free(cfg_ap);
+        const cfg_a = try gpa.print(
+            \\{{
+            \\  "provider": "one",
+            \\  "model": "init",
+            \\  "providers": {{
+            \\    "one": {{ "base_url": "{s}" }},
+            \\    "two": {{ "base_url": "{s}" }}
+            \\  }}
+            \\}}
+            \\
+        ,
+            .{ url_one, url_two },
+        );
+        defer gpa.free(cfg_a);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_ap, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_a);
+        }
+
+        var ext_a = try agent.ExtManager.load(gpa, io, gdir_a, .{
+            .global_dir = gdir_a,
+            .env_pairs = &.{.{ .key = "ZBIT_ENDPOINT", .value = url_one }},
+        });
+        defer ext_a.deinit();
+        var reg_a = try agent.Registry.init(gpa, false);
+        defer reg_a.deinit();
+        const allocs_a = mem_mod.Allocators.init(gpa);
+        const sess_a = try agent.Session.create(&allocs_a, io, .{
+            .cwd = gdir_a,
+            .wal_path = wal_a,
+            .sessions_dir = sdir_a,
+            .endpoint_url = ext_a.config.effectiveEndpoint(),
+            .model = ext_a.config.model,
+            .api_key = ext_a.config.api_key,
+        }, &ext_a, &reg_a);
+        defer sess_a.deinit();
+        var hub_a = SubscriptionHub.init(gpa, io, 8);
+        defer hub_a.deinit();
+        var adm_a: RpcDispatcher = .{ .session = sess_a, .hub = &hub_a, .role = .admin };
+
+        const ref_a = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+        defer gpa.free(ref_a.response_json);
+
+        // Corrupt config.json and test both verified and unverified persisted cross-provider select.
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_ap, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{corrupt");
+        }
+        const fail_v = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/select\",\"params\":{\"provider\":\"two\",\"model\":\"two-m\",\"verify\":true,\"persist\":true}}");
+        defer gpa.free(fail_v.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, fail_v.response_json, "InvalidConfigJson") != null);
+        try std.testing.expectEqualStrings("one", ext_a.config.active_provider);
+
+        const fail_u = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/select\",\"params\":{\"provider\":\"two\",\"model\":\"two-m\",\"verify\":false,\"persist\":true}}");
+        defer gpa.free(fail_u.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, fail_u.response_json, "InvalidConfigJson") != null);
+        try std.testing.expectEqualStrings("one", ext_a.config.active_provider);
+
+        const list_a = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/list\",\"params\":{}}");
+        defer gpa.free(list_a.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, list_a.response_json, "\"id\":\"one/nested\"") != null);
+    }
+
+    // Subcase B: Active provider has `manual_model="one/nested"` + discovered catalog (`shared`, `one/nested`) without `qwen-35b`.
+    // Disabling plugin default `shared` -> `session/new` returns `needs_model_refresh:true`, and cached `models/refresh` switches to `one/nested`!
+    {
+        const gdir_b = try std.fs.path.join(gpa, &.{ gdir, "B" });
+        defer gpa.free(gdir_b);
+        const sdir_b = try std.fs.path.join(gpa, &.{ gdir_b, "sessions" });
+        defer gpa.free(sdir_b);
+        const wal_b = try std.fs.path.join(gpa, &.{ sdir_b, "b.wal" });
+        defer gpa.free(wal_b);
+        const cfg_bp = try std.fs.path.join(gpa, &.{ gdir_b, "config.json" });
+        defer gpa.free(cfg_bp);
+        const cfg_b = try gpa.print(
+            \\{{"provider":"one","providers":{{"one":{{"base_url":"{s}","manual_model":"one/nested"}}}}}}
+            \\
+        ,
+            .{url_one},
+        );
+        defer gpa.free(cfg_b);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_bp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_b);
+        }
+        const man_bp = try std.fs.path.join(gpa, &.{ gdir_b, "plugins", "p36b", "zbit-plugin.json" });
+        defer gpa.free(man_bp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, man_bp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"name\":\"p36b\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"shared\"}}\n");
+        }
+        const inst_bp = try std.fs.path.join(gpa, &.{ gdir_b, "plugins", "p36b", ".zbit-install.json" });
+        defer gpa.free(inst_bp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, inst_bp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+        }
+
+        var ext_b = try agent.ExtManager.load(gpa, io, gdir_b, .{ .global_dir = gdir_b });
+        defer ext_b.deinit();
+        var reg_b = try agent.Registry.init(gpa, false);
+        defer reg_b.deinit();
+        const allocs_b = mem_mod.Allocators.init(gpa);
+        const sess_b = try agent.Session.create(&allocs_b, io, .{
+            .cwd = gdir_b,
+            .wal_path = wal_b,
+            .sessions_dir = sdir_b,
+            .endpoint_url = ext_b.config.effectiveEndpoint(),
+            .model = ext_b.config.model,
+            .api_key = ext_b.config.api_key,
+        }, &ext_b, &reg_b);
+        defer sess_b.deinit();
+        var hub_b = SubscriptionHub.init(gpa, io, 8);
+        defer hub_b.deinit();
+        var adm_b: RpcDispatcher = .{ .session = sess_b, .hub = &hub_b, .role = .admin };
+
+        const ref_b1 = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+        defer gpa.free(ref_b1.response_json);
+
+        const st_bp = try std.fs.path.join(gpa, &.{ gdir_b, "plugins", "state.json" });
+        defer gpa.free(st_bp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, st_bp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"disabled\":[\"p36b\"]}\n");
+        }
+        const sn_b = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_b.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, sn_b.response_json, "\"needs_model_refresh\":true") != null);
+
+        const ref_b2 = try adm_b.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{\"ttl_ms\":60000}}");
+        defer gpa.free(ref_b2.response_json);
+        try std.testing.expectEqualStrings("one/nested", sess_b.cfg.model);
+    }
+
+    // Subcase C: Manual-only provider (`manual_model="man/nested"`, 0 discovered models) + plugin disable ->
+    // `session/new` switches directly to `man/nested` and returns `needs_model_refresh:false`.
+    {
+        const gdir_c = try std.fs.path.join(gpa, &.{ gdir, "C" });
+        defer gpa.free(gdir_c);
+        const sdir_c = try std.fs.path.join(gpa, &.{ gdir_c, "sessions" });
+        defer gpa.free(sdir_c);
+        const wal_c = try std.fs.path.join(gpa, &.{ sdir_c, "c.wal" });
+        defer gpa.free(wal_c);
+        const cfg_cp = try std.fs.path.join(gpa, &.{ gdir_c, "config.json" });
+        defer gpa.free(cfg_cp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_cp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io,
+                \\{"provider":"man","providers":{"man":{"base_url":"http://127.0.0.1:9/v1","manual_model":"man/nested"}}}
+                \\
+            );
+        }
+        const man_cp = try std.fs.path.join(gpa, &.{ gdir_c, "plugins", "p36c", "zbit-plugin.json" });
+        defer gpa.free(man_cp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, man_cp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"name\":\"p36c\",\"version\":\"1.0.0\",\"settings\":{\"model\":\"shared\"}}\n");
+        }
+        const inst_cp = try std.fs.path.join(gpa, &.{ gdir_c, "plugins", "p36c", ".zbit-install.json" });
+        defer gpa.free(inst_cp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, inst_cp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"official\":false,\"revision\":\"1-1\"}\n");
+        }
+
+        var ext_c = try agent.ExtManager.load(gpa, io, gdir_c, .{ .global_dir = gdir_c });
+        defer ext_c.deinit();
+        var reg_c = try agent.Registry.init(gpa, false);
+        defer reg_c.deinit();
+        const allocs_c = mem_mod.Allocators.init(gpa);
+        const sess_c = try agent.Session.create(&allocs_c, io, .{
+            .cwd = gdir_c,
+            .wal_path = wal_c,
+            .sessions_dir = sdir_c,
+            .endpoint_url = ext_c.config.effectiveEndpoint(),
+            .model = ext_c.config.model,
+            .api_key = ext_c.config.api_key,
+        }, &ext_c, &reg_c);
+        defer sess_c.deinit();
+        var hub_c = SubscriptionHub.init(gpa, io, 8);
+        defer hub_c.deinit();
+        var adm_c: RpcDispatcher = .{ .session = sess_c, .hub = &hub_c, .role = .admin };
+
+        const st_cp = try std.fs.path.join(gpa, &.{ gdir_c, "plugins", "state.json" });
+        defer gpa.free(st_cp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, st_cp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{\"disabled\":[\"p36c\"]}\n");
+        }
+        const sn_c = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}");
+        defer gpa.free(sn_c.response_json);
+        try std.testing.expectEqualStrings("man/nested", sess_c.cfg.model);
+        try std.testing.expect(std.mem.indexOf(u8, sn_c.response_json, "\"needs_model_refresh\":false") != null);
+    }
+}
+
+test "native plugin pass 37: cached refresh preserves custom qwen-35b route, persisted config/set llm.endpoint survives restart, failed config/set model restores override discovery, and manual_model qwen-fn survives restart" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const SeqMock37 = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        responses: []const []const u8,
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(ctx: *@This()) void {
+            for (ctx.responses) |body| {
+                const stream = ctx.server.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                _ = ctx.hits.fetchAdd(1, .acq_rel);
+                var rb: [4096]u8 = undefined;
+                var rd = stream.reader(ctx.io, &rb);
+                while (rd.interface.takeDelimiter('\n') catch null) |raw| {
+                    if (std.mem.trimEnd(u8, raw, "\r").len == 0) break;
+                }
+                var wb: [2048]u8 = undefined;
+                var w = stream.writer(ctx.io, &wb);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_one = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv_one.deinit(io);
+    const url_one = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_one.socket.address.getPort()});
+    defer gpa.free(url_one);
+
+    const url_cust = "http://127.0.0.1:19450/custom";
+    const url_persisted = "http://127.0.0.1:19451/persisted";
+    const body_one =
+        \\{"object":"list","data":[
+        \\  {"id":"one/nested","context_length":64000,"supports_vision":true,"supports_reasoning":true}
+        \\]}
+    ;
+    const resps_one = [_][]const u8{
+        body_one, // Subcase A: models/refresh on one
+        body_one, // Subcase C: models/refresh under ZBIT_ENDPOINT
+    };
+    var mock_one: SeqMock37 = .{ .io = io, .server = srv_one, .responses = &resps_one };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, SeqMock37.serveTask, .{&mock_one});
+    defer group.cancel(io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    for ([_][]const u8{
+        "A/sessions",
+        "A/plugins",
+        "B/sessions",
+        "B/plugins",
+        "C/sessions",
+        "C/plugins",
+        "D/sessions",
+        "D/plugins",
+    }) |rel| {
+        try tmp.dir.createDirPath(io, rel);
+    }
+    for ([_][]const u8{
+        "",
+        "A",
+        "A/sessions",
+        "A/plugins",
+        "B",
+        "B/sessions",
+        "B/plugins",
+        "C",
+        "C/sessions",
+        "C/plugins",
+        "D",
+        "D/sessions",
+        "D/plugins",
+    }) |rel| {
+        const dp = if (rel.len == 0) try gpa.dupe(u8, gdir) else try std.fs.path.join(gpa, &.{ gdir, rel });
+        defer gpa.free(dp);
+        var d = try std.Io.Dir.openDirAbsolute(io, dp, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    // Subcase A: Configured custom-endpoint `one/qwen-35b` stays active across BOTH live and cached `ttl_ms=60000` refreshes!
+    {
+        const gdir_a = try std.fs.path.join(gpa, &.{ gdir, "A" });
+        defer gpa.free(gdir_a);
+        const sdir_a = try std.fs.path.join(gpa, &.{ gdir_a, "sessions" });
+        defer gpa.free(sdir_a);
+        const wal_a = try std.fs.path.join(gpa, &.{ sdir_a, "a.wal" });
+        defer gpa.free(wal_a);
+        const cfg_ap = try std.fs.path.join(gpa, &.{ gdir_a, "config.json" });
+        defer gpa.free(cfg_ap);
+        const cfg_a = try gpa.print(
+            \\{{
+            \\  "provider": "one",
+            \\  "providers": {{ "one": {{ "base_url": "{s}" }} }},
+            \\  "models": {{ "one/qwen-35b": {{ "api_model_id": "custom-wire", "endpoint": "{s}" }} }}
+            \\}}
+            \\
+        ,
+            .{ url_one, url_cust },
+        );
+        defer gpa.free(cfg_a);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_ap, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_a);
+        }
+
+        var ext_a = try agent.ExtManager.load(gpa, io, gdir_a, .{ .global_dir = gdir_a });
+        defer ext_a.deinit();
+        var reg_a = try agent.Registry.init(gpa, false);
+        defer reg_a.deinit();
+        const allocs_a = mem_mod.Allocators.init(gpa);
+        const sess_a = try agent.Session.create(&allocs_a, io, .{
+            .cwd = gdir_a,
+            .wal_path = wal_a,
+            .sessions_dir = sdir_a,
+            .endpoint_url = ext_a.config.effectiveEndpoint(),
+            .model = ext_a.config.model,
+            .api_key = ext_a.config.api_key,
+        }, &ext_a, &reg_a);
+        defer sess_a.deinit();
+        var hub_a = SubscriptionHub.init(gpa, io, 8);
+        defer hub_a.deinit();
+        var adm_a: RpcDispatcher = .{ .session = sess_a, .hub = &hub_a, .role = .admin };
+
+        try std.testing.expectEqualStrings(url_cust, sess_a.cfg.endpoint_url);
+        const ref1 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+        defer gpa.free(ref1.response_json);
+        try std.testing.expectEqualStrings("custom-wire", sess_a.cfg.model);
+        try std.testing.expectEqualStrings(url_cust, sess_a.cfg.endpoint_url);
+
+        // Cached refresh with ttl_ms=60000 must ALSO keep custom-wire on url_cust (not flip to one/nested on url_one)!
+        const ref2 = try adm_a.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\",\"ttl_ms\":60000}}");
+        defer gpa.free(ref2.response_json);
+        try std.testing.expectEqual(@as(u32, 1), mock_one.hits.load(.acquire));
+        try std.testing.expectEqualStrings("custom-wire", sess_a.cfg.model);
+        try std.testing.expectEqualStrings(url_cust, sess_a.cfg.endpoint_url);
+    }
+
+    // Subcase B: Persistent `config/set llm.endpoint` preserves runtime override precedence AND survives restart.
+    {
+        const gdir_b = try std.fs.path.join(gpa, &.{ gdir, "B" });
+        defer gpa.free(gdir_b);
+        const sdir_b = try std.fs.path.join(gpa, &.{ gdir_b, "sessions" });
+        defer gpa.free(sdir_b);
+        const wal_b = try std.fs.path.join(gpa, &.{ sdir_b, "b.wal" });
+        defer gpa.free(wal_b);
+        const cfg_bp = try std.fs.path.join(gpa, &.{ gdir_b, "config.json" });
+        defer gpa.free(cfg_bp);
+        const cfg_b = try gpa.print(
+            \\{{"provider":"one","providers":{{"one":{{"base_url":"{s}"}}}}}}
+            \\
+        ,
+            .{url_one},
+        );
+        defer gpa.free(cfg_b);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_bp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_b);
+        }
+
+        var ext_b = try agent.ExtManager.load(gpa, io, gdir_b, .{ .global_dir = gdir_b });
+        defer ext_b.deinit();
+        var reg_b = try agent.Registry.init(gpa, false);
+        defer reg_b.deinit();
+        const allocs_b = mem_mod.Allocators.init(gpa);
+        const sess_b = try agent.Session.create(&allocs_b, io, .{
+            .cwd = gdir_b,
+            .wal_path = wal_b,
+            .sessions_dir = sdir_b,
+            .endpoint_url = ext_b.config.effectiveEndpoint(),
+            .model = ext_b.config.model,
+            .api_key = ext_b.config.api_key,
+        }, &ext_b, &reg_b);
+        defer sess_b.deinit();
+        var hub_b = SubscriptionHub.init(gpa, io, 8);
+        defer hub_b.deinit();
+        var adm_b: RpcDispatcher = .{ .session = sess_b, .hub = &hub_b, .role = .admin };
+
+        const set_req = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"config/set\",\"params\":{{\"key\":\"llm.endpoint\",\"value\":\"{s}\",\"persist\":true}}}}",
+            .{url_persisted},
+        );
+        defer gpa.free(set_req);
+        const set_res = try adm_b.dispatchLine(gpa, set_req);
+        defer gpa.free(set_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, set_res.response_json, "\"ok\":true") != null);
+        try std.testing.expect(sess_b.ext.config.explicit_endpoint_override);
+        try std.testing.expectEqualStrings(url_persisted, sess_b.cfg.endpoint_url);
+
+        var ext_b2 = try agent.ExtManager.load(gpa, io, gdir_b, .{ .global_dir = gdir_b });
+        defer ext_b2.deinit();
+        try std.testing.expectEqualStrings(url_persisted, ext_b2.config.effectiveEndpoint());
+    }
+
+    // Subcase C: Failed persistent `config/set model two/other` under `ZBIT_ENDPOINT` restores `one`'s discovered catalog.
+    {
+        const gdir_c = try std.fs.path.join(gpa, &.{ gdir, "C" });
+        defer gpa.free(gdir_c);
+        const sdir_c = try std.fs.path.join(gpa, &.{ gdir_c, "sessions" });
+        defer gpa.free(sdir_c);
+        const wal_c = try std.fs.path.join(gpa, &.{ sdir_c, "c.wal" });
+        defer gpa.free(wal_c);
+        const cfg_cp = try std.fs.path.join(gpa, &.{ gdir_c, "config.json" });
+        defer gpa.free(cfg_cp);
+        const cfg_c = try gpa.print(
+            \\{{
+            \\  "provider": "one",
+            \\  "providers": {{
+            \\    "one": {{ "base_url": "{s}" }},
+            \\    "two": {{ "base_url": "http://127.0.0.1:9/two" }}
+            \\  }}
+            \\}}
+            \\
+        ,
+            .{url_one},
+        );
+        defer gpa.free(cfg_c);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_cp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, cfg_c);
+        }
+
+        var ext_c = try agent.ExtManager.load(gpa, io, gdir_c, .{
+            .global_dir = gdir_c,
+            .env_pairs = &.{.{ .key = "ZBIT_ENDPOINT", .value = url_one }},
+        });
+        defer ext_c.deinit();
+        var reg_c = try agent.Registry.init(gpa, false);
+        defer reg_c.deinit();
+        const allocs_c = mem_mod.Allocators.init(gpa);
+        const sess_c = try agent.Session.create(&allocs_c, io, .{
+            .cwd = gdir_c,
+            .wal_path = wal_c,
+            .sessions_dir = sdir_c,
+            .endpoint_url = ext_c.config.effectiveEndpoint(),
+            .model = ext_c.config.model,
+            .api_key = ext_c.config.api_key,
+        }, &ext_c, &reg_c);
+        defer sess_c.deinit();
+        var hub_c = SubscriptionHub.init(gpa, io, 8);
+        defer hub_c.deinit();
+        var adm_c: RpcDispatcher = .{ .session = sess_c, .hub = &hub_c, .role = .admin };
+
+        const ref_c = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models/refresh\",\"params\":{\"provider\":\"one\"}}");
+        defer gpa.free(ref_c.response_json);
+
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_cp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "{corrupt");
+        }
+        const fail_set = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"config/set\",\"params\":{\"key\":\"model\",\"value\":\"two/other\",\"persist\":true}}");
+        defer gpa.free(fail_set.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, fail_set.response_json, "InvalidConfigJson") != null);
+        try std.testing.expectEqualStrings("one", ext_c.config.active_provider);
+
+        const list_c = try adm_c.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/list\",\"params\":{}}");
+        defer gpa.free(list_c.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, list_c.response_json, "\"id\":\"one/nested\"") != null);
+    }
+
+    // Subcase D: Manual model ID `qwen-fn` colliding with builtin alias `qwen-fn -> qwen-flash` escapes cleanly across restart!
+    {
+        const gdir_d = try std.fs.path.join(gpa, &.{ gdir, "D" });
+        defer gpa.free(gdir_d);
+        const sdir_d = try std.fs.path.join(gpa, &.{ gdir_d, "sessions" });
+        defer gpa.free(sdir_d);
+        const wal_d = try std.fs.path.join(gpa, &.{ sdir_d, "d.wal" });
+        defer gpa.free(wal_d);
+        const cfg_dp = try std.fs.path.join(gpa, &.{ gdir_d, "config.json" });
+        defer gpa.free(cfg_dp);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_dp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io,
+                \\{"provider":"default","providers":{"default":{"base_url":"http://127.0.0.1:9/v1","manual_model":"qwen-fn"}}}
+                \\
+            );
+        }
+
+        {
+            var ext_d = try agent.ExtManager.load(gpa, io, gdir_d, .{ .global_dir = gdir_d });
+            defer ext_d.deinit();
+            var reg_d = try agent.Registry.init(gpa, false);
+            defer reg_d.deinit();
+            const allocs_d = mem_mod.Allocators.init(gpa);
+            const sess_d = try agent.Session.create(&allocs_d, io, .{
+                .cwd = gdir_d,
+                .wal_path = wal_d,
+                .sessions_dir = sdir_d,
+                .endpoint_url = ext_d.config.effectiveEndpoint(),
+                .model = ext_d.config.model,
+                .api_key = ext_d.config.api_key,
+            }, &ext_d, &reg_d);
+            defer sess_d.deinit();
+            var hub_d = SubscriptionHub.init(gpa, io, 8);
+            defer hub_d.deinit();
+            var adm_d: RpcDispatcher = .{ .session = sess_d, .hub = &hub_d, .role = .admin };
+
+            const sel_d = try adm_d.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/select\",\"params\":{\"provider\":\"default\",\"model\":\"qwen-fn\",\"verify\":false,\"persist\":true}}");
+            defer gpa.free(sel_d.response_json);
+            try std.testing.expectEqualStrings("qwen-fn", sess_d.cfg.model);
+            try std.testing.expectEqualStrings("@discovered:qwen-fn", sess_d.owned_model_spec.?);
+        }
+
+        var ext_d2 = try agent.ExtManager.load(gpa, io, gdir_d, .{ .global_dir = gdir_d });
+        defer ext_d2.deinit();
+        var reg_d2 = try agent.Registry.init(gpa, false);
+        defer reg_d2.deinit();
+        const allocs_d2 = mem_mod.Allocators.init(gpa);
+        const sess_d2 = try agent.Session.create(&allocs_d2, io, .{
+            .cwd = gdir_d,
+            .wal_path = wal_d,
+            .sessions_dir = sdir_d,
+            .endpoint_url = ext_d2.config.effectiveEndpoint(),
+            .model = ext_d2.config.model,
+            .api_key = ext_d2.config.api_key,
+        }, &ext_d2, &reg_d2);
+        defer sess_d2.deinit();
+        try std.testing.expectEqualStrings("@discovered:qwen-fn", sess_d2.owned_model_spec.?);
+        try std.testing.expectEqualStrings("qwen-fn", sess_d2.cfg.model);
+    }
 }
