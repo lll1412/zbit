@@ -3462,6 +3462,7 @@ pub const TuiAppState = struct {
         self.active_model_len = len;
     }
 
+    /// Copies up to `active_model_spec_buf.len` bytes from `id` (`copied_by_callee`, `self` and `id` are `borrowed_in_cb`).
     pub fn setActiveModelSpecBuf(self: *TuiAppState, id: []const u8) void {
         const len = @min(id.len, self.active_model_spec_buf.len);
         @memcpy(self.active_model_spec_buf[0..len], id[0..len]);
@@ -3484,6 +3485,7 @@ pub const TuiAppState = struct {
         return if (self.active_model_len > 0) self.active_model_buf[0..self.active_model_len] else self.panel.currentModel();
     }
 
+    /// Returns the active model spec slice (`borrowed_in_cb` view into `self`, valid until the next spec update).
     pub fn activeModelSpec(self: *const TuiAppState) []const u8 {
         return if (self.active_model_spec_len > 0) self.active_model_spec_buf[0..self.active_model_spec_len] else self.activeModel();
     }

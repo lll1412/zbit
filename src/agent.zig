@@ -5080,6 +5080,7 @@ pub const Session = struct {
 
     /// 重扫技能、插件、规则钩子、`.plugin` 默认配置与受信任 `mcp.json`；
     /// 同一只读锁内完成全部新状态预演后再原子提交，向 L1 尾部仅追加变更的 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权或保留额外引用）；返回值 `.delta` 为 `owned_transfer`（由 `alloc` 分配）。
     pub fn reloadExtensions(self: *Session, alloc: std.mem.Allocator) !SessionReloadReport {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
@@ -5092,7 +5093,8 @@ pub const Session = struct {
         return reloadExtensionsLocked(self, alloc);
     }
 
-    /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
+    /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权或保留额外引用）；返回 `owned_transfer` 切片（由 `alloc` 分配）。
     pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
         const rep = try self.reloadExtensions(alloc);
         return rep.delta;
