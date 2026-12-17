@@ -337,6 +337,38 @@ pub const TimelinePrefs = struct {
     scroll_on_submit: bool = true,
 };
 
+/// Use the closest xterm cube or grey ramp entry. The first 16 slots
+/// are user-defined, so using them for a theme can change its contrast.
+pub fn indexedColor(color: vaxis.Color) vaxis.Color {
+    const rgb = switch (color) {
+        .rgb => |v| v,
+        else => return color,
+    };
+    const sum = @as(u16, rgb[0]) + rgb[1] + rgb[2];
+    const grey: u8 = @intCast(@min(23, (sum -| 9) / 30));
+    const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };
+    var cube: u8 = 0;
+    var cube_error: i32 = 0;
+    var grey_error: i32 = 0;
+    for (rgb) |v| {
+        const step = if (v < 48) 0 else @max(1, (v - 35) / 40);
+        cube = cube * 6 + step;
+        const dc = @as(i32, v) - levels[step];
+        const dg = @as(i32, v) - (8 + 10 * grey);
+        cube_error += dc * dc;
+        grey_error += dg * dg;
+    }
+    return .{ .index = if (grey_error < cube_error) 232 + grey else 16 + cube };
+}
+
+test "indexed colors retain terminal defaults, grey ramps and cube endpoints" {
+    try std.testing.expect(indexedColor(.default) == .default);
+    try std.testing.expectEqual(@as(u8, 3), indexedColor(.{ .index = 3 }).index);
+    for ([_]u24{ 0x000000, 0xffffff, 0x141312, 0x22201e, 0x5f87af, 0xff0000 }, [_]u8{ 16, 231, 233, 234, 67, 196 }) |rgb, expected| {
+        try std.testing.expectEqual(expected, indexedColor(.rgbFromUint(rgb)).index);
+    }
+}
+
 pub const ThemeTokens = struct {
     mode: ThemeMode,
     bg_shadow: vaxis.Color,
@@ -388,6 +420,10 @@ pub const ThemeTokens = struct {
         t.bg_surface = t.bg_overlay;
         t.bg_card = t.bg_overlay;
         t.bg_card_header = t.bg_overlay;
+        // The workbench uses ink for diff rows. Inherit the card, even
+        // when the system theme leaves the underlying canvas transparent.
+        t.bg_diff_add = t.bg_overlay;
+        t.bg_diff_del = t.bg_overlay;
         return t;
     }
 
@@ -1473,6 +1509,44 @@ pub fn utf8DisplayWidth(s: []const u8) usize {
     return cols;
 }
 
+const WrapCodepoint = struct {
+    next: usize,
+    cp: u21,
+    width: usize,
+};
+
+/// Decodes one UTF-8 codepoint (falling back to a raw byte) and its display width.
+fn nextWrapCodepoint(s: []const u8, pos: usize) WrapCodepoint {
+    const seq_len = std.unicode.utf8ByteSequenceLength(s[pos]) catch 1;
+    const next_pos = @min(s.len, pos + seq_len);
+    const cp: u21 = if (next_pos - pos == seq_len)
+        (std.unicode.utf8Decode(s[pos..next_pos]) catch s[pos])
+    else
+        s[pos];
+    return .{ .next = next_pos, .cp = cp, .width = codepointDisplayWidth(cp) };
+}
+
+/// Returns whether a codepoint represents visible non-space word content.
+fn isVisibleWordCodepoint(cp: u21, w: usize) bool {
+    return cp != ' ' and cp != '\n' and w > 0;
+}
+
+/// Tracks whether visible word content appears after any newline in a slice.
+fn sliceHasWordAfterNewline(s: []const u8) bool {
+    var has_word = false;
+    var pos: usize = 0;
+    while (pos < s.len) {
+        const ch = nextWrapCodepoint(s, pos);
+        if (ch.cp == '\n') {
+            has_word = false;
+        } else if (isVisibleWordCodepoint(ch.cp, ch.width)) {
+            has_word = true;
+        }
+        pos = ch.next;
+    }
+    return has_word;
+}
+
 pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usize) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(alloc);
@@ -1486,18 +1560,27 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
     var line_cols: usize = 0;
     var last_space_end: ?usize = null;
     var last_space_start: ?usize = null;
+    var line_has_word: bool = false;
 
     var i: usize = 0;
     while (i < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const next_i = @min(text.len, i + seq_len);
-        const cp: u21 = if (next_i - i == seq_len)
-            (std.unicode.utf8Decode(text[i..next_i]) catch text[i])
-        else
-            text[i];
-        const w = codepointDisplayWidth(cp);
+        const ch = nextWrapCodepoint(text, i);
+        const next_i = ch.next;
+        const cp = ch.cp;
+        const w = ch.width;
 
         if (line_cols + w > max_cols and i > line_start) {
+            // Consume a single word-separator space only when visible word content fills the line to max_cols.
+            if (text[i] == ' ' and line_cols == max_cols and line_has_word and (last_space_end == null or last_space_end.? != i)) {
+                try out.append(alloc, text[line_start..i]);
+                line_start = next_i;
+                line_cols = 0;
+                last_space_start = null;
+                last_space_end = null;
+                line_has_word = false;
+                i = next_i;
+                continue;
+            }
             if (last_space_start) |sp_start| {
                 if (sp_start > line_start) {
                     try out.append(alloc, text[line_start..sp_start]);
@@ -1509,8 +1592,10 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
                         try out.append(alloc, text[line_start..i]);
                         line_start = i;
                         line_cols = w;
+                        line_has_word = isVisibleWordCodepoint(cp, w);
                     } else {
                         line_cols += w;
+                        line_has_word = sliceHasWordAfterNewline(text[line_start..next_i]);
                     }
                     i = next_i;
                     continue;
@@ -1521,6 +1606,7 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
             line_cols = w;
             last_space_start = null;
             last_space_end = null;
+            line_has_word = isVisibleWordCodepoint(cp, w);
             i = next_i;
             continue;
         }
@@ -1528,12 +1614,16 @@ pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usi
         if (text[i] == ' ') {
             last_space_start = i;
             last_space_end = next_i;
+        } else if (cp == '\n') {
+            line_has_word = false;
+        } else if (isVisibleWordCodepoint(cp, w)) {
+            line_has_word = true;
         }
         line_cols += w;
         i = next_i;
     }
 
-    if (line_start <= text.len) {
+    if (line_start < text.len) {
         try out.append(alloc, text[line_start..]);
     }
     return out.toOwnedSlice(alloc);

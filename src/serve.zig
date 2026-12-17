@@ -160,6 +160,11 @@ pub const SubscriptionHub = struct {
 
     subscribers: std.ArrayList(SubscriberSlot) = .empty,
     pending_approvals: std.ArrayList(OwnedApproval) = .empty,
+    // At most one interactive question per session. Store the redacted wire params.
+    pending_questions: std.StringHashMapUnmanaged([]u8) = .empty,
+    live_turn: u64 = 0,
+    live_events: std.ArrayList(u8) = .empty,
+    live_truncated: bool = false,
     resolved_approvals: std.AutoHashMapUnmanaged(u64, ResolvedApproval) = .empty,
     resolved_composite_approvals: std.StringHashMapUnmanaged(ResolvedApproval) = .empty,
     tree_stream_enabled: std.atomic.Value(bool) = .init(false),
@@ -193,6 +198,13 @@ pub const SubscriptionHub = struct {
 
         for (self.pending_approvals.items) |pa| freeOwnedApproval(self.l0, pa);
         self.pending_approvals.deinit(self.l0);
+        var pending = self.pending_questions.iterator();
+        while (pending.next()) |entry| {
+            self.l0.free(entry.key_ptr.*);
+            self.l0.free(entry.value_ptr.*);
+        }
+        self.pending_questions.deinit(self.l0);
+        self.live_events.deinit(self.l0);
         self.resolved_approvals.deinit(self.l0);
         var rca_it = self.resolved_composite_approvals.iterator();
         while (rca_it.next()) |e| self.l0.free(e.key_ptr.*);
@@ -227,7 +239,7 @@ pub const SubscriptionHub = struct {
         defer old.deinit();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        inline for (.{ "history", "subscribers", "pending_approvals", "resolved_approvals", "resolved_composite_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
+        inline for (.{ "history", "subscribers", "pending_approvals", "pending_questions", "live_turn", "live_events", "live_truncated", "resolved_approvals", "resolved_composite_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
             std.mem.swap(@TypeOf(@field(self, field)), &@field(self, field), &@field(old, field));
         }
         self.session_epoch += 1;
@@ -293,15 +305,19 @@ pub const SubscriptionHub = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
+        return self.captureLocked(out_alloc, from_seq, role, true);
+    }
+
+    fn captureLocked(self: *SubscriptionHub, out_alloc: std.mem.Allocator, from_seq: u64, role: ClientRole, register: bool) !SubscriberHandle {
         if (from_seq < self.discarded_through) return error.SnapshotRequired;
         const h = self.core_seq;
-        const sub_id = self.next_sub_id;
-        self.next_sub_id += 1;
+        const sub_id = if (register) self.next_sub_id else 0;
+        if (register) self.next_sub_id += 1;
 
         const initial_state: SubscriberState = if (from_seq < h) .catching_up else .online;
         const initial_cursor: u64 = if (from_seq < h) from_seq else h;
 
-        try self.subscribers.append(self.l0, .{
+        if (register) try self.subscribers.append(self.l0, .{
             .id = sub_id,
             .role = role,
             .state = initial_state,
@@ -310,6 +326,9 @@ pub const SubscriptionHub = struct {
             .live_queue = .empty,
         });
 
+        errdefer if (register) {
+            _ = self.subscribers.pop();
+        };
         var pending = try out_alloc.alloc(PendingApproval, self.pending_approvals.items.len);
         var copied: usize = 0;
         errdefer {
@@ -998,6 +1017,75 @@ pub const SubscriptionHub = struct {
         return null;
     }
 
+    fn publishWire(self: *SubscriptionHub, ev: agent.Event, line: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (ev.seq < self.first_event_seq) return false;
+        // serializeEventNotification emits a fixed envelope. Keep just its params
+        // so replaying a snapshot and receiving a notification use one reducer.
+        const start = (std.mem.indexOf(u8, line, "\"params\":") orelse return error.InvalidEvent) + "\"params\":".len;
+        const params = line[start .. line.len - 1];
+        const sid = ev.session_id;
+        switch (ev.payload) {
+            .turn_started => |st| if (sid.len == 0) {
+                self.live_turn = st.turn_id;
+                self.live_events.clearRetainingCapacity();
+                self.live_truncated = false;
+            },
+            .question_required => {
+                const copy = try self.l0.dupe(u8, params);
+                errdefer self.l0.free(copy);
+                const key = try self.l0.dupe(u8, sid);
+                errdefer self.l0.free(key);
+                if (try self.pending_questions.fetchPut(self.l0, key, copy)) |old| {
+                    self.l0.free(old.key);
+                    self.l0.free(old.value);
+                }
+            },
+            .approval_required => |ar| {
+                _ = try self.appendPendingApprovalLocked(sid, ev.parent_session_id, ev.role, ar.approval_id, ev.branch_generation, ar.tool_name, ar.args_sha256, .{
+                    .is_escalation = ar.is_escalation,
+                    .args_summary = ar.args_summary,
+                    .reason = ar.reason,
+                    .preview_json = ar.preview_json,
+                });
+            },
+            else => {},
+        }
+        if (ev.payload == .question_resolved or ev.payload == .done) {
+            if (self.pending_questions.fetchRemove(sid)) |old| {
+                self.l0.free(old.key);
+                self.l0.free(old.value);
+            }
+        }
+        if (ev.payload == .approval_resolved or ev.payload == .done) {
+            var i = self.pending_approvals.items.len;
+            while (i > 0) {
+                i -= 1;
+                const pa = self.pending_approvals.items[i];
+                if (pa.branch_generation != ev.branch_generation or !std.mem.eql(u8, sid, pa.session_id)) continue;
+                if (ev.payload == .approval_resolved and ev.payload.approval_resolved.approval_id != pa.approval_id) continue;
+                freeOwnedApproval(self.l0, self.pending_approvals.orderedRemove(i));
+            }
+        }
+        if (sid.len == 0 and ev.payload == .done) {
+            self.live_turn = 0;
+            self.live_events.clearRetainingCapacity();
+            self.live_truncated = false;
+        }
+        if (sid.len == 0 and self.live_turn != 0 and !self.live_truncated) {
+            if (self.live_events.items.len + params.len + 1 > 4 * 1024 * 1024) {
+                self.live_truncated = true;
+            } else {
+                try self.live_events.ensureUnusedCapacity(self.l0, params.len + 1);
+                if (self.live_events.items.len > 0) self.live_events.appendAssumeCapacity(',');
+                self.live_events.appendSliceAssumeCapacity(params);
+            }
+        }
+        _ = try self.publishEventLocked(ev.seq, ev.branch_generation, line);
+        return true;
+    }
+
     fn publishEventLocked(self: *SubscriptionHub, seq_opt: u64, branch_generation: u32, payload_json: []const u8) !u64 {
         const seq = if (seq_opt != 0 and seq_opt > self.core_seq) seq_opt else self.core_seq + 1;
         if (seq_opt != 0 and seq_opt < self.first_event_seq) return self.core_seq;
@@ -1067,6 +1155,10 @@ pub const RpcDispatcher = struct {
         const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
         const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
 
+        const method = RPC_METHOD_MAP.get(method_str) orelse return rpcErr(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method");
+        // Validate before looking up receipts, including replay after a rewind.
+        if (!targetMatches(self.session, method, params_obj))
+            return rpcErr(l0, id, RpcErrorCode.stale_branch_gen, "stale session or branch");
         const client_op_id = getStringParam(params_obj, "client_op_id") orelse "";
         if (client_op_id.len > 0) {
             const prior = self.hub.lookupClientOp(l0, client_op_id) catch |err| switch (err) {
@@ -1086,11 +1178,33 @@ pub const RpcDispatcher = struct {
             .params = params_obj,
             .client_op_id = client_op_id,
         };
-        const method = RPC_METHOD_MAP.get(method_str) orelse {
-            return rpcErr(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method");
-        };
         return switch (method) {
             .initialize => dispatchInitialize(self, ctx),
+            .session_snapshot => dispatchSnapshot(self, ctx, false),
+            .session_fork => blk: {
+                if (!self.role.canMutate()) return rpcErr(l0, id, RpcErrorCode.policy_denied, "observer cannot fork");
+                if (self.hub.hasActiveAsyncCompact()) return rpcErr(l0, id, RpcErrorCode.session_busy, "active compaction");
+                const sid = self.session.forkWal(l0) catch |err| return rpcErr(l0, id, if (err == error.SessionBusy) RpcErrorCode.session_busy else RpcErrorCode.invalid_params, @errorName(err));
+                defer l0.free(sid);
+                const result = try std.json.Stringify.valueAlloc(l0, .{ .session_id = sid }, .{});
+                defer l0.free(result);
+                try self.hub.recordClientOp(ctx.client_op_id, result);
+                break :blk rpcOk(l0, id, result);
+            },
+            .session_unsubscribe => blk: {
+                const id_sub = getU64Param(ctx.params, "sub_id") orelse return rpcErr(l0, id, RpcErrorCode.invalid_params, "missing sub_id");
+                self.hub.unsubscribe(id_sub);
+                break :blk rpcOk(l0, id, "{\"ok\":true}");
+            },
+            .jobs_tail => blk: {
+                const job = getU64Param(ctx.params, "job_id") orelse return rpcErr(l0, id, RpcErrorCode.invalid_params, "missing job_id");
+                const data = try self.session.jobs.tailJobJson(l0, job) orelse return rpcErr(l0, id, RpcErrorCode.invalid_params, "unknown job");
+                defer l0.free(data);
+                const clean = try redactSecretsForWire(l0, data);
+                defer l0.free(clean);
+                break :blk rpcOk(l0, id, clean);
+            },
+            .queue_list, .queue_edit, .queue_remove => dispatchQueue(self, ctx, method),
             .session_subscribe => dispatchSessionSubscribe(self, ctx),
             .session_catch_up => dispatchSessionCatchUp(self, ctx),
             .session_new => dispatchSessionNew(self, ctx),
@@ -1123,6 +1237,16 @@ pub const RpcDispatcher = struct {
             .ext_reload => dispatchExtReload(self, ctx),
             .mcp_status => dispatchMcpStatus(self, ctx),
             .workspace_files => dispatchWorkspaceFiles(self, ctx),
+            .workspace_tree, .workspace_read => blk: {
+                if (!self.role.canMutate()) return rpcErr(l0, id, RpcErrorCode.policy_denied, "workspace access denied");
+                const path = getStringParam(ctx.params, "path") orelse "";
+                const preview = self.session.workspacePreview(l0, path, method == .workspace_tree) catch |err|
+                    return rpcErr(l0, id, RpcErrorCode.invalid_params, @errorName(err));
+                defer l0.free(preview);
+                const clean = try redactSecretsForWire(l0, preview);
+                defer l0.free(clean);
+                break :blk rpcOk(l0, id, clean);
+            },
             .attachment_import => dispatchAttachment(self, ctx, true),
             .attachment_preview => dispatchAttachment(self, ctx, false),
             .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
@@ -1130,9 +1254,15 @@ pub const RpcDispatcher = struct {
             .session_context_stats => dispatchSessionContextStats(self, ctx),
             .session_turns => dispatchSessionTurns(self, ctx),
             .session_rewind => dispatchSessionRewind(self, ctx),
-            .session_close => .{
-                .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
-                .should_stop = true,
+            .session_close => blk: {
+                if (!self.role.canMutate()) return rpcErr(l0, id, RpcErrorCode.policy_denied, "cannot close session");
+                if ((getBoolParam(params_obj, "if_idle") orelse false) and
+                    (self.hub.hasActiveAsyncCompact() or self.session.hasCancellableWork() or self.session.hasActiveTreeWork()))
+                    return rpcErr(l0, id, RpcErrorCode.session_busy, "session busy");
+                break :blk .{
+                    .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
+                    .should_stop = true,
+                };
             },
         };
     }
@@ -1159,6 +1289,7 @@ pub const Client = struct {
         };
     }
 
+    /// path is borrowed_in_cb. The returned client owns the connected descriptor.
     pub fn connectUds(l0: std.mem.Allocator, io: std.Io, path: []const u8) !Client {
         const ua = try std.Io.net.UnixAddress.init(path);
         const stream = try ua.connect(io);
@@ -1510,6 +1641,14 @@ fn formatRpcError(l0: std.mem.Allocator, id: i64, code: i32, message: []const u8
 }
 
 const RpcMethod = enum {
+    session_snapshot,
+    session_fork,
+    session_unsubscribe,
+    jobs_tail,
+    queue_list,
+    queue_edit,
+    queue_remove,
+
     initialize,
     session_subscribe,
     session_catch_up,
@@ -1542,6 +1681,8 @@ const RpcMethod = enum {
     ext_reload,
     mcp_status,
     workspace_files,
+    workspace_tree,
+    workspace_read,
     attachment_import,
     attachment_preview,
     outcome_reconcile,
@@ -1555,6 +1696,14 @@ const RpcMethod = enum {
 
 const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "initialize", .initialize },
+    .{ "session/snapshot", .session_snapshot },
+    .{ "session/fork", .session_fork },
+    .{ "session/unsubscribe", .session_unsubscribe },
+    .{ "jobs/tail", .jobs_tail },
+    .{ "queue/list", .queue_list },
+    .{ "queue/edit", .queue_edit },
+    .{ "queue/remove", .queue_remove },
+
     .{ "session/subscribe", .session_subscribe },
     .{ "session/catch_up", .session_catch_up },
     .{ "session/new", .session_new },
@@ -1590,6 +1739,8 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "mcp/status", .mcp_status },
     .{ "mcp/list", .mcp_status },
     .{ "workspace/files", .workspace_files },
+    .{ "workspace/tree", .workspace_tree },
+    .{ "workspace/read", .workspace_read },
     .{ "attachment/import", .attachment_import },
     .{ "attachment/preview", .attachment_preview },
     .{ "outcome/reconcile", .outcome_reconcile },
@@ -1640,7 +1791,7 @@ fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     }
     const snap = self.hub.currentSeq();
     const res = try ctx.l0.print(
-        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{}}}}}",
+        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{},\"session_snapshot\":true,\"queue\":true,\"jobs_tail\":true,\"target_guard\":true}}}}",
         .{ @tagName(self.role), snap, self.session.getBranchGeneration(), self.hub.isTreeStreamEnabled() },
     );
     defer ctx.l0.free(res);
@@ -1652,12 +1803,44 @@ fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
         self.hub.setTreeStreamEnabled(true);
         self.session.setTreeInteractiveEnabled(true);
     }
-    const from_seq = getU64Param(ctx.params, "from_seq") orelse 0;
-    var handle = self.hub.subscribe(ctx.l0, from_seq, self.role) catch |err| switch (err) {
-        error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
-        else => return err,
+    return dispatchSnapshot(self, ctx, true);
+}
+
+fn dispatchSnapshot(self: *RpcDispatcher, ctx: RpcCallCtx, register: bool) !RpcDispatchResult {
+    const hub = self.hub;
+    var extra: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer extra.deinit();
+    var handle = blk: {
+        hub.mutex.lockUncancelable(hub.io);
+        defer hub.mutex.unlock(hub.io);
+        try extra.writer.writeAll(",\"pending_questions\":[");
+        var it = hub.pending_questions.valueIterator();
+        var first = true;
+        while (it.next()) |q| {
+            if (!first) try extra.writer.writeByte(',');
+            first = false;
+            try extra.writer.writeAll(q.*);
+        }
+        try extra.writer.writeByte(']');
+        if (!register) {
+            const history = try self.session.snapshotHistory(ctx.l0, hub.live_turn, hub.core_seq);
+            defer ctx.l0.free(history);
+            const queue = try self.session.queueJson(ctx.l0);
+            defer ctx.l0.free(queue);
+            try extra.writer.print(",{s},\"running\":{},\"active_turn_id\":{d},\"live_events\":[{s}],\"live_truncated\":{},\"queue\":{s}", .{
+                history,            hub.live_turn != 0 or self.session.isTurnActive() or hub.active_async_compacts != 0,
+                hub.live_turn,      hub.live_events.items,
+                hub.live_truncated, queue,
+            });
+        }
+        const from = if (register) getU64Param(ctx.params, "from_seq") orelse 0 else hub.core_seq;
+        break :blk hub.captureLocked(ctx.l0, from, self.role, register) catch |err| switch (err) {
+            error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
+            else => return err,
+        };
     };
     defer handle.deinit(ctx.l0);
+    errdefer if (register) hub.unsubscribe(handle.sub_id);
 
     var snap_opt: ?agent.PendingApprovalSnapshot = self.session.getPendingApprovalSnapshot(ctx.l0) catch null;
     defer if (snap_opt) |*snap| snap.deinit(ctx.l0);
@@ -1710,7 +1893,9 @@ fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
         }
         try w.writer.writeByte('}');
     }
-    try w.writer.writeAll("]}");
+    try w.writer.writeByte(']');
+    try w.writer.writeAll(extra.written());
+    try w.writer.writeByte('}');
     const redacted = try redactSecretsForWire(ctx.l0, w.written());
     defer ctx.l0.free(redacted);
     return rpcOk(ctx.l0, ctx.id, redacted);
@@ -1951,17 +2136,23 @@ fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         }
     }
 
-    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
+    const active_read = getBoolParam(ctx.params, "allow_active") orelse false;
+    if (!active_read and (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact())) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
-
-    const page_json = self.session.exportTranscriptPageJson(
+    const page_json = (if (active_read) self.session.readTranscriptPageJson(
         ctx.l0,
         expected_sid,
         expected_bg,
         before_index,
         limit_turns,
-    ) catch |err| switch (err) {
+    ) else self.session.exportTranscriptPageJson(
+        ctx.l0,
+        expected_sid,
+        expected_bg,
+        before_index,
+        limit_turns,
+    )) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
         error.StaleSessionId => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "stale session_id"),
@@ -2096,11 +2287,59 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     return rpcOk(ctx.l0, ctx.id, res);
 }
 
+fn targetMatches(session: *agent.Session, method: RpcMethod, params: ?std.json.ObjectMap) bool {
+    const obj = params orelse return true;
+    if (obj.contains("root_session_id") and !std.mem.eql(u8, getStringParam(params, "root_session_id") orelse return false, session.sessionId())) return false;
+    if (obj.contains("root_generation") and (getU64Param(params, "root_generation") orelse return false) != session.getBranchGeneration()) return false;
+    switch (method) {
+        .turn_interrupt => if (obj.contains("session_id")) {
+            const sid = getStringParam(params, "session_id") orelse return false;
+            if (sid.len != 0 and !std.mem.eql(u8, sid, session.sessionId())) {
+                if (!obj.contains("branch_generation") and !obj.contains("generation")) return true;
+                const entry = session.acquireTreeSessionLease(sid) orelse return false;
+                defer session.releaseTreeSessionLease(entry);
+                return generationMatches(entry.session, obj);
+            }
+        },
+        .turn_send, .turn_inject, .session_rewind, .session_compact, .session_fork, .session_new, .queue_edit, .queue_remove, .jobs_kill => {
+            if (obj.contains("session_id") and !std.mem.eql(u8, getStringParam(params, "session_id") orelse return false, session.sessionId())) return false;
+        },
+        else => return true,
+    }
+    return generationMatches(session, obj);
+}
+
+fn generationMatches(session: *agent.Session, obj: std.json.ObjectMap) bool {
+    inline for (.{ "generation", "branch_generation" }) |key| {
+        if (obj.contains(key) and (getU64Param(obj, key) orelse return false) != session.getBranchGeneration()) return false;
+    }
+    return true;
+}
+
+fn dispatchQueue(self: *RpcDispatcher, ctx: RpcCallCtx, method: RpcMethod) !RpcDispatchResult {
+    if (method != .queue_list) {
+        if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "read-only queue");
+        const id = getU64Param(ctx.params, "id") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing queue id");
+        const replacement = if (method == .queue_edit) getStringParam(ctx.params, "text") orelse "" else null;
+        if (replacement) |text| if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing text");
+        const edited = self.session.editQueue(id, replacement) catch |err| switch (err) {
+            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+            else => return err,
+        };
+        if (!edited) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "message no longer queued");
+    }
+    const data = try self.session.queueJson(ctx.l0);
+    defer ctx.l0.free(data);
+    if (method != .queue_list) try self.hub.recordClientOp(ctx.client_op_id, data);
+    return rpcOk(ctx.l0, ctx.id, data);
+}
+
 fn dispatchTurnSend(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/send");
     }
-    const prompt = getStringParam(ctx.params, "prompt") orelse "";
+    const prompt = getStringParam(ctx.params, "prompt") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing prompt");
+    if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty prompt");
     if (!self.session.hasProviderEndpoint()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "No provider configured. Set base_url with provider/set before sending a turn.");
     }
@@ -2117,9 +2356,13 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     }
     const text = getStringParam(ctx.params, "text") orelse "";
     const mode_str = getStringParam(ctx.params, "mode") orelse "follow_up";
-    const mode: agent.InjectMode = if (std.mem.eql(u8, mode_str, "steer")) .steer else .follow_up;
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
+    const mode = std.meta.stringToEnum(agent.InjectMode, mode_str) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
     const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
-    try self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } });
+    self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
+        error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+        else => return err,
+    };
     const res = try ctx.l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
     defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
@@ -2298,6 +2541,10 @@ fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     const session_resolved = target.target_session.resolveQuestion(qid, effective_answer) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
     };
+    // Keep legacy stdio answers used as annotations. A guarded client
+    // must never overwrite an answer after another tab resolved it.
+    if (!session_resolved and ctx.params != null and ctx.params.?.contains("root_session_id"))
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "question is not pending");
     try self.hub.recordQuestionAnswerForSession(
         self.role,
         target.hub_session_id,
@@ -2344,7 +2591,8 @@ fn dispatchSessionStateSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
     };
     const val = getStringParam(ctx.params, "value") orelse "null";
-    const req_gen: u32 = @intCast(getU64Param(ctx.params, "branch_generation") orelse self.session.getBranchGeneration());
+    const req_gen = std.math.cast(u32, getU64Param(ctx.params, "branch_generation") orelse self.session.getBranchGeneration()) orelse
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid branch_generation");
     // 宿主注入命名空间（忽略客户端自报的 plugin_id）
     self.hub.setState(self.role, self.host_namespace, key, val, req_gen) catch |err| switch (err) {
         error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "state mutation forbidden"),
@@ -2405,6 +2653,9 @@ fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
     try w.writer.writeAll(",\"value\":");
     try std.json.Stringify.encodeJsonString(red_val, .{}, &w.writer);
+    if (std.mem.startsWith(u8, key, "mcp.") and self.session.mcp_restart_required) {
+        try w.writer.writeAll(",\"warning\":\"restart_required_for_mcp_tools\"");
+    }
     try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
@@ -2927,7 +3178,8 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         return rpcOk(ctx.l0, ctx.id, w.written());
     }
 
-    const turn_idx: u32 = @intCast(getU64Param(ctx.params, "turn_idx") orelse 0);
+    const turn_idx = std.math.cast(u32, getU64Param(ctx.params, "turn_idx") orelse 0) orelse
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_idx");
     const restore_files = getBoolParam(ctx.params, "restore_files") orelse false;
     const has_effect = self.session.hasRewindEffect(turn_idx, restore_files) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
@@ -3159,6 +3411,7 @@ fn trySpawnAsyncRpc(
 
     const id: i64 = if (obj.get("id")) |iv| if (iv == .integer) iv.integer else 0 else 0;
     const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
+    if (!targetMatches(session, if (is_session_compact) .session_compact else .models_refresh, params_obj)) return false;
     const client_op_raw = getStringParam(params_obj, "client_op_id") orelse "";
     if (client_op_raw.len > 0) {
         if (hub.lookupClientOp(l0, client_op_raw) catch return false) |cached| {
@@ -3433,25 +3686,10 @@ fn serverEventPumpTask(
             wire_ev.payload.approval_required.args_sha256 = sha;
             wire_ev.payload.approval_required.is_escalation = is_esc;
             wire_ev.payload.approval_required.reason = eff_reason;
-            hub.trackPendingApprovalForSessionWithMeta(
-                ev.session_id,
-                ev.parent_session_id,
-                ev.role,
-                ar.approval_id,
-                ev.branch_generation,
-                ar.tool_name,
-                sha,
-                .{
-                    .is_escalation = is_esc,
-                    .args_summary = ar.args_summary,
-                    .reason = eff_reason,
-                    .preview_json = ar.preview_json,
-                },
-            ) catch {};
         }
         const line = serializeEventNotification(l0, wire_ev) catch return;
         defer l0.free(line);
-        _ = hub.publishEvent(ev.seq, ev.branch_generation, std.mem.trimEnd(u8, line, "\n")) catch {};
+        if (!(hub.publishWire(wire_ev, std.mem.trimEnd(u8, line, "\n")) catch return)) continue;
         writeFrameLocked(io, out_file, write_mutex, line) catch return;
     }
 }
@@ -3515,6 +3753,16 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
     }
 
     switch (ev.payload) {
+        .turn_started => |st| {
+            try w.writer.print(",\"turn_id\":{d},\"client_op_id\":", .{st.turn_id});
+            try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"prompt\":");
+            try std.json.Stringify.encodeJsonString(st.prompt, .{}, &w.writer);
+        },
+        .question_resolved => |qr| {
+            try w.writer.print(",\"cancelled\":{},\"question_id\":", .{qr.cancelled});
+            try std.json.Stringify.encodeJsonString(qr.question_id, .{}, &w.writer);
+        },
         .text_delta => |t| {
             try w.writer.writeAll(",\"text\":");
             try std.json.Stringify.encodeJsonString(t, .{}, &w.writer);

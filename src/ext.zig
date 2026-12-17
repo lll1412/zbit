@@ -37,7 +37,7 @@ pub const PermissionMode = enum { ask, auto, full_access };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const SandboxEnforcement = enum { auto, off, strict };
 pub const RunningQueueMode = enum { follow_up, steer };
-pub const ZBIT_VERSION: []const u8 = "0.4.0";
+pub const ZBIT_VERSION: []const u8 = "0.5.0";
 pub const TuiLanguage = enum {
     zh,
     en,

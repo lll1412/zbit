@@ -215,9 +215,14 @@ pub fn build(b: *std.Build) void {
     run_sandbox.step.dependOn(b.getInstallStep());
     b.step("test-sandbox", "Run real OS sandbox security & enforcement E2E suite").dependOn(&run_sandbox.step);
 
+    // Optional browser transport. Keep Bun out of the core build and CI prerequisites.
+    const gateway = b.addSystemCommand(&.{ "bun", "--no-env-file", "test", "gateway/gateway.test.ts" });
+    gateway.step.dependOn(b.getInstallStep());
+    b.step("test-gateway", "Check the optional WebSocket host and terminal attach").dependOn(&gateway.step);
+
     // Exercise the built CLI over stdio with isolated configuration and loopback SSE.
     const quality_step = b.step("test-quality", "Check CLI, RPC and session recovery across processes");
-    for ([_][]const u8{ "test/quality_e2e.py", "test/session_rpc.py", "test/session_cli.py", "test/routing_cli.py" }) |script| {
+    for ([_][]const u8{ "test/quality_e2e.py", "test/session_rpc.py", "test/web_rpc.py", "test/session_cli.py", "test/routing_cli.py" }) |script| {
         const check = b.addSystemCommand(&.{ "python3", "-B", script });
         check.addArtifactArg2(exe, .{});
         quality_step.dependOn(&check.step);

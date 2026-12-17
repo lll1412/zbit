@@ -2320,10 +2320,6 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
     }
 
     if (key.matches(vaxis.Key.enter, .{}) or alt_send) {
-        if (state.in_paste) {
-            try insertSanitizedText(l0, state, " ");
-            return;
-        }
         const expanded_draft = try state.expandedComposer(l0);
         defer l0.free(expanded_draft);
         const text = std.mem.trim(u8, expanded_draft, " \t\r\n");

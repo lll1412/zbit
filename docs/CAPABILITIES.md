@@ -1,6 +1,6 @@
 # ZBIT 功能清单
 
-本表描述同一检出版本的主线代码。查用户操作见 [README](../README.md)，查架构与设计意图见 [DESIGN](DESIGN.md)，查跨模块验收步骤见 [验收矩阵](../test/ACCEPTANCE.md)。
+本文列出当前代码的可用功能和限制。操作方法见[使用指南](USAGE.md)，设计依据见[架构设计](DESIGN.md)，跨模块验证见[验收矩阵](../test/ACCEPTANCE.md)。
 
 - **已实现**表示存在可用入口。表中给出实现和回归线索，可在链接的文件内搜索用例名称。
 - **部分实现**表示已有可用子集或底层组件，单独列出尚缺的用户流程。
@@ -10,7 +10,7 @@
 
 - `session resume` 支持列表中的 ID 和已有日志路径。`session inspect` 只读。非空文件必须有完整有效记录，才能修复末尾残缺的记录。新建无头会话支持 `run --no-save`，交互和续聊时会拒绝该选项。
 - 自动发现跳过停用的提供商。`model list` 和 `model refresh` 显式指定停用项也会拒绝。`provider test` 保留主动探测入口。指定 `--provider` 时，只去掉一次与该服务匹配的前缀，其余斜杠和前缀保留。
-- 等待 `done` 且当前会话及其子会话的后台任务全部结束后再切换。切换成功会清除临时状态、已完成任务、订阅和重试结果。客户端应重新同步历史并建立新订阅。回放和去重限制见 [RPC 说明](../README.md#rpc-session-boundaries)。
+- 等待 `done` 且当前会话及其子会话的后台任务全部结束后再切换。切换成功会清除临时状态、已完成任务、订阅和重试结果。客户端应重新同步历史并建立新订阅。回放和去重限制见 [RPC 说明](RPC.md)。
 
 ## 已实现
 
@@ -29,11 +29,12 @@
 | 能力 | 可用范围 | 实现及核验线索 |
 |---|---|---|
 | 内存与诊断 | 分层内存池、输出限长与可选 `ZBIT_TRACE_FILE` 追踪。 | [内存模块](../src/mem.zig) 的 `ArenaPool retain_with_limit`、`BoundedOutput` 和 `L1 trace` |
-| 流式推理 | OpenAI 兼容 Chat Completions，增量文本、思考和工具参数，统计缓存和解码速度。覆盖退避、停滞和半截响应。 | [传输](../src/net.zig) 的 `SseScanner`，[模型](../src/llm.zig) 的 `streamChat`，[协议回放](../test/golden_suite.zig) |
+| 流式推理 | OpenAI 兼容 Chat Completions，增量文本、思考和工具参数字节预算统计，统计缓存和解码速度。覆盖退避、停滞、槽位重映射、缺名拒绝和半截响应。 | [传输](../src/net.zig) 的 `SseScanner`，[模型](../src/llm.zig) 的 `streamChat`、`Delta.tool_arg_bytes`，[协议回放](../test/golden_suite.zig) |
 | 持久化与恢复 | `session list/inspect/resume`、`--continue`、`--resume`。WAL 独占锁、损坏检测、Blob 与分页历史。结果未知的工具调用需对账。 | [存储](../src/store.zig) 的 `FlockGuard`、`sessions_index.json`，[会话](../src/agent.zig) 的 `Durable outcome_unknown`，[状态机测试](../test/dst_suite.zig) 的 `DST-1` 至 `DST-3` |
-| 回退 | TUI `/fork` 与 `/rewind` 共用 `session/rewind`。可预览范围、回退对话或恢复有快照的文件。无法撤销一般外部命令的副作用。 | [RPC](../src/serve.zig) 的 `RPC session/turns`，[会话](../src/agent.zig) 的 `rewindToTurnWithFiles`，[面板](../src/tui/chrome_tests.zig) 的 `workbench: scope` |
+| 子代理 | 支持内置只读 `explore` 和 `agents/*.md` 角色。可以委派任务、追加输入、等待结果，在 `/agents` 查看子会话或中断任务。恢复时从父会话进入，子日志不能单独作为根会话打开。 | [运行时](../src/agent.zig) 的 `wait_agent`、[RPC](../src/serve.zig) 的 `session/children`、[终端测试](../src/tui/tests.zig) 的 `/agents` |
+| 回退 | TUI `/fork` 与 `/rewind` 共用 `session/rewind`。可预览范围、回退对话或恢复有快照的文件（校验父目录与叶文件 `(dev, inode)` 身份，支持最大 32 MiB 单文件）。无法撤销一般外部命令的副作用。 | [RPC](../src/serve.zig) 的 `RPC session/turns`，[会话](../src/agent.zig) 的 `rewindToTurnWithFiles`、`writeFileAtomicCheckedSync`，[面板](../src/tui/chrome_tests.zig) 的 `workbench: scope` |
 | 上下文管理 | 观测裁剪、自动或手动 `/compact`、压缩后重注、循环检测和预算控制。 | [会话](../src/agent.zig) 的 `Stage A`、`Stage B`、`LoopGuard`，[压缩回放](../test/golden_suite.zig) 的 `Compaction Probe Eval` 和负控 |
-| 文件与任务 | 完整档提供 `read`、`write`、`edit`、`find`、`grep`、`todo`、`ask_user_question`、`bash`、`job`。普通根会话默认另有 `task`、`send_input`、`wait_agent`，最小档只注册 `bash` 和 `job`。 | [工具](../src/tools.zig) 的 `Registry.init`、`STALE_FILE`、`CancelScope epoch`，[会话](../src/agent.zig) 的 `headless interactive_mode` |
+| 文件与任务 | 默认 `--tools core`（别名 `coding`）提供 `read`（文件默认 2000 行 / 总输出含诊断不超过 50 KiB 上限、首行被页脚挤占截断时标为单行截断、非行号范围读取保留 `\r\n` 与末尾换行原貌、目录列举上限 50000 项及仅基于文件头的图像识别与尺寸探测，包括 PNG/JPEG/GIF/WEBP (VP8/VP8L/VP8X)/BMP，不解码像素）、`write`（原子新建或整文件覆盖、串行化变更、提交前二次校验身份并绑定审批锚点与叶节点 `(dev, inode)`、同批仅授权变更可刷新绑定、记录 32 MiB 快照、`[DIR_SYNC_FAILED]` 诊断及校验 `STALE_FILE`）、`edit`（先读后改，支持 `edits` 批量替换、`replace_all` 保留片段边界空白并拒绝跨操作重叠、末尾换行差异可见与低开销检查点稀疏模糊匹配）、`find`（工作区边界防符号链接逃逸、支持取消、统一字典序遍历、段级 glob、花括号嵌套深度 `>=8` 显式报错、展开工作量/分支数达上限触发截断警告与字面量 `.gitignore` 忽略规则）、`grep`（单文件/目录、支持取消、字面量/ASCII 词边界与大小写折叠的 UTF-8 NFA 正则、精确 16 MiB 边界与词边界前瞻、`>16 MiB` 长行流式扫描及截断标记）和 `bash`（优先 `/bin/bash`、`pgid=0`、持目录描述符 `fchdir` 绑定 `cwd`、超时状态与精确 `start_ticks` 校验的进程树级联清理、对未知存留子进程等待做有限退避、宿主 `0700` 隔离溢出日志、`core` 提交审批前即拒绝 `background`/`idle_timeout_ms`）；交互会话额外注册 `ask_user_question`，无头 `run`/`session resume` 默认只保留紧凑版 `task`（交互与 `--tools full` 保留 `task`、`send_input`、`wait_agent`），未启用 MCP 时 `core` 不注册 `mcp_search`/`mcp_call`（运行期切换 `mcp.enabled` 持久化并提示重启生效）。`--tools full` 完整档补齐 `job`（非破坏性 `wait`/`tail`/`list`/`kill`）、`todo`（支持对象与字符串条目）、`ask_user_question` 及 MCP 元工具；`--tools minimal` 最小档只注册 `bash` 和 `job`。 | [工具](../src/tools.zig) 的 `Registry.initProfile`、`ApprovedTargetBinding`、`STALE_FILE`、`CORE_FOREGROUND_ONLY`、`CancelScope epoch`，[CLI](../src/main.zig) 的 `ToolsProfile`，[会话](../src/agent.zig) 的 `validateToolCallArgsJson`、`headless interactive_mode` |
 | 审批与隔离 | 分开设置 `permission_mode` 和 `sandbox.enforcement`。受限命令支持 Linux Landlock、macOS Seatbelt。可用性依赖宿主环境。 | [策略](../src/agent.zig) 的 `permission_mode x sandbox.enforcement`，[宿主测试](../test/sandbox_e2e.py) |
 | 工作区上下文 | 加载 `AGENTS.md`、只读 `MEMORY.md` 索引、按需技能、自定义命令和规则钩子。 | [扩展](../src/ext.zig) 的 `loadProjectContext`、`loadMemoryIndex`、`SKILL.md scanner` 和 `Commands loader` |
 | MCP 本地客户端 | 默认关闭。启用后读取用户级受信任注册表，支持 `2025-11-25` stdio 的工具发现、清单缓存、调用、状态与刷新。 | [注册表与协议](../src/ext.zig) 的 `McpProtocolAdapter`，[运行时](../src/agent.zig) 的 `MCP runtime E2E`，[测试服务](../test/mcp_fake_server.py) |
@@ -51,15 +52,14 @@
 
 | 方向 | 主线边界 | 补齐条件 |
 |---|---|---|
-| 子代理 · 部分实现 | [角色定义](../src/ext.zig) 支持 `agents/*.md` 和内置只读 `explore`。[会话](../src/agent.zig) 支持前后台委派、追加入队、等待回执、独立日志、共享预算和级联中断。可查 `PR2` 测试。 | 跨会话 RPC、崩溃后的会话树恢复和 TUI 仍需联调。 |
 | MCP 与扩展 · 部分实现 | `2026-07-28` 适配器只预留接口。规则钩子与自定义斜杠命令可用。 | 分别验收新版协议、sampling、Apps、`command` 与 `mcp` 钩子、插件包管理。详见 [MCP 设计](SANDBOX_MCP_DESIGN.md)。 |
-| 独立会话分叉 · 规划 | 现有回退改变当前会话的分支代际。CLI 拒绝 `--fork`，避免误写原日志。 | 验证新旧会话独立写入、锁与恢复后再开放 `session fork`。 |
-| 常驻服务与多端 · 规划 | 已有本地 RPC、角色检查和历史追赶。 | 还需常驻宿主、`session attach`、多客户端重连、远程鉴权与 ACP。见 [协议设计](DESIGN.md) §3.8。 |
+| 独立会话分叉 · 部分实现 | RPC `session/fork` 支持空闲且历史完整的普通根会话，独立写入新 WAL，共用工作区。 | 子代理树、未完成记录和 CLI `--fork` 尚未开放。 |
+| 多端 · 部分实现 | 可选的 [Bun 网关](../gateway/README.md) 托管工作区，支持 WebSocket、角色授权、快照重连、会话元数据、分页导出、TLS 及终端挂载。 | 原生服务管理、代理身份校验及 ACP 仍属规划。 |
 | 其他规划 | 当前无独立 `session export`、`/rename`、`/export` 或 `/trust` 入口。工具变更可查看差异。 | 独立 `/diff`、持久 shell、行首 `!cmd` 与 inline 终端模式仍属设计范围。 |
 
-## 在研子代理分支的联合验收
+## 子代理回归检查
 
-按 [子代理设计](SUBAGENT_DESIGN.md) §6–7 验收。分支内单元测试只覆盖各自组件。
+按[子代理设计](SUBAGENT_DESIGN.md)第六、七节检查运行时、通信和终端之间的配合。
 
 1. **运行时**。通过真实工具表调用 `task`、`send_input`、`wait_agent`。检查启动失败也能结束等待，切换根会话重置配额，子会话按实际工作目录限制写入。
 2. **通信与恢复**。让同一客户端枚举子会话、只读查看记录、向指定子会话审批和中断。模拟父子 WAL 落盘间崩溃，验证回执只补写一次，未知结果先对账，回退后拒绝旧代迟到事件。

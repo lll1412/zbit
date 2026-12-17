@@ -1552,6 +1552,7 @@ pub const TuiAppState = struct {
     direct_command_picker: bool = false,
 
     no_color: bool,
+    indexed_colors: bool = false,
     theme_mode: ThemeMode,
     // OSC 12 belongs to the terminal, independently of the cell under the caret.
     original_cursor_color: ?[3]u8 = null,
@@ -1712,11 +1713,8 @@ pub const TuiAppState = struct {
     local_tz_fixed_offset: ?i32 = null,
     turn_start_ms: i64 = 0,
     stream_bytes: usize = 0,
-    in_paste: bool = false,
     /// A5: 原文登记表，标记 `[paste #N ...]` 的 N = 下标 + 1（owned，每项 l0 分配）。
     pastes: std.ArrayList([]u8) = .empty,
-    /// A5: 括号粘贴期间累积的字节（vaxis 把括号粘贴内容当作按键事件送来）。
-    paste_buf: std.ArrayList(u8) = .empty,
     accepted_at_spans: std.ArrayList(comp.TokenSpan) = .empty,
     /// A6: Ctrl+G 请求；由 tui.zig 事件循环在 dispatch 后挂起终端并启动编辑器。
     editor_requested: bool = false,
@@ -1982,7 +1980,6 @@ pub const TuiAppState = struct {
         if (self.local_tz) |*tz| tz.deinit();
         self.clearPastes(alloc);
         self.pastes.deinit(alloc);
-        self.paste_buf.deinit(alloc);
         self.chrome.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.approval_preview.clear();
@@ -3322,7 +3319,7 @@ pub const TuiAppState = struct {
         const models = self.models.items;
         const n = models.len;
         if (n == 0 or self.provider_setup != .configured) return null;
-        const current = @min(self.selected_model_idx, n - 1);
+        var current = @min(self.selected_model_idx, n - 1);
         const cur_spec = self.activeModelSpec();
         const cur_wire = self.activeModel();
         const cur_prov = self.activeProvider();
@@ -3336,10 +3333,24 @@ pub const TuiAppState = struct {
         }
         const m = models[current];
         const cur_prov_ok = m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov);
-        const found = cur_prov_ok and if (has_spec_match)
+        var found = cur_prov_ok and if (has_spec_match)
             modelRowMatchesSpec(m, cur_spec, cur_wire)
         else
             modelRowMatchesWireFallback(m, cur_wire);
+        if (!found) {
+            for (models, 0..) |cand, i| {
+                const cand_prov_ok = cand.provider_id.len == 0 or std.mem.eql(u8, cand.provider_id, cur_prov);
+                const matches = cand_prov_ok and if (has_spec_match)
+                    modelRowMatchesSpec(cand, cur_spec, cur_wire)
+                else
+                    modelRowMatchesWireFallback(cand, cur_wire);
+                if (matches) {
+                    current = i;
+                    found = true;
+                    break;
+                }
+            }
+        }
         for (0..n) |step| {
             const offset = step + 1;
             const idx = if (!found) (if (backward) n - offset else step) else if (backward) (current + n - offset) % n else (current + offset) % n;
@@ -4525,25 +4536,6 @@ pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
     state.tok_per_sec = @intCast(@min(std.math.maxInt(u32), (est_tok * 1000) / @as(u64, @intCast(dt))));
     state.speed_estimated = true;
     if (state.md.currentMetrics()) |m| m.live_rate = state.tok_per_sec;
-}
-
-/// A5: 括号粘贴期间把按键还原为文本累积到 paste_buf（Enter→换行，Tab→制表，其余控制键忽略）。
-pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
-    // vaxis maps CR to Enter and LF to Ctrl+J. Keep them distinct until
-    // paste_end so even a CRLF split across reads becomes just one newline.
-    if (key.codepoint == vaxis.Key.enter or key.codepoint == '\r') {
-        try state.paste_buf.append(l0, '\r');
-    } else if (key.codepoint == '\n' or (key.codepoint == 'j' and key.mods.ctrl)) {
-        try state.paste_buf.append(l0, '\n');
-    } else if (key.codepoint == vaxis.Key.tab) {
-        try state.paste_buf.append(l0, '\t');
-    } else if (key.text) |txt| {
-        try state.paste_buf.appendSlice(l0, txt);
-    } else if (!key.mods.ctrl and !key.mods.alt and theme.isPrintableUnicodeScalar(key.codepoint)) {
-        var u8_buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
-        try state.paste_buf.appendSlice(l0, u8_buf[0..n]);
-    }
 }
 
 /// A5: 粘贴事件入口。大粘贴登记并插入原子标记，小粘贴保留换行。

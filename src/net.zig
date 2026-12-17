@@ -318,9 +318,18 @@ pub fn setSocketRecvTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
     ) catch {};
 }
 
+pub const SseFrameScratch = struct {
+    /// borrowed_in_cb: valid until returned via `ConnPool.releaseSseScratch` or `ConnPool.deinit`.
+    raw: []u8,
+    /// borrowed_in_cb: valid until returned via `ConnPool.releaseSseScratch` or `ConnPool.deinit`.
+    data: []u8,
+};
+
 pub const ConnPool = struct {
     client: std.http.Client,
     caps: NetCaps,
+    scratch_mutex: std.Io.Mutex = .init,
+    free_scratches: std.ArrayList(SseFrameScratch) = .empty,
 
     pub fn init(l0: std.mem.Allocator, io: std.Io, caps: NetCaps) !ConnPool {
         return .{
@@ -329,7 +338,44 @@ pub const ConnPool = struct {
         };
     }
 
+    /// Acquires reusable SSE framing buffers of at least `cap_bytes` (`borrowed_in_cb` until `releaseSseScratch`).
+    pub fn acquireSseScratch(self: *ConnPool, io: std.Io, cap_bytes: usize) !SseFrameScratch {
+        const alloc = self.client.allocator;
+        self.scratch_mutex.lockUncancelable(io);
+        while (self.free_scratches.items.len > 0) {
+            const s = self.free_scratches.pop().?;
+            if (s.raw.len >= cap_bytes and s.data.len >= cap_bytes) {
+                self.scratch_mutex.unlock(io);
+                return s;
+            }
+            alloc.free(s.raw);
+            alloc.free(s.data);
+        }
+        self.scratch_mutex.unlock(io);
+        const raw = try alloc.alloc(u8, cap_bytes);
+        errdefer alloc.free(raw);
+        const data = try alloc.alloc(u8, cap_bytes);
+        return .{ .raw = raw, .data = data };
+    }
+
+    /// Returns leased SSE framing buffers (`borrowed_in_cb`) back to `ConnPool` for reuse.
+    pub fn releaseSseScratch(self: *ConnPool, io: std.Io, scratch: SseFrameScratch) void {
+        const alloc = self.client.allocator;
+        self.scratch_mutex.lockUncancelable(io);
+        defer self.scratch_mutex.unlock(io);
+        self.free_scratches.append(alloc, scratch) catch {
+            alloc.free(scratch.raw);
+            alloc.free(scratch.data);
+        };
+    }
+
     pub fn deinit(self: *ConnPool) void {
+        const alloc = self.client.allocator;
+        for (self.free_scratches.items) |s| {
+            alloc.free(s.raw);
+            alloc.free(s.data);
+        }
+        self.free_scratches.deinit(alloc);
         self.client.deinit();
     }
 };
@@ -382,52 +428,105 @@ pub const SseFrameResult = union(enum) {
     protocol_err,
 };
 
+pub const SseScanCursor = struct {
+    line_start: usize = 0,
+    scan_pos: usize = 0,
+    event_start: ?usize = null,
+    examined_bytes: usize = 0,
+
+    pub fn reset(self: *SseScanCursor) void {
+        self.line_start = 0;
+        self.scan_pos = 0;
+        self.event_start = null;
+    }
+};
+
 pub const SseScanner = struct {
     max_frame_bytes: usize = 2 * 1024 * 1024,
 
     /// 零分配 SSE 帧切分：支持 LF/CRLF/CR 空行边界与多行 data: 字段，就地提取原始 data 块。
-    /// 若出现多行 `data:`，调用方通过 SseScanner.extractDataInto 拼装到固定 L4/L2 缓冲，保持本扫描零分配。
+    /// 返回的 `.frame.data` 为 `borrowed_in_cb`（指向输入 `buf` 切片）；若出现多行 `data:`，调用方通过 `extractDataInto` 拼装到固定缓冲。
     pub fn nextFrame(self: *const SseScanner, buf: []const u8) SseFrameResult {
-        if (buf.len == 0) return .{ .need_more = 0 };
-        var pos: usize = 0;
-        var event_start: ?usize = null;
-
-        while (pos < buf.len) {
-            if (pos > self.max_frame_bytes) return .too_large;
-            const line_end = findLineEnd(buf, pos) orelse {
-                if (buf.len > self.max_frame_bytes) return .too_large;
-                return .{ .need_more = pos };
-            };
-            const line = buf[pos..line_end.content_end];
-            if (line.len == 0) {
-                if (event_start) |start| {
-                    return .{ .frame = .{
-                        .data = buf[start..pos],
-                        .consumed = line_end.next_pos,
-                    } };
-                }
-                // 前导空行跳过
-                pos = line_end.next_pos;
-                continue;
-            }
-            if (event_start == null) event_start = pos;
-            pos = line_end.next_pos;
-        }
-        return .{ .need_more = 0 };
+        var cursor: SseScanCursor = .{};
+        return self.nextFrameIncremental(buf, &cursor, false);
     }
 
-    /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 caller_buf（以 \n 分隔），零堆分配。
-    pub fn extractDataInto(frame_raw: []const u8, caller_buf: []u8) ![]const u8 {
+    /// 增量 SSE 帧切分：复用 `cursor` 避免半帧重复从头扫描，并在 `at_eof=true` 时提交末尾独立 `\r` 分隔符。
+    /// `buf` 为 `borrowed_in_cb`；返回的 `.frame.data` 借用 `buf` 内存，有效至下次修改或消费 `buf` 为止。
+    pub fn nextFrameIncremental(
+        self: *const SseScanner,
+        buf: []const u8,
+        cursor: *SseScanCursor,
+        at_eof: bool,
+    ) SseFrameResult {
+        if (buf.len == 0) {
+            cursor.reset();
+            return if (at_eof) .eof else .{ .need_more = 0 };
+        }
+        if (cursor.line_start > buf.len or cursor.scan_pos < cursor.line_start or cursor.scan_pos > buf.len) {
+            cursor.reset();
+        }
+
+        while (cursor.line_start < buf.len) {
+            const frame_origin = cursor.event_start orelse cursor.line_start;
+            if (cursor.line_start - frame_origin > self.max_frame_bytes) return .too_large;
+
+            const line_end = findLineEndEof(buf, cursor.scan_pos, at_eof, &cursor.examined_bytes) orelse {
+                if (buf.len - frame_origin > self.max_frame_bytes) return .too_large;
+                if (!at_eof and buf.len > cursor.line_start and buf[buf.len - 1] == '\r') {
+                    cursor.scan_pos = buf.len - 1;
+                } else {
+                    cursor.scan_pos = buf.len;
+                }
+                return .{ .need_more = cursor.line_start };
+            };
+            const line = buf[cursor.line_start..line_end.content_end];
+            if (line.len == 0) {
+                if (cursor.event_start) |start| {
+                    const res: SseFrameResult = .{ .frame = .{
+                        .data = buf[start..cursor.line_start],
+                        .consumed = line_end.next_pos,
+                    } };
+                    cursor.reset();
+                    return res;
+                }
+                // 前导空行跳过
+                cursor.line_start = line_end.next_pos;
+                cursor.scan_pos = line_end.next_pos;
+                continue;
+            }
+            if (cursor.event_start == null) cursor.event_start = cursor.line_start;
+            cursor.line_start = line_end.next_pos;
+            cursor.scan_pos = line_end.next_pos;
+        }
+        return if (at_eof) .eof else .{ .need_more = cursor.line_start };
+    }
+
+    pub const SseFrameMeta = struct {
+        data: []const u8, // borrowed_in_cb（指向调用方传入的 caller_buf）
+        is_error_event: bool = false,
+    };
+
+    /// 解析一帧原始 SSE 事件里的 `event:` 元信息与拼接后的 `data:` 行（零堆分配）。
+    /// `frame_raw` 为 `borrowed_in_cb`；输出字节复制到 `caller_buf` 并返回 `borrowed_in_cb` 视图 `data`。
+    pub fn extractFrameInto(frame_raw: []const u8, caller_buf: []u8) !SseFrameMeta {
         var out_len: usize = 0;
         var data_lines: usize = 0;
+        var is_error_event = false;
         var pos: usize = 0;
         while (pos < frame_raw.len) {
-            const le = findLineEnd(frame_raw, pos) orelse LineEnd{
+            var dummy_examined: usize = 0;
+            const le = findLineEndEof(frame_raw, pos, true, &dummy_examined) orelse LineEnd{
                 .content_end = frame_raw.len,
                 .next_pos = frame_raw.len,
             };
             const line = frame_raw[pos..le.content_end];
-            if (std.mem.startsWith(u8, line, "data:")) {
+            if (std.mem.startsWith(u8, line, "event:")) {
+                const ev_val = std.mem.trim(u8, line["event:".len..], " \t\r");
+                if (std.mem.eql(u8, ev_val, "error")) {
+                    is_error_event = true;
+                }
+            } else if (std.mem.startsWith(u8, line, "data:")) {
                 var val = line["data:".len..];
                 if (val.len > 0 and val[0] == ' ') val = val[1..];
                 if (data_lines > 0) {
@@ -442,7 +541,16 @@ pub const SseScanner = struct {
             }
             pos = le.next_pos;
         }
-        return caller_buf[0..out_len];
+        return .{
+            .data = caller_buf[0..out_len],
+            .is_error_event = is_error_event,
+        };
+    }
+
+    /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 `caller_buf`（以 `\n` 分隔），零堆分配。
+    /// `frame_raw` 为 `borrowed_in_cb`；返回的切片指向 `caller_buf`（`borrowed_in_cb`）。
+    pub fn extractDataInto(frame_raw: []const u8, caller_buf: []u8) ![]const u8 {
+        return (try extractFrameInto(frame_raw, caller_buf)).data;
     }
 };
 
@@ -494,13 +602,22 @@ const LineEnd = struct {
 };
 
 fn findLineEnd(buf: []const u8, start: usize) ?LineEnd {
+    var examined: usize = 0;
+    return findLineEndEof(buf, start, false, &examined);
+}
+
+fn findLineEndEof(buf: []const u8, start: usize, at_eof: bool, examined_bytes: *usize) ?LineEnd {
     var i = start;
     while (i < buf.len) : (i += 1) {
+        examined_bytes.* += 1;
         if (buf[i] == '\r') {
-            if (i + 1 < buf.len and buf[i + 1] == '\n') {
-                return .{ .content_end = i, .next_pos = i + 2 };
+            if (i + 1 < buf.len) {
+                examined_bytes.* += 1;
+                if (buf[i + 1] == '\n') {
+                    return .{ .content_end = i, .next_pos = i + 2 };
+                }
             }
-            if (i + 1 == buf.len) return null; //Wait for possible trailing \n
+            if (i + 1 == buf.len and !at_eof) return null; //Wait for possible trailing \n
             return .{ .content_end = i, .next_pos = i + 1 };
         }
         if (buf[i] == '\n') {
@@ -588,6 +705,41 @@ test "SseScanner handles split CRLF boundary and too_large with zero allocations
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }
 
+test "SseScanner incremental cursor avoids rescanning and flushes trailing CR at EOF" {
+    var counting = mem_mod.CountingAllocator.init(std.testing.allocator);
+    _ = counting.allocator();
+    const scanner: SseScanner = .{ .max_frame_bytes = 256 };
+
+    const stream = "data: {\"a\":1}\r\rdata: [DONE]\r\r";
+    var cursor: SseScanCursor = .{};
+
+    // Feed up to the first frame + partial second frame ending in first \r
+    const split1 = "data: {\"a\":1}\r\rdata: [DONE]\r".len;
+    switch (scanner.nextFrameIncremental(stream[0..split1], &cursor, false)) {
+        .frame => |f| {
+            var out: [64]u8 = undefined;
+            const d = try SseScanner.extractDataInto(f.data, &out);
+            try std.testing.expectEqualStrings("{\"a\":1}", d);
+            // Remaining starts at `data: [DONE]\r` without final `\r`
+            const rem = stream[f.consumed..split1];
+            switch (scanner.nextFrameIncremental(rem, &cursor, false)) {
+                .need_more => {},
+                else => return error.TestUnexpectedResult,
+            }
+            // Now deliver final `\r` at EOF
+            switch (scanner.nextFrameIncremental(stream[f.consumed..], &cursor, true)) {
+                .frame => |f2| {
+                    const d2 = try SseScanner.extractDataInto(f2.data, &out);
+                    try std.testing.expectEqualStrings("[DONE]", d2);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
+}
+
 test "CancelSignal wakes waitReadableOrCancel immediately on stalled socket and honors timeout" {
     const io = std.testing.io;
     const pair = try UnixSocketPair.create();
@@ -655,4 +807,89 @@ test "SocketDeadlineGuard shuts down stalled blocking read after timeout" {
     const n = r.interface.readSliceShort(&dst) catch 0;
     try std.testing.expectEqual(@as(usize, 0), n);
     try std.testing.expect(guard.didTimeOut());
+}
+
+test "qa SseScanner incremental >32 KiB frame advances scan_pos monotonically with 0 allocations" {
+    const gpa = std.testing.allocator;
+    var counting = mem_mod.CountingAllocator.init(gpa);
+    _ = counting.allocator();
+    const scanner: SseScanner = .{ .max_frame_bytes = 256 * 1024 };
+
+    const body_len: usize = 40 * 1024;
+    var frame_buf = try gpa.alloc(u8, body_len + 32);
+    defer gpa.free(frame_buf);
+    @memcpy(frame_buf[0..6], "data: ");
+    @memset(frame_buf[6 .. 6 + body_len], 'a');
+    frame_buf[6 + body_len] = '\r';
+    frame_buf[6 + body_len + 1] = '\r';
+    const total_len = 6 + body_len + 2;
+
+    var cursor: SseScanCursor = .{};
+    var pos: usize = 1024;
+    var prev_scan_pos: usize = 0;
+    var scan_work_bytes: usize = 0;
+    while (pos < total_len - 1) : (pos += 1024) {
+        switch (scanner.nextFrameIncremental(frame_buf[0..pos], &cursor, false)) {
+            .need_more => {
+                try std.testing.expect(cursor.scan_pos >= prev_scan_pos);
+                scan_work_bytes += (pos - prev_scan_pos);
+                prev_scan_pos = cursor.scan_pos;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    switch (scanner.nextFrameIncremental(frame_buf[0..total_len], &cursor, true)) {
+        .frame => |f| {
+            scan_work_bytes += (total_len - prev_scan_pos);
+            try std.testing.expectEqual(total_len, f.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(scan_work_bytes <= total_len + 1024);
+    try std.testing.expect(cursor.examined_bytes <= total_len + 1024);
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
+}
+
+test "qa SseScanner 1-byte CRLF fragmentation scans linearly with error event detection" {
+    const gpa = std.testing.allocator;
+    var counting = mem_mod.CountingAllocator.init(gpa);
+    _ = counting.allocator();
+    const scanner: SseScanner = .{ .max_frame_bytes = 64 * 1024 };
+
+    const stream =
+        "event: message\r\ndata: {\"a\":1}\r\n\r\n" ++
+        "event: error\r\ndata: {\"error\":\"boom\"}\r\n\r\n";
+
+    var cursor: SseScanCursor = .{};
+    var frame_count: usize = 0;
+    var err_events: usize = 0;
+    var start: usize = 0;
+    var end: usize = 1;
+    var scan_advances: usize = 0;
+    var last_scan: usize = 0;
+    var data_buf: [256]u8 = undefined;
+
+    while (end <= stream.len) : (end += 1) {
+        const prev_scan = last_scan;
+        switch (scanner.nextFrameIncremental(stream[start..end], &cursor, end == stream.len)) {
+            .need_more => {
+                try std.testing.expect(cursor.scan_pos >= prev_scan);
+                scan_advances += (cursor.scan_pos - prev_scan);
+                last_scan = cursor.scan_pos;
+            },
+            .frame => |f| {
+                const meta = try SseScanner.extractFrameInto(f.data, &data_buf);
+                if (meta.is_error_event) err_events += 1;
+                frame_count += 1;
+                start += f.consumed;
+                last_scan = 0;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), frame_count);
+    try std.testing.expectEqual(@as(usize, 1), err_events);
+    try std.testing.expect(scan_advances <= stream.len);
+    try std.testing.expect(cursor.examined_bytes <= stream.len + 16);
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }

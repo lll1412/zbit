@@ -19,7 +19,7 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
-pub const ZBIT_VERSION: []const u8 = "0.4.0";
+pub const ZBIT_VERSION: []const u8 = "0.5.0";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
@@ -51,6 +51,7 @@ pub const HelpTopic = enum {
 };
 
 pub const ToolsProfile = enum {
+    core,
     full,
     minimal,
 };
@@ -107,7 +108,7 @@ pub const RunOptions = struct {
     read_stdin: bool = false,
     print_mode: bool = false,
     json_mode: bool = false,
-    tools_profile: ToolsProfile = .full,
+    tools_profile: ToolsProfile = .core,
     provider: []const u8 = "",
     provider_explicit: bool = false,
     endpoint: []const u8 = ext_mod.default_endpoint_url,
@@ -188,8 +189,10 @@ pub const ParsedCommand = union(enum) {
         cwd: []const u8 = ".",
         run_args: []const []const u8 = &.{},
     },
+    attach: []const u8,
     rpc: struct {
         cwd: []const u8 = ".",
+        tools_profile: ToolsProfile = .core,
     },
     doctor: struct {
         json_mode: bool = false,
@@ -341,7 +344,7 @@ pub fn main(init: std.process.Init) !void {
     // Long-lived hosts pass events and histories across threads. On targets
     // where the process allocator keeps per-thread free lists, reclaim these
     // allocations by bucket even when the consumer releases the producer's data.
-    const session_heap = (cmd == .rpc or cmd == .interactive) and gpa.vtable == std.heap.smp_allocator.vtable;
+    const session_heap = (cmd == .rpc or cmd == .attach or cmd == .interactive) and gpa.vtable == std.heap.smp_allocator.vtable;
     var heap: std.heap.SafeAllocator = undefined;
     if (session_heap) heap = .init(std.heap.page_allocator, .{});
     defer if (session_heap) {
@@ -470,7 +473,9 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--tools")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            if (std.mem.eql(u8, sub_args[i], "minimal")) {
+            if (std.mem.eql(u8, sub_args[i], "core") or std.mem.eql(u8, sub_args[i], "coding")) {
+                opts.tools_profile = .core;
+            } else if (std.mem.eql(u8, sub_args[i], "minimal")) {
                 opts.tools_profile = .minimal;
             } else if (std.mem.eql(u8, sub_args[i], "full")) {
                 opts.tools_profile = .full;
@@ -649,6 +654,10 @@ fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     var flag_start: usize = 0;
     if (sub_args.len > 0 and !std.mem.startsWith(u8, sub_args[0], "-")) {
         const act_str = sub_args[0];
+        if (std.mem.eql(u8, act_str, "attach")) {
+            if (sub_args.len != 3 or !std.mem.eql(u8, sub_args[1], "--socket") or !std.fs.path.isAbsolute(sub_args[2])) return error.InvalidFlag;
+            return .{ .attach = sub_args[2] };
+        }
         if (std.mem.eql(u8, act_str, "list")) {
             action = .list;
         } else if (std.mem.eql(u8, act_str, "inspect")) {
@@ -671,6 +680,10 @@ fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         const a = sub_args[i];
         if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
+        } else if (std.mem.eql(u8, a, "--workspace") and action == .list) {
+            // Explicitly use the same workspace key as rpc, even if a legacy
+            // .zbit/sessions directory exists in the project.
+            dir = "";
         } else if (std.mem.eql(u8, a, "--dir")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -940,6 +953,7 @@ fn parsePluginArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
 
 fn parseRpcArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     if (hasHelpFlag(sub_args)) return .{ .help = .rpc };
+    var profile: ToolsProfile = .core;
     var cwd: []const u8 = ".";
     var i: usize = 0;
     while (i < sub_args.len) : (i += 1) {
@@ -948,11 +962,15 @@ fn parseRpcArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             cwd = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--tools")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            profile = if (std.mem.eql(u8, sub_args[i], "coding")) .core else std.meta.stringToEnum(ToolsProfile, sub_args[i]) orelse return error.InvalidEnumValue;
         } else {
             return error.InvalidFlag;
         }
     }
-    return .{ .rpc = .{ .cwd = cwd } };
+    return .{ .rpc = .{ .cwd = cwd, .tools_profile = profile } };
 }
 
 fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
@@ -1186,8 +1204,14 @@ fn dispatchCommandWithTrace(
         .interactive => |opts| return execInteractiveTuiWithTrace(gpa, io, env_map, opts, trace_rt_opt),
         .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.prompt),
         .ext => |e| return execExtCmd(gpa, io, env_map, e.action, e.target, e.cwd, e.json_mode),
+        .attach => |socket| {
+            var client = try serve_mod.Client.connectUds(gpa, io, socket);
+            defer client.deinit();
+            _ = try tui_mod.run(gpa, io, env_map, &client);
+            return serve_mod.ExitCode.ok;
+        },
         .rpc => |r| {
-            try execDaemonRpcWithTrace(gpa, io, env_map, r.cwd, trace_rt_opt);
+            try execDaemonRpcWithTrace(gpa, io, env_map, r.cwd, r.tools_profile, trace_rt_opt);
             return serve_mod.ExitCode.ok;
         },
         .config, .doctor, .provider, .model, .update, .plugin => {
@@ -1404,6 +1428,14 @@ fn writeResumeError(out: *std.Io.Writer, resume_id: []const u8, ambiguous: bool)
     out.flush() catch {};
 }
 
+fn toToolProfile(profile: ToolsProfile) tools_mod.ToolProfile {
+    return switch (profile) {
+        .core => .core,
+        .full => .full,
+        .minimal => .minimal,
+    };
+}
+
 fn buildSessionConfig(
     ext: *const ext_mod.ExtManager,
     env_map: *const std.process.Environ.Map,
@@ -1473,7 +1505,7 @@ fn execHeadlessRunWithTrace(
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
+    var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(opts.tools_profile), false);
     defer reg.deinit();
 
     if (!opts.dump_system_prompt and ext.config.effectiveEndpoint().len == 0) {
@@ -1544,7 +1576,7 @@ fn execHeadlessRunWithTrace(
         if (!try canLockResumeWal(gpa, io, path)) return reportCorruptWal(io, null, path);
     }
 
-    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+    var sess_cfg = buildSessionConfig(
         &ext,
         env_map,
         canon_cwd,
@@ -1555,7 +1587,11 @@ fn execHeadlessRunWithTrace(
         false,
         opts.max_turns,
         opts.max_budget_tokens,
-    ), &ext, &reg);
+    );
+    if (opts.tools_profile == .core) {
+        sess_cfg.subagent_tool_tier = .compact_task_only;
+    }
+    const session = try agent_mod.Session.create(&allocs, io, sess_cfg, &ext, &reg);
     defer session.deinit();
 
     if (resume_path_opt) |rpath| {
@@ -1593,6 +1629,11 @@ fn sessionDirAlloc(
     env_map: *std.process.Environ.Map,
     dir_path: []const u8,
 ) ![]u8 {
+    if (dir_path.len == 0) {
+        const gdir = try resolveConfigDir(gpa, env_map);
+        defer gpa.free(gdir);
+        return store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, ".");
+    }
     if (std.mem.eql(u8, dir_path, ".zbit/sessions")) {
         std.Io.Dir.cwd().access(io, dir_path, .{}) catch {
             const gdir = try resolveConfigDir(gpa, env_map);
@@ -1714,7 +1755,7 @@ fn execSessionResume(
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, false);
+    var reg = try tools_mod.Registry.initProfile(gpa, .core, false);
     defer reg.deinit();
 
     if (prompt.len > 0 and ext.config.effectiveEndpoint().len == 0) {
@@ -1728,7 +1769,7 @@ fn execSessionResume(
     const target_dir = std.fs.path.dirname(target) orelse ".";
     const blob_dir = try std.fs.path.join(gpa, &.{ target_dir, "blobs" });
     defer gpa.free(blob_dir);
-    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+    var sess_cfg = buildSessionConfig(
         &ext,
         env_map,
         canon_cwd,
@@ -1739,7 +1780,9 @@ fn execSessionResume(
         false,
         200,
         0,
-    ), &ext, &reg);
+    );
+    sess_cfg.subagent_tool_tier = .compact_task_only;
+    const session = try agent_mod.Session.create(&allocs, io, sess_cfg, &ext, &reg);
     defer session.deinit();
     session.switchToWal(target) catch |err| switch (err) {
         error.SessionLocked => {
@@ -1820,7 +1863,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  provider <list|add|set|remove|default|test>
             \\                                         Manage multiple OpenAI-compatible providers
             \\  model <list|use|refresh>               List, switch (<provider>/<model>), or refresh models
-            \\  session <list|resume|inspect>          WAL session & branch lifecycle
+            \\  session <list|resume|inspect|attach>   WAL session & branch lifecycle
             \\  config <show|get|set|unset|list|explain|path>
             \\                                         Show or modify runtime configuration
             \\  ext <list|inspect|reload>              Skills, commands, and rule hooks
@@ -1853,7 +1896,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  --dangerously-bypass-approvals         Auto-approve all tool calls
             \\  --sandbox <read-only|workspace-write|full>
             \\  --sandbox-enforcement <auto|strict|off>
-            \\  --tools <full|minimal>                 Tool profile
+            \\  --tools <core|full|minimal>            Tool profile (default: core; alias: coding)
             \\  --max-turns <N>  --max-budget-tokens <N>
             \\  -c, --continue                         Continue the most recent saved session
             \\  --resume <ID|PATH>                     Continue a saved session in place
@@ -1899,15 +1942,17 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\
         ),
         .session => try out.writeAll(
-            \\Usage: zbit session <list|resume|inspect> [target] [flags]
+            \\Usage: zbit session <list|resume|inspect|attach> [target] [flags]
             \\
             \\Subcommands:
             \\  list (default)                         List WAL sessions in workspace
             \\  resume <PATH|ID> [-p PROMPT]           Resume an existing WAL session
             \\  inspect <PATH>                         Audit WAL health & replay summary
+            \\  attach --socket <PATH>                 Join a running gateway session
             \\
             \\Flags:
             \\  --dir <DIR>                            Session directory for list and resume by ID
+            \\  --workspace                            List sessions for the current RPC workspace
             \\  -p, --prompt <TEXT>                    Append a turn to the resumed session
             \\  --json                                 JSON result or event stream with a prompt
             \\
@@ -1967,7 +2012,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\
         ),
         .rpc => try out.writeAll(
-            \\Usage: zbit rpc [-C DIR]
+            \\Usage: zbit rpc [-C DIR] [--tools core|full|minimal]
             \\
             \\Start stdio JSON-RPC 2.0 daemon host.
             \\
@@ -1983,7 +2028,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\       (or `zbit -u [TAG] [--check] [--force] [-y|--yes] ...`)
             \\
             \\Check or install a zbit GitHub Release binary with step-by-step progress.
-            \\Pass TAG as a positional argument (e.g. `zbit update v0.4.0`).
+            \\Pass TAG as a positional argument (e.g. `zbit update v0.5.0`).
             \\
             \\Flags:
             \\  --check          Check for updates without downloading or installing
@@ -3156,16 +3201,16 @@ fn execDoctor(
 }
 
 fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, cwd: []const u8) !void {
-    return execDaemonRpcWithTrace(gpa, io, env_map, cwd, null);
+    return execDaemonRpcWithTrace(gpa, io, env_map, cwd, .core, null);
 }
 
-fn execDaemonRpcWithTrace(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, cwd: []const u8, trace_rt_opt: ?*TraceRuntime) !void {
+fn execDaemonRpcWithTrace(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, cwd: []const u8, profile: ToolsProfile, trace_rt_opt: ?*TraceRuntime) !void {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, false);
+    var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(profile), true);
     defer reg.deinit();
     maybeEnableAutoTrace(gpa, io, env_map, trace_rt_opt, ext.config.trace_auto_enabled, false);
 
@@ -3227,7 +3272,7 @@ fn execInteractiveTuiWithTrace(
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
+    var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(opts.tools_profile), true);
     defer reg.deinit();
     maybeEnableAutoTrace(gpa, io, env_map, trace_rt_opt, ext.config.trace_auto_enabled, false);
 
@@ -3389,16 +3434,26 @@ test "parseCliArgs covers orthogonal CLI hierarchy, help topics, strict version/
     try std.testing.expect((try parseCliArgs(&.{ "zbit", "update", "--help" })).help == .update);
     try std.testing.expect((try parseCliArgs(&.{ "zbit", "help", "provider" })).help == .provider);
 
-    // 2. Interactive with prompt + provider/model flags
+    // 2. Interactive with prompt + provider/model flags (defaults to core profile)
     const inter = try parseCliArgs(&.{ "zbit", "--provider", "local", "--model", "qwen-27b", "--effort", "high", "fix tests" });
     try std.testing.expect(inter == .interactive);
+    try std.testing.expectEqual(ToolsProfile.core, inter.interactive.tools_profile);
     try std.testing.expect(inter.interactive.provider_explicit);
     try std.testing.expectEqualStrings("local", inter.interactive.provider);
     try std.testing.expectEqualStrings("qwen-27b", inter.interactive.model);
     try std.testing.expectEqual(ext_mod.EffortLevel.high, inter.interactive.effort);
     try std.testing.expectEqualStrings("fix tests", inter.interactive.prompt);
 
-    // 3. Headless run with minimal tools, stdin `-`, json, endpoint, --no-save
+    // 3. Headless run with tool profiles (default core, coding alias, full, minimal), stdin `-`, json, endpoint, --no-save
+    const run_def = try parseCliArgs(&.{ "zbit", "run", "hello" });
+    try std.testing.expect(run_def == .run);
+    try std.testing.expectEqual(ToolsProfile.core, run_def.run.tools_profile);
+    const run_core = try parseCliArgs(&.{ "zbit", "run", "--tools", "core", "hello" });
+    try std.testing.expectEqual(ToolsProfile.core, run_core.run.tools_profile);
+    const run_coding = try parseCliArgs(&.{ "zbit", "run", "--tools", "coding", "hello" });
+    try std.testing.expectEqual(ToolsProfile.core, run_coding.run.tools_profile);
+    const run_full = try parseCliArgs(&.{ "zbit", "run", "--tools", "full", "hello" });
+    try std.testing.expectEqual(ToolsProfile.full, run_full.run.tools_profile);
     const run = try parseCliArgs(&.{
         "zbit",       "run",                      "-",       "--json",  "--tools",   "minimal",
         "--endpoint", "http://127.0.0.1:9999/v1", "--model", "qwen-fn", "--no-save",
@@ -4642,7 +4697,7 @@ fn execUpdateCmd(
             const hint = if (auth.token == null)
                 "Verify the tag name, or run `gh auth login` / set GITHUB_TOKEN for private repos."
             else
-                "Verify the repository slug and release tag (`zbit update v0.4.0`).";
+                "Verify the repository slug and release tag (`zbit update v0.5.0`).";
             ui.fail(msg, hint, meta_res.stdout_body);
         } else if (http_code == 401 or http_code == 403) {
             const msg = try gpa.print("GitHub API access denied (HTTP {d}).", .{http_code});
@@ -4717,7 +4772,7 @@ fn execUpdateCmd(
             const up_msg = try gpa.print("zbit is already up to date ({s})", .{info.tag_name});
             defer gpa.free(up_msg);
             ui.ok(up_msg);
-            ui.info("Pass --force to reinstall or specify a tag (e.g. `zbit update v0.4.0`).");
+            ui.info("Pass --force to reinstall or specify a tag (e.g. `zbit update v0.5.0`).");
             try out.print("zbit is already up to date ({s})\n", .{info.tag_name});
         }
         return serve_mod.ExitCode.ok;

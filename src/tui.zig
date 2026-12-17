@@ -120,8 +120,8 @@ pub fn runWithOptions(
             .report_all_as_ctl_seqs = false,
             .report_text = false,
         },
-        .system_clipboard_allocator = l0,
     });
+    vx.setPasteAllocator(l0);
     defer vx.deinit(l0, tty.writer());
     defer resetMousePointer(&vx, tty.writer());
 
@@ -134,7 +134,7 @@ pub fn runWithOptions(
     try vx.enterAltScreen(tty.writer());
     vx.setBracketedPaste(tty.writer(), true) catch {};
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
-    // 统一使用分号 SGR truecolor (\x1b[38;2;R;G;Bm)，消除不同终端对冒号分隔解析差异导致的背景错乱
+    // Keep both RGB and indexed SGR in the semicolon form.
     vx.sgr = .legacy;
     // Force standard SGR cell-coordinate mouse mode (?1006h) instead of SGR pixel mode (?1016h).
     // Terminals/multiplexers (tmux, SSH, Rex, VS Code) often report x_pixel/y_pixel == 0 via TIOCGWINSZ,
@@ -159,6 +159,11 @@ pub fn runWithOptions(
     try tty.writer().flush();
 
     var state = TuiAppState.init(no_color);
+    // Terminal.app versions without RGB support can interpret channel
+    // values as independent SGR commands. Detect the client, not the host OS.
+    const color_term = env_map.get("COLORTERM") orelse "";
+    state.indexed_colors = !no_color and std.mem.eql(u8, env_map.get("TERM_PROGRAM") orelse "", "Apple_Terminal") and
+        !vx.caps.rgb and !std.ascii.eqlIgnoreCase(color_term, "truecolor") and !std.ascii.eqlIgnoreCase(color_term, "24bit");
     // The workbench uses a 14-row dock. Keep the previous layout available for existing profiles.
     state.focus_layout = !std.mem.eql(u8, env_map.get("ZBIT_FOCUS") orelse "", "0");
     if (state.focus_layout) state.panel.fixed_height = theme.Layout.focus_panel_height;
@@ -286,6 +291,7 @@ pub fn runWithOptions(
         .focus_layout = state.focus_layout,
         .language = state.language(),
         .no_color = no_color,
+        .indexed_colors = state.indexed_colors,
         .cols = vx.window().width,
         // The summary is printed on the shell's canvas after leaving the TUI.
         .tokens = state.tokensFor(.system),
@@ -947,8 +953,6 @@ const AppEvent = union(enum) {
     key_press: vaxis.Key,
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
-    paste_start,
-    paste_end,
     paste: []const u8,
     rpc_msg: serve.RpcMessage,
     rpc_eof,
@@ -1268,29 +1272,19 @@ fn dispatchAppEvent(
             }
             if (!followed and state.usesTerminalBackground()) vx.queryColor(tty_w, .bg) catch {};
         },
-        .paste_start => {
-            state.in_paste = true;
-            state.paste_buf.clearRetainingCapacity();
-        },
-        .paste_end => {
-            state.in_paste = false;
-            defer state.paste_buf.clearRetainingCapacity();
-            if (state.paste_buf.items.len > 0) {
-                if (mem_mod.isTraceEnabled()) {
-                    if (state.io_opt) |io| {
-                        var buf: [160]u8 = undefined;
-                        if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"paste\",\"bytes\":{d}}}", .{
-                            mem_mod.traceNowMs(io),
-                            state.paste_buf.items.len,
-                        })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
-                    }
-                }
-                try input.handlePastedText(l0, client, state, state.paste_buf.items);
-                state.immediate_render_needed = true;
-            }
-        },
         .paste => |txt| {
+            // libvaxis now owns framing and delivers one owned payload.
             defer l0.free(txt);
+            if (txt.len == 0) return;
+            if (mem_mod.isTraceEnabled()) {
+                if (state.io_opt) |io| {
+                    var buf: [160]u8 = undefined;
+                    if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"paste\",\"bytes\":{d}}}", .{
+                        mem_mod.traceNowMs(io),
+                        txt.len,
+                    })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+                }
+            }
             try input.handlePastedText(l0, client, state, txt);
             state.immediate_render_needed = true;
         },
@@ -1359,9 +1353,7 @@ fn dispatchAppEvent(
             if (state.applied_cursor_color == null) vx.queryColor(tty_w, .cursor) catch {};
             vx.queryColor(tty_w, .bg) catch {};
         },
-        .key_press => |key| if (state.in_paste)
-            try state_mod.accumulatePasteKey(l0, state, key)
-        else {
+        .key_press => |key| {
             try handleKeyPress(l0, vx, tty_w, client, state, key);
             state.immediate_render_needed = true;
         },

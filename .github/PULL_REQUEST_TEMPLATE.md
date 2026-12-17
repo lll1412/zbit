@@ -14,7 +14,7 @@
 ## Verification Checklist
 
 - [ ] `zig fmt --check src/ build.zig check_arch.zig`
-- [ ] `zig build check-arch` (`19 modules verified`)
+- [ ] `zig build check-arch`
 - [ ] `zig build test-all -Doptimize=Debug`
 - [ ] `./scripts/check-version.sh`
 - [ ] `sh -n install.sh scripts/*.sh` (if shell scripts touched)

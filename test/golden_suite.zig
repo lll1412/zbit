@@ -62,6 +62,7 @@ const DeltaCollector = struct {
     tool_args: std.ArrayList(u8) = .empty,
     tool_begin_count: usize = 0,
     tool_ready_count: usize = 0,
+    tool_arg_bytes_total: usize = 0,
     last_ready_sha256: [32]u8 = @splat(0),
     discarded_count: usize = 0,
     last_discard_reason: ?llm.DiscardReason = null,
@@ -83,6 +84,7 @@ const DeltaCollector = struct {
             .reasoning => |r| {
                 if (self.keep_reasoning) try self.reasoning.appendSlice(self.gpa, r);
             },
+            .tool_arg_bytes => |n| self.tool_arg_bytes_total += n,
             .tool_begin => |tb| {
                 self.tool_begin_count += 1;
                 if (self.tool_begin_count == 1) {
@@ -251,6 +253,7 @@ test "Golden v1: Basalt finish_reason==length discards partial/speculative tool 
 
     try std.testing.expectEqual(llm.FinishReason.length, stats.finish);
     try std.testing.expectEqual(@as(usize, 2), c.tool_begin_count);
+    try std.testing.expect(c.tool_arg_bytes_total > 0);
     // CRITICAL INVARIANT: zero tool_ready emitted and attempt_discarded(.truncated_length) signaled
     try std.testing.expectEqual(@as(usize, 0), c.tool_ready_count);
     try std.testing.expectEqual(@as(usize, 1), c.discarded_count);

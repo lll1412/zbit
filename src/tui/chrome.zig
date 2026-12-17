@@ -846,6 +846,7 @@ pub const ExitSummary = struct {
     language: theme.Language = .zh,
     enabled: bool = true,
     no_color: bool = false,
+    indexed_colors: bool = false,
     cols: u16 = 80,
     tokens: ThemeTokens = theme.themeTokens(.dark),
 
@@ -1039,9 +1040,12 @@ fn truncateSliceToCols(s: []const u8, max_cols: usize, buf: []u8) []const u8 {
     return buf[0..copy_n];
 }
 
-fn writeFgSgr(writer: *std.Io.Writer, use_color: bool, color: vaxis.Color, is_bold: bool) !void {
-    if (!use_color) return;
-    switch (color) {
+const ExitColor = enum { none, indexed, rgb };
+
+fn writeFgSgr(writer: *std.Io.Writer, use_color: ExitColor, color: vaxis.Color, is_bold: bool) !void {
+    if (use_color == .none) return;
+    switch (if (use_color == .indexed) theme.indexedColor(color) else color) {
+        .index => |idx| try writer.print("\x1b[{s}38;5;{d}m", .{ if (is_bold) "1;" else "", idx }),
         .rgb => |rgb| {
             if (is_bold) {
                 try writer.print("\x1b[1;38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
@@ -1055,12 +1059,12 @@ fn writeFgSgr(writer: *std.Io.Writer, use_color: bool, color: vaxis.Color, is_bo
     }
 }
 
-fn writeResetSgr(writer: *std.Io.Writer, use_color: bool) !void {
-    if (use_color) try writer.writeAll("\x1b[0m");
+fn writeResetSgr(writer: *std.Io.Writer, use_color: ExitColor) !void {
+    if (use_color != .none) try writer.writeAll("\x1b[0m");
 }
 
-fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color: bool, tokens: ThemeTokens) !void {
-    if (!use_color) {
+fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color: ExitColor, tokens: ThemeTokens) !void {
+    if (use_color == .none) {
         try writer.writeAll(row_text);
         return;
     }
@@ -1082,7 +1086,7 @@ fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color:
             switch (fg) {
                 .rgb => |rgb| {
                     if (prev_rgb == null or !std.meta.eql(prev_rgb.?, rgb)) {
-                        try writer.print("\x1b[1;38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+                        try writeFgSgr(writer, use_color, fg, true);
                         prev_rgb = rgb;
                     }
                 },
@@ -1096,7 +1100,7 @@ fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color:
     if (prev_rgb != null) try writer.writeAll("\x1b[0m");
 }
 
-fn writeExitLabel(writer: *std.Io.Writer, use_color: bool, tokens: ThemeTokens, label: []const u8) !void {
+fn writeExitLabel(writer: *std.Io.Writer, use_color: ExitColor, tokens: ThemeTokens, label: []const u8) !void {
     try writeFgSgr(writer, use_color, tokens.fg_muted, false);
     try writer.writeAll(label);
     try writer.splatByteAll(' ', 9 -| utf8DisplayWidth(label));
@@ -1107,11 +1111,11 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
     if (!summary.enabled) return;
 
     const tokens = summary.tokens;
-    const use_color = !summary.no_color and tokens.mode != .no_color;
+    const use_color: ExitColor = if (summary.no_color or tokens.mode == .no_color) .none else if (summary.indexed_colors) .indexed else .rgb;
 
     var ver_raw: [32]u8 = undefined;
     const ver_clean = sanitizeInlineInto(&ver_raw, summary.version());
-    const ver_str = if (ver_clean.len > 0) ver_clean else "0.4.0";
+    const ver_str = if (ver_clean.len > 0) ver_clean else "0.5.0";
 
     var ws_raw: [128]u8 = undefined;
     const ws_str = sanitizeInlineInto(&ws_raw, summary.workspace());

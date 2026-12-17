@@ -151,6 +151,10 @@ pub const ExecutionGrant = struct {
     enforcement: tools.SandboxEnforcement,
     /// borrowed_in_cb additional absolute writable roots for this single invocation.
     extra_write_roots: []const []const u8 = &.{},
+    /// borrowed_in_cb canonical effective cwd & dir identity bound at approval time (M14).
+    cwd_canon: []const u8 = "",
+    cwd_dev: ?u64 = null,
+    cwd_inode: ?u64 = null,
 
     pub fn matches(self: ExecutionGrant, call_id: []const u8, command: []const u8) bool {
         if (!std.mem.eql(u8, self.call_id, call_id)) return false;
@@ -585,6 +589,8 @@ pub const SubagentLifecyclePayload = struct {
 };
 
 pub const EventPayload = union(enum) {
+    turn_started: struct { turn_id: u64, client_op_id: []const u8, prompt: []const u8 },
+    question_resolved: struct { question_id: []const u8, cancelled: bool },
     text_delta: []const u8,
     reasoning_delta: []const u8,
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
@@ -660,6 +666,14 @@ pub const Command = union(enum) {
 
 /// 校验 tool_call 参数是否为合法 JSON 对象；合法返回 null，畸形返回 owned_transfer 自愈错误模板。
 pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
+    return validateToolCallArgsJsonImpl(alloc, null, tool_name, args_json);
+}
+
+fn validateToolCallArgsJsonForRegistry(alloc: std.mem.Allocator, reg: *const tools.Registry, tool_name: []const u8, args_json: []const u8) !?[]u8 {
+    return validateToolCallArgsJsonImpl(alloc, reg, tool_name, args_json);
+}
+
+fn validateToolCallArgsJsonImpl(alloc: std.mem.Allocator, reg_opt: ?*const tools.Registry, tool_name: []const u8, args_json: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
     if (trimmed.len == 0) {
         return try alloc.print(
@@ -844,6 +858,18 @@ pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8,
                 );
             }
         }
+    } else if (std.mem.eql(u8, tool_name, "read") or
+        std.mem.eql(u8, tool_name, "write") or
+        std.mem.eql(u8, tool_name, "edit") or
+        std.mem.eql(u8, tool_name, "find") or
+        std.mem.eql(u8, tool_name, "grep") or
+        std.mem.eql(u8, tool_name, "bash") or
+        std.mem.eql(u8, tool_name, "job") or
+        std.mem.eql(u8, tool_name, "todo") or
+        std.mem.eql(u8, tool_name, "ask_user_question"))
+    {
+        if (reg_opt) |reg| return tools.validateBuiltinToolArgsForProfile(alloc, reg, tool_name, obj);
+        return tools.validateBuiltinToolArgsJson(alloc, tool_name, obj);
     }
     return null;
 }
@@ -991,6 +1017,7 @@ pub const Session = struct {
     mcp_status_mutex: std.Io.Mutex = .init,
     mcp_status_snapshot_json: []u8 = &.{},
     mcp_config_epoch: std.atomic.Value(u64) = .init(0),
+    mcp_restart_required: bool = false,
     mcp_search_ext_id: ?u32 = null,
     mcp_call_ext_id: ?u32 = null,
     subagent_task_ext_id: ?u32 = null,
@@ -1164,19 +1191,9 @@ pub const Session = struct {
         }
         if (self.provider_probe) |p| p.deinit(l0);
         const should_rm_empty = self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0;
-        for (self.commands.items) |cmd| freeOwnedCommand(l0, cmd);
+        self.discardQueuedCommands();
         self.commands.deinit(l0);
-        for (self.follow_up_queue.items) |fu| {
-            l0.free(fu.client_op_id);
-            l0.free(fu.text);
-            if (fu.sender_id.len > 0) l0.free(fu.sender_id);
-        }
         self.follow_up_queue.deinit(l0);
-        for (self.steer_queue.items) |st| {
-            l0.free(st.client_op_id);
-            l0.free(st.text);
-            if (st.sender_id.len > 0) l0.free(st.sender_id);
-        }
         self.steer_queue.deinit(l0);
         for (self.events.items) |ev| self.freeEvent(ev);
         self.events.deinit(l0);
@@ -1888,11 +1905,19 @@ pub const Session = struct {
     const RestoreFile = struct {
         first: tools.EditSnapshotRef,
         latest: [32]u8,
+        latest_dev: ?u64 = null,
+        latest_inode: ?u64 = null,
+        latest_parent_dev: ?u64 = null,
+        latest_parent_inode: ?u64 = null,
         conflict: bool = false,
     };
 
+    fn optEqU64(a: ?u64, b: ?u64) bool {
+        return if (a) |av| b != null and av == b.? else b == null;
+    }
+
     // Borrow paths from edit_snapshots under state_op_mutex. Only the earliest pre-image
-    // of each path will be written. An intervening manual edit breaks the chain.
+    // of each path will be written (or deleted when created_new). An intervening manual edit breaks the chain.
     fn planRestore(self: *Session, alloc: std.mem.Allocator, start: usize) ![]RestoreFile {
         var files: std.ArrayList(RestoreFile) = .empty;
         errdefer files.deinit(alloc);
@@ -1911,15 +1936,56 @@ pub const Session = struct {
             const entry = try indices.getOrPut(alloc, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = files.items.len;
-                try files.append(alloc, .{ .first = snap, .latest = snap.written_sha256 });
+                try files.append(alloc, .{
+                    .first = snap,
+                    .latest = snap.written_sha256,
+                    .latest_dev = snap.written_dev,
+                    .latest_inode = snap.written_inode,
+                    .latest_parent_dev = snap.parent_dev,
+                    .latest_parent_inode = snap.parent_inode,
+                });
             } else {
                 const file = &files.items[entry.value_ptr.*];
+                if (snap.created_new) file.conflict = true;
                 if (snap.prev_sha256 == null or !std.mem.eql(u8, &file.latest, &snap.prev_sha256.?)) file.conflict = true;
+                if (file.latest_dev) |ld| {
+                    if (snap.prev_dev == null or snap.prev_dev.? != ld) file.conflict = true;
+                } else if (snap.prev_dev != null) {
+                    file.conflict = true;
+                }
+                if (file.latest_inode) |li| {
+                    if (snap.prev_inode == null or snap.prev_inode.? != li) file.conflict = true;
+                } else if (snap.prev_inode != null) {
+                    file.conflict = true;
+                }
+                if (file.latest_parent_dev) |lpd| {
+                    if (snap.parent_dev == null or snap.parent_dev.? != lpd) file.conflict = true;
+                } else if (snap.parent_dev != null) {
+                    file.conflict = true;
+                }
+                if (file.latest_parent_inode) |lpi| {
+                    if (snap.parent_inode == null or snap.parent_inode.? != lpi) file.conflict = true;
+                } else if (snap.parent_inode != null) {
+                    file.conflict = true;
+                }
                 file.latest = snap.written_sha256;
+                file.latest_dev = snap.written_dev;
+                file.latest_inode = snap.written_inode;
+                file.latest_parent_dev = snap.parent_dev;
+                file.latest_parent_inode = snap.parent_inode;
             }
         }
         for (files.items) |*file| {
-            const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), file.first.path) catch |err| switch (err) {
+            const current = readRestoreDirTargetChecked(
+                self.io,
+                alloc,
+                self.toolBaseCwd(),
+                file.first.path,
+                file.latest_parent_dev,
+                file.latest_parent_inode,
+                file.latest_dev,
+                file.latest_inode,
+            ) catch |err| switch (err) {
                 error.SnapshotFileTooLarge, error.OutOfMemory => return err,
                 else => {
                     file.conflict = true;
@@ -1933,6 +1999,7 @@ pub const Session = struct {
     }
 
     fn originalBytes(self: *Session, alloc: std.mem.Allocator, snap: tools.EditSnapshotRef) ![]u8 {
+        if (snap.created_new) return alloc.dupe(u8, "");
         const bytes = try activeBlobs(self).readImmutable(self.io, alloc, snap.prev_blob_id orelse return error.BlobDigestMismatch);
         errdefer alloc.free(bytes);
         if (!matchesDigest(bytes, snap.prev_sha256 orelse return error.BlobDigestMismatch)) return error.BlobDigestMismatch;
@@ -1953,7 +2020,16 @@ pub const Session = struct {
         };
         const original = try self.originalBytes(alloc, selected.first);
         defer alloc.free(original);
-        const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), selected.first.path) catch |err| switch (err) {
+        const current = readRestoreDirTargetChecked(
+            self.io,
+            alloc,
+            self.toolBaseCwd(),
+            selected.first.path,
+            selected.latest_parent_dev,
+            selected.latest_parent_inode,
+            selected.latest_dev,
+            selected.latest_inode,
+        ) catch |err| switch (err) {
             error.SnapshotFileTooLarge, error.OutOfMemory => return err,
             else => null,
         };
@@ -1965,7 +2041,7 @@ pub const Session = struct {
         while (true) : (line += 1) {
             const a = src.next();
             const b = dst.next();
-            if (a != null and b != null and std.mem.eql(u8, a.?, b.?)) continue;
+            if (!selected.first.created_new and a != null and b != null and std.mem.eql(u8, a.?, b.?)) continue;
             var w: std.Io.Writer.Allocating = .init(alloc);
             errdefer w.deinit();
             try w.writer.print("{{\"preview_turn\":{d},\"file_count\":{d},\"conflict\":{},\"line\":{d},\"path\":", .{
@@ -1975,7 +2051,7 @@ pub const Session = struct {
             try w.writer.writeAll(",\"before\":");
             try writePreviewString(&w.writer, if (current == null) "(missing or unreadable)" else a orelse "");
             try w.writer.writeAll(",\"after\":");
-            try writePreviewString(&w.writer, b orelse "");
+            try writePreviewString(&w.writer, if (selected.first.created_new) "(delete created file)" else (b orelse ""));
             try w.writer.writeByte('}');
             return w.toOwnedSlice();
         }
@@ -2008,18 +2084,90 @@ pub const Session = struct {
             for (self.jobs.edit_snapshots.items[target_snap_idx..]) |snap| {
                 l0.free(try self.originalBytes(l0, snap));
             }
+            var first_dir_sync_err: ?anyerror = null;
             for (files) |file| {
-                const orig_bytes = try self.originalBytes(l0, file.first);
-                defer l0.free(orig_bytes);
-                try writeFileAtomicSync(self.io, l0, self.toolBaseCwd(), file.first.path, orig_bytes, file.latest);
-                const snap_key = try resolveSessionPath(self.toolBaseCwd(), l0, file.first.path);
+                const snap_key = try tools.canonicalizeNonSymlinkTargetAlloc(self.io, l0, self.toolBaseCwd(), file.first.path);
                 defer l0.free(snap_key);
-                try self.jobs.recordFileState(snap_key, .{
-                    .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
-                    .size = orig_bytes.len,
-                    .sha256 = file.first.prev_sha256.?,
-                });
+                if (file.first.created_new) {
+                    const sync_err = try deleteCreatedFileCheckedSync(
+                        self.io,
+                        l0,
+                        self.toolBaseCwd(),
+                        file.first.path,
+                        file.latest,
+                        file.latest_parent_dev,
+                        file.latest_parent_inode,
+                        file.latest_dev,
+                        file.latest_inode,
+                    );
+                    self.jobs.removeFileState(snap_key);
+                    if (first_dir_sync_err == null) first_dir_sync_err = sync_err;
+                } else {
+                    const orig_bytes = try self.originalBytes(l0, file.first);
+                    defer l0.free(orig_bytes);
+                    const write_res = try writeFileAtomicCheckedSync(
+                        self.io,
+                        l0,
+                        self.toolBaseCwd(),
+                        file.first.path,
+                        orig_bytes,
+                        file.latest,
+                        file.latest_parent_dev,
+                        file.latest_parent_inode,
+                        file.latest_dev,
+                        file.latest_inode,
+                    );
+                    const restored_id = write_res.id;
+                    try self.jobs.recordFileState(snap_key, .{
+                        .dev = if (restored_id) |rid| rid.dev else 0,
+                        .inode = if (restored_id) |rid| rid.ino else 0,
+                        .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
+                        .size = orig_bytes.len,
+                        .sha256 = file.first.prev_sha256.?,
+                    });
+                    // N4: atomic.replace creates a fresh inode; refresh the latest retained snapshot for this file ONLY when its digest matches pre-image.
+                    if (restored_id) |rid| {
+                        var j: usize = target_snap_idx;
+                        while (j > 0) {
+                            j -= 1;
+                            const ret_snap = &self.jobs.edit_snapshots.items[j];
+                            const resolved_ret = try resolveSessionPath(self.toolBaseCwd(), l0, ret_snap.path);
+                            defer l0.free(resolved_ret);
+                            var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+                            const rparent = std.fs.path.dirname(resolved_ret) orelse ".";
+                            const rn = std.Io.Dir.cwd().realPathFile(self.io, rparent, &rbuf) catch 0;
+                            const ret_key = if (rn == 0)
+                                resolved_ret
+                            else
+                                try std.fs.path.join(l0, &.{ rbuf[0..rn], std.fs.path.basename(resolved_ret) });
+                            defer if (rn != 0) l0.free(ret_key);
+                            if (std.mem.eql(u8, ret_key, snap_key)) {
+                                const chain_matches = if (file.first.prev_sha256) |psha|
+                                    std.mem.eql(u8, &ret_snap.written_sha256, &psha) and
+                                        optEqU64(ret_snap.written_dev, file.first.prev_dev) and
+                                        optEqU64(ret_snap.written_inode, file.first.prev_inode) and
+                                        optEqU64(ret_snap.parent_dev, file.first.parent_dev) and
+                                        optEqU64(ret_snap.parent_inode, file.first.parent_inode)
+                                else
+                                    false;
+                                if (chain_matches) {
+                                    ret_snap.written_dev = rid.dev;
+                                    ret_snap.written_inode = rid.ino;
+                                    ret_snap.parent_dev = file.first.parent_dev;
+                                    ret_snap.parent_inode = file.first.parent_inode;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (first_dir_sync_err == null) first_dir_sync_err = write_res.dir_sync_err;
+                }
                 restored_count += 1;
+            }
+            if (first_dir_sync_err) |serr| {
+                self.discardSnapshotsAfter(target_snap_idx);
+                for (self.turn_checkpoints.items) |*cp| cp.edit_snapshot_idx = @min(cp.edit_snapshot_idx, target_snap_idx);
+                return serr;
             }
         }
         if (files_only) {
@@ -2331,7 +2479,7 @@ pub const Session = struct {
         const l0 = self.allocs.l0;
 
         // 1. 严格拦截截断、错误终态或越权 tool_call：原子回滚，不写 WAL、不动旧 SegmentStore
-        if (finish == .length or finish == .content_filter or finish == .err) {
+        if (finish == .length or finish == .content_filter or finish == .err or finish == .unknown) {
             return error.CompactionTruncated;
         }
         if (emitted_tool_calls > 0) {
@@ -4639,6 +4787,15 @@ pub const Session = struct {
         }
         if (is_mcp_key) {
             _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
+            self.mcp_restart_required = self.ext.config.mcp_enabled and
+                self.reg.frozen and
+                !self.reg.minimal and
+                self.reg.profile != .minimal and
+                !self.reg.contains("mcp_search");
+            if (self.mcp_mutex.tryLock()) {
+                defer self.mcp_mutex.unlock(self.io);
+                updateMcpStatusSnapshotLocked(self, self.ext.config.mcp_enabled);
+            }
         }
         if (invalidate_prov_cache) {
             invalidateModelRefreshCacheLocked(self, self.ext.config.active_provider);
@@ -4971,6 +5128,61 @@ pub const Session = struct {
         return if (self.mcp) |m| m.liveServerCount() else 0;
     }
 
+    /// borrowed_in_cb path. owned_transfer JSON. Reuse @ reference filters and
+    /// open each component relative to the already checked directory descriptor.
+    pub fn workspacePreview(self: *Session, alloc: std.mem.Allocator, path: []const u8, tree: bool) ![]u8 {
+        if (path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null or
+            (path.len != 0 and !isSafeWorkspaceRelPath(path))) return error.InvalidReference;
+        const root = self.effectiveCwd();
+        if (!tree) {
+            const result = try readWorkspaceTextFileForAtRef(self, alloc, root, path, 256 * 1024) orelse return error.InvalidReference;
+            defer alloc.free(result.data);
+            return std.json.Stringify.valueAlloc(alloc, .{ .path = path, .text = result.data, .truncated = result.truncated }, .{});
+        }
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var filter = ReferenceFilter.init(self, a);
+        var dir = try std.Io.Dir.cwd().openDir(self.io, root, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(self.io);
+        var rules = try filter.extend(null, dir, 0);
+        var prefix: []const u8 = "";
+        var segments = std.mem.tokenizeScalar(u8, path, '/');
+        while (segments.next()) |name| {
+            if (std.mem.eql(u8, name, ".")) return error.InvalidReference;
+            const rel = try a.print("{s}{s}", .{ prefix, name });
+            if (filter.excluded(rules, rel, true)) return error.ReferenceExcluded;
+            const next = try dir.openDir(self.io, name, .{ .iterate = true, .follow_symlinks = false });
+            dir.close(self.io);
+            dir = next;
+            rules = try filter.extend(rules, dir, rel.len);
+            prefix = try a.print("{s}/", .{rel});
+        }
+        const Entry = struct { name: []const u8, directory: bool };
+        var entries: std.ArrayList(Entry) = .empty;
+        var it = dir.iterate();
+        var more = false;
+        while (try it.next(self.io)) |e| {
+            if (e.kind != .file and e.kind != .directory) continue;
+            if (!std.unicode.utf8ValidateSlice(e.name)) continue;
+            const rel = try alloc.print("{s}{s}", .{ prefix, e.name });
+            defer alloc.free(rel);
+            if (filter.excluded(rules, rel, e.kind == .directory)) continue;
+            if (entries.items.len >= 4096) {
+                more = true;
+                break;
+            }
+            try entries.append(a, .{ .name = try a.dupe(u8, e.name), .directory = e.kind == .directory });
+        }
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn lt(_: void, lhs: Entry, rhs: Entry) bool {
+                if (lhs.directory != rhs.directory) return lhs.directory;
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lt);
+        return std.json.Stringify.valueAlloc(alloc, .{ .entries = entries.items, .truncated = more }, .{});
+    }
+
     pub const workspace_scan_default_limit: usize = 128;
     pub const workspace_scan_max_limit: usize = 512;
     pub const workspace_scan_max_depth: usize = 5;
@@ -5258,6 +5470,73 @@ pub const Session = struct {
         return false;
     }
 
+    // Reserve room in a 16 MiB frame for history, live events and interactions.
+    // Check before committing an enqueue/edit so every accepted item remains visible.
+    fn queueItemBytes(self: *Session, op: []const u8, text: []const u8, replacing: ?u64) !usize {
+        var size: usize = 96; // object keys, separators, mode and decimal ID
+        for (op) |ch| size += encodedJsonByteLen(ch);
+        for (text) |ch| size += encodedJsonByteLen(ch);
+        var total = size;
+        inline for (.{ self.steer_queue.items, self.follow_up_queue.items }) |queue| {
+            for (queue) |item| {
+                if (!item.is_envelope and item.enqueue_epoch != replacing) total += item.wire_bytes;
+            }
+        }
+        if (total > 4 * 1024 * 1024) return error.QueueFull;
+        return size;
+    }
+
+    /// owned_transfer. The same mutex serializes dequeue and edit/remove.
+    pub fn queueJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"items\":[");
+        var first = true;
+        inline for (.{ "steer_queue", "follow_up_queue" }, .{ "steer", "follow_up" }) |field, mode| {
+            for (@field(self, field).items) |item| {
+                if (item.is_envelope) continue;
+                if (!first) try w.writer.writeByte(',');
+                first = false;
+                try w.writer.print("{{\"mode\":\"{s}\",\"id\":{d},\"client_op_id\":", .{ mode, item.enqueue_epoch });
+                try std.json.Stringify.encodeJsonString(item.client_op_id, .{}, &w.writer);
+                try w.writer.writeAll(",\"text\":");
+                try std.json.Stringify.encodeJsonString(item.text, .{}, &w.writer);
+                try w.writer.writeByte('}');
+            }
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
+    /// copied_by_callee. null removes a queued user message. Agent envelopes are immutable.
+    pub fn editQueue(self: *Session, id: u64, text: ?[]const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const alloc = self.allocs.l0;
+        inline for (.{ "steer_queue", "follow_up_queue" }) |field| {
+            const queue = &@field(self, field);
+            for (queue.items, 0..) |*item, idx| {
+                if (item.is_envelope or item.enqueue_epoch != id) continue;
+                if (text) |replacement| {
+                    const size = try self.queueItemBytes(item.client_op_id, replacement, id);
+                    const copy = try alloc.dupe(u8, replacement);
+                    item.wire_bytes = size;
+                    alloc.free(item.text);
+                    item.text = copy;
+                } else {
+                    const old = queue.orderedRemove(idx);
+                    alloc.free(old.text);
+                    alloc.free(old.client_op_id);
+                    if (old.sender_id.len > 0) alloc.free(old.sender_id);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;
@@ -5272,15 +5551,18 @@ pub const Session = struct {
 
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
+                const size = try self.queueItemBytes(op_copy, txt_copy, null);
                 switch (ij.mode) {
                     .follow_up => try self.follow_up_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .wire_bytes = size,
                         .enqueue_epoch = ep,
                     }),
                     .steer => try self.steer_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .wire_bytes = size,
                         .enqueue_epoch = ep,
                     }),
                 }
@@ -5418,9 +5700,28 @@ pub const Session = struct {
 
     /// stop is borrowed_in_cb. Hold the queue lock across shutdown notification
     /// so a consumer cannot miss it between checking the predicate and waiting.
+    // The caller holds mutex or owns the stopped session exclusively.
+    fn discardQueuedCommands(self: *Session) void {
+        const alloc = self.allocs.l0;
+        for (self.commands.items) |cmd| freeOwnedCommand(alloc, cmd);
+        self.commands.clearRetainingCapacity();
+        inline for (.{ &self.follow_up_queue, &self.steer_queue }) |queue| {
+            for (queue.items) |item| {
+                alloc.free(item.client_op_id);
+                alloc.free(item.text);
+                if (item.sender_id.len > 0) alloc.free(item.sender_id);
+            }
+            queue.clearRetainingCapacity();
+        }
+    }
+
+    /// borrowed_in_cb stop. The RPC transport is no longer available to
+    /// answer prompts. Unlike an orderly local close, never start queued work.
     pub fn stopEventPump(self: *Session, stop: *std.atomic.Value(bool)) void {
+        defer self.cancel_scope.cancel(self.io);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.discardQueuedCommands();
         stop.store(true, .release);
         self.event_cond.broadcast(self.io);
         self.tree_event_cond.broadcast(self.io);
@@ -5432,6 +5733,11 @@ pub const Session = struct {
         if (ev.parent_session_id.len > 0) l0.free(ev.parent_session_id);
         if (ev.role.len > 0) l0.free(ev.role);
         switch (ev.payload) {
+            .turn_started => |st| {
+                l0.free(st.client_op_id);
+                l0.free(st.prompt);
+            },
+            .question_resolved => |qr| l0.free(qr.question_id),
             .text_delta => |s| l0.free(s),
             .reasoning_delta => |s| l0.free(s),
             .tool_start => |ts| {
@@ -5582,6 +5888,8 @@ pub const Session = struct {
         self.interact_mutex.lockUncancelable(self.io);
         defer self.interact_mutex.unlock(self.io);
         if (self.pending_approval_id != null and self.pending_approval_decision == null) {
+            // Release both the session waiter and the subscriber's pending state.
+            emitEvent(self, .{ .approval_resolved = .{ .approval_id = self.pending_approval_id.?, .decision = .denied } }) catch {};
             self.pending_approval_decision = .denied;
         }
         if (self.pending_question_id.len > 0 and self.pending_question_answer == null) {
@@ -5629,7 +5937,7 @@ pub const Session = struct {
         if (self.pending_question_id.len == 0 or !std.mem.eql(u8, self.pending_question_id, question_id)) {
             return false;
         }
-        if (self.pending_question_answer) |old| l0.free(old);
+        if (self.pending_question_answer != null) return false;
         self.pending_question_answer = try l0.dupe(u8, answer);
         self.interact_cond.broadcast(self.io);
         return true;
@@ -5806,6 +6114,37 @@ pub const Session = struct {
         commitStagedWalHydration(self, &pre_pub.staged, true);
         commitStagedTreeChildren(self, &pre_pub.tree_children);
         traceEmitSessionWal(self);
+    }
+
+    /// owned_transfer. Clone a verified idle root with independent locking.
+    /// Only immutable blobs can be shared between the two logs.
+    pub fn forkWal(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+        try self.requireIdleForSwitch();
+        if (self.active_wal_path.len == 0 or self.history.items.len == 0 or self.last_turn_unclosed or self.unknown_calls.items.len != 0) return error.UnfinishedOrEmptySession;
+        const directory = std.fs.path.dirname(self.active_wal_path) orelse return error.InvalidWorkspaceRoot;
+        if (!std.mem.eql(u8, directory, self.sessions_dir_owned)) return error.InvalidWorkspaceRoot;
+
+        var verified = try store.WalReader.init(self.active_wal_path).replayVerified(self.io, alloc, .{ .repair_torn_tail = false });
+        defer verified.deinit(alloc);
+        if (verified.health != .healthy or verified.unknown_meta.len != 0) return error.WalCorrupt;
+        for (verified.records) |rec| switch (rec.kind) {
+            .subagent_spawned, .subagent_report, .session_meta => return error.CannotForkSessionTree,
+            else => {},
+        };
+        const path = try store.formatNewSessionWalPath(self.io, alloc, directory, self.next_session_seq);
+        defer alloc.free(path);
+        self.next_session_seq += 1;
+        var out = try tryAcquireExclusiveNewWal(self.io, alloc, path) orelse return error.PathAlreadyExists;
+        defer alloc.free(out.path);
+        defer out.flock.release();
+        defer out.wal.deinit(self.io);
+        errdefer std.Io.Dir.cwd().deleteFile(self.io, out.path) catch {};
+        const id = try alloc.dupe(u8, std.fs.path.stem(path));
+        errdefer alloc.free(id);
+        _ = try out.wal.appendBatchFsync(self.io, alloc, verified.records);
+        return id;
     }
 
     pub fn startNewSessionWal(self: *Session) !void {
@@ -6070,6 +6409,11 @@ pub const Session = struct {
             self.mcp = staged_mcp;
             staged_mcp = null;
             setMcpLoadErrorLocked(self, staged_mcp_err);
+            self.mcp_restart_required = next_mcp_enabled and
+                self.reg.frozen and
+                !self.reg.minimal and
+                self.reg.profile != .minimal and
+                !self.reg.contains("mcp_search");
             updateMcpStatusSnapshotLocked(self, next_mcp_enabled);
         } else {
             self.mcp_mutex.lockUncancelable(self.io);
@@ -6188,6 +6532,22 @@ pub const Session = struct {
     ) ![]u8 {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        return self.readTranscriptPageJson(alloc, expected_session_id, expected_branch_gen, before_index_opt, limit_turns_opt);
+    }
+
+    /// expected_session_id is borrowed_in_cb. Returns owned_transfer JSON.
+    pub fn readTranscriptPageJson(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        expected_session_id: ?[]const u8,
+        expected_branch_gen: ?u32,
+        before_index_opt: ?usize,
+        limit_turns_opt: ?usize,
+    ) ![]u8 {
+        // Like child inspection, take a bounded copy under the history lock.
+        // state_op_mutex is held across model I/O and approval waits.
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
 
         const stem = self.sessionStem();
         if (expected_session_id) |exp_sid| {
@@ -6222,6 +6582,34 @@ pub const Session = struct {
         );
         try writeTranscriptPaginationFieldsJson(stem, self.branch_generation, page_meta, &w.writer);
         try w.writer.writeByte('}');
+        return w.toOwnedSlice();
+    }
+
+    /// owned_transfer. Only include completed turns when the caller replays the live turn separately.
+    pub fn snapshotHistory(self: *Session, alloc: std.mem.Allocator, live_turn: u64, published_seq: u64) ![]u8 {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        var end = self.history.items.len;
+        if (live_turn != 0) {
+            while (end > 0 and self.history.items[end - 1].turn_id >= live_turn) end -= 1;
+        }
+        // The agent can append history before the event pump has published
+        // turn_started. Do not show that prompt twice when the pump catches up.
+        var i = end;
+        while (i > 0) {
+            i -= 1;
+            const seq = self.history.items[i].turn_started_seq;
+            if (seq == 0) continue;
+            if (seq <= published_seq) break;
+            end = i;
+        }
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("\"session_id\":");
+        try std.json.Stringify.encodeJsonString(self.sessionStem(), .{}, &w.writer);
+        try w.writer.print(",\"branch_generation\":{d},\"messages\":", .{self.branch_generation});
+        const meta = try writeTranscriptWindowJson(self.history.items[0..end], end, default_transcript_page_turns, max_export_transcript_bytes, &w.writer);
+        try writeTranscriptPaginationFieldsJson(self.sessionStem(), self.branch_generation, meta, &w.writer);
         return w.toOwnedSlice();
     }
 
@@ -7038,10 +7426,20 @@ fn stageWalHydrationFromRecordsWithBlobs(
                 const sum_d: []u8 = if (args_sum.len > 0) try l0.dupe(u8, args_sum) else &.{};
                 errdefer if (sum_d.len > 0) l0.free(sum_d);
 
+                const display: []u8 = if (obj.get("display")) |val| blk: {
+                    if (val != .object) break :blk &.{};
+                    const encoded = try std.json.Stringify.valueAlloc(l0, val, .{});
+                    if (encoded.len <= max_history_display) break :blk encoded;
+                    l0.free(encoded);
+                    break :blk &.{};
+                } else &.{};
+                errdefer l0.free(display);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
                     .step_idx = rec.step_idx,
                     .kind = .tool_result,
+                    .display_json = display,
+                    .duration_ms = if (obj.get("duration_ms")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else null else null,
                     .role = role_d,
                     .content = content_d,
                     .tool_call_id = cid_d,
@@ -7395,7 +7793,7 @@ fn countRestorableSnapshotsAfter(snaps: []const tools.EditSnapshotRef, start_idx
     if (start_idx >= snaps.len) return 0;
     var count: usize = 0;
     for (snaps[start_idx..]) |snap| {
-        if (snap.prev_blob_id != null) count += 1;
+        if (snap.prev_blob_id != null or snap.created_new) count += 1;
     }
     return count;
 }
@@ -7473,7 +7871,10 @@ fn writeTranscriptEntryJson(
         try std.json.Stringify.encodeJsonString(args_summary, .{}, writer);
     }
     if (e.kind == .tool_result) {
-        try writer.print(",\"is_error\":{}", .{e.tool_is_error});
+        try writer.print(",\"is_error\":{},\"call_id\":", .{e.tool_is_error});
+        try std.json.Stringify.encodeJsonString(e.tool_call_id, .{}, writer);
+        if (e.duration_ms) |ms| try writer.print(",\"duration_ms\":{d}", .{ms});
+        if (e.display_json.len > 0) try writer.print(",\"display\":{s}", .{e.display_json});
     }
     try writer.writeAll(",\"content\":\"");
     try std.json.Stringify.encodeJsonStringChars(content_prefix, .{}, writer);
@@ -7759,18 +8160,100 @@ fn writeTranscriptMessagesJsonWithBudget(
     try writer.writeByte(']');
 }
 
-const L0_A_PREAMBLE_AND_RULES: []const u8 =
+const L0_A_PREAMBLE: []const u8 =
     \\You are zbit, a fast, precise software engineering agent operating inside a local workspace.
-    \\
-    \\<rules>
-    \\- Inspect before acting: read relevant files with `read` / `grep` / `find` before proposing or making edits. Issue independent read-only lookups in parallel.
-    \\- Respect edit invariants: you MUST `read` an existing file in this session before modifying it with `edit` or `write`. If you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy—never blindly retry the exact rejected call.
-    \\- Non-hanging shell & job discipline: prefer `read` / `grep` / `find` over shelling out (`cat`/`rg`/`find`). Use `bash` only for builds, tests, git, or runtime checks; never run interactive pagers (`less`/`vim`), unbounded blind loops, or self-matching `pgrep -f` / `pkill -f`. Pass `background=true` or use `job` for long processes.
-    \\- Verification honesty: never claim tests, builds, linters, or checks passed unless you ran them after your final edit and observed the complete output. State exact file paths, symbol names, command scopes, and any failures or skipped checks.
-    \\- Minimal, exact changes: prefer targeted `edit` replacements over whole-file `write`. Preserve existing comments, style, and trailing line endings; do not leave unused code or unrequested refactors.
-    \\- Format & clarification discipline: be concise. When the user requests a specific output format (e.g., raw JSON), emit it verbatim without extra commentary or markdown fences. For genuinely ambiguous high-impact choices, ask briefly or use `question`.
-    \\</rules>
 ;
+
+fn writeDynamicL0Rules(
+    writer: *std.Io.Writer,
+    reg: *const tools.Registry,
+    ext: *const ext_mod.ExtManager,
+) !void {
+    const has_read = reg.contains("read");
+    const has_grep = reg.contains("grep");
+    const has_find = reg.contains("find");
+    const has_edit = reg.contains("edit");
+    const has_write = reg.contains("write");
+    const has_bash = reg.contains("bash");
+    const has_job = reg.contains("job");
+    const has_task = reg.contains("task");
+    const has_ask = reg.contains("ask_user_question");
+
+    try writer.writeAll("\n\n<rules>\n");
+    if (has_read or has_grep or has_find) {
+        try writer.writeAll("- Inspect before acting: read relevant files before proposing or making edits. Issue independent read-only lookups in parallel.\n");
+    } else if (has_bash) {
+        try writer.writeAll("- Inspect before acting: use `bash` to inspect relevant files, list directories, and search code before proposing or making edits.\n");
+    }
+
+    if (has_read) {
+        try writer.writeAll("- Prefer `read` over `bash` (`cat`/`head`/`sed`/`ls`): `read` handles files (up to 2000 lines or 50KB per call; use `offset`/`limit` for larger files) and directory listings directly.\n");
+    }
+    if (has_grep and has_find) {
+        try writer.writeAll("- Prefer `grep` and `find` over `bash` (`grep`/`rg`/`find`): `grep` searches a single file or directory (regex or literal); `find` matches glob patterns such as `**/*.ext` or `*.ext`.\n");
+    } else if (has_grep) {
+        try writer.writeAll("- Prefer `grep` over `bash` (`grep`/`rg`): `grep` searches a single file or directory (regex or literal).\n");
+    } else if (has_find) {
+        try writer.writeAll("- Prefer `find` over `bash` `find`: `find` matches glob patterns such as `**/*.ext` or `*.ext`.\n");
+    }
+
+    if (has_edit and has_write) {
+        try writer.writeAll("- Minimal, exact changes: prefer targeted `edit` replacements over whole-file `write`. You MUST `read` an existing file in this session before modifying it with `edit` or overwriting with `write`, and batch multiple changes to one file in a single `edit(path, edits=[...])` call. Preserve existing comments, style, and trailing line endings; if you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy—never blindly retry.\n");
+    } else if (has_edit) {
+        try writer.writeAll("- Minimal, exact changes: you MUST `read` a file before calling `edit`, and batch multiple changes to one file in a single `edit(path, edits=[...])` call. Preserve existing comments, style, and trailing line endings; if you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy—never blindly retry.\n");
+    } else if (has_write) {
+        try writer.writeAll("- Minimal, exact changes: you MUST `read` an existing file before overwriting it with `write` (creating a new file requires no prior `read`). Preserve existing comments, style, and trailing line endings; if you receive `[STALE_FILE]` or `[TOOL_DENIED]`, re-read or change strategy rather than blindly retrying.\n");
+    }
+
+    if (has_bash) {
+        if (has_read or has_grep or has_find) {
+            try writer.writeAll("- Shell discipline: use `bash` for builds, tests, git, or runtime checks—not for reading/listing/searching files; never run interactive pagers (`less`/`vim`), unbounded blind loops, or self-matching `pgrep -f` / `pkill -f`.");
+        } else {
+            try writer.writeAll("- Shell discipline: never run interactive pagers (`less`/`vim`), unbounded blind loops, or self-matching `pgrep -f` / `pkill -f`.");
+        }
+        if (has_job) {
+            try writer.writeAll(" Pass `background=true` or use `job` for long-running processes.");
+        }
+        try writer.writeByte('\n');
+    }
+
+    if (has_task) {
+        try writer.writeAll("- Subagent delegation: use `task` only for focused sub-tasks (broad exploration, independent parallel research, or isolated role work) rather than trivial single-file reads. Available roles: ");
+        if (ext.agent_defs.items.len == 0) {
+            try writer.writeAll("explore (read-only)");
+        } else {
+            var saw_explore = false;
+            var wrote_any = false;
+            for (ext.agent_defs.items) |ad| {
+                if (wrote_any) try writer.writeAll(", ");
+                wrote_any = true;
+                if (std.mem.eql(u8, ad.name, "explore")) {
+                    saw_explore = true;
+                    if (ad.builtin) {
+                        try writer.writeAll("explore (read-only)");
+                    } else {
+                        try writer.writeAll(ad.name);
+                    }
+                } else {
+                    try writer.writeAll(ad.name);
+                }
+            }
+            if (!saw_explore) {
+                if (wrote_any) try writer.writeAll(", ");
+                try writer.writeAll("explore (read-only)");
+            }
+        }
+        try writer.writeAll(".\n");
+    }
+
+    try writer.writeAll("- Verification honesty: never claim tests, builds, linters, or checks passed unless you ran them after your final edit and observed the complete output. State exact file paths, symbol names, command scopes, and any failures or skipped checks.\n");
+    if (has_ask) {
+        try writer.writeAll("- Format & clarification discipline: be concise. When the user requests a specific output format (e.g., raw JSON), emit it verbatim without extra commentary or markdown fences. For genuinely ambiguous high-impact choices, ask briefly or use `ask_user_question`.\n");
+    } else {
+        try writer.writeAll("- Format & clarification discipline: be concise. When the user requests a specific output format (e.g., raw JSON), emit it verbatim without extra commentary or markdown fences. State assumptions or ask briefly in your response when blocked by genuinely ambiguous high-impact choices.\n");
+    }
+    try writer.writeAll("</rules>");
+}
 
 fn initPoolRuntime(l0: std.mem.Allocator, io: std.Io) !llm.ConnPoolAlias {
     return llm.initConnPool(l0, io);
@@ -7793,6 +8276,7 @@ const OwnedCommand = union(enum) {
 const OwnedFollowUp = struct {
     client_op_id: []u8,
     text: []u8,
+    wire_bytes: usize = 0,
     enqueue_epoch: u64 = 0,
     is_envelope: bool = false,
     sender_id: []u8 = &.{},
@@ -7802,6 +8286,7 @@ const OwnedFollowUp = struct {
 const OwnedSteer = struct {
     client_op_id: []u8,
     text: []u8,
+    wire_bytes: usize = 0,
     enqueue_epoch: u64 = 0,
     is_envelope: bool = false,
     sender_id: []u8 = &.{},
@@ -7915,6 +8400,7 @@ const ImageSet = struct {
 
 const HistoryEntry = struct {
     images: ImageSet = .{},
+    turn_started_seq: u64 = 0, // process-local snapshot boundary, never persisted
     turn_id: u64,
     step_idx: u32,
     kind: HistoryEntryKind,
@@ -7923,6 +8409,8 @@ const HistoryEntry = struct {
     tool_call_id: []u8 = &.{},
     tool_name: []u8 = &.{},
     tool_args_summary: []u8 = &.{},
+    display_json: []u8 = &.{},
+    duration_ms: ?u64 = null,
     tool_calls_json: []u8 = &.{},
     tool_is_error: bool = false,
     blob_id: ?u64 = null,
@@ -7957,6 +8445,7 @@ fn freeHistoryEntry(l0: std.mem.Allocator, e: *HistoryEntry) void {
     if (e.tool_call_id.len > 0) l0.free(e.tool_call_id);
     if (e.tool_name.len > 0) l0.free(e.tool_name);
     if (e.tool_args_summary.len > 0) l0.free(e.tool_args_summary);
+    if (e.display_json.len > 0) l0.free(e.display_json);
     if (e.tool_calls_json.len > 0) l0.free(e.tool_calls_json);
 }
 
@@ -7969,6 +8458,8 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     errdefer if (call_id.len > 0) l0.free(call_id);
     const tname = if (src.tool_name.len > 0) try l0.dupe(u8, src.tool_name) else @as([]u8, &.{});
     errdefer if (tname.len > 0) l0.free(tname);
+    const display = try l0.dupe(u8, src.display_json);
+    errdefer l0.free(display);
     const args_sum = if (src.tool_args_summary.len > 0) try l0.dupe(u8, src.tool_args_summary) else @as([]u8, &.{});
     errdefer if (args_sum.len > 0) l0.free(args_sum);
     const tc_json = if (src.tool_calls_json.len > 0) try l0.dupe(u8, src.tool_calls_json) else @as([]u8, &.{});
@@ -7976,6 +8467,7 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     return .{
         .images = src.images,
         .turn_id = src.turn_id,
+        .turn_started_seq = src.turn_started_seq,
         .step_idx = src.step_idx,
         .kind = src.kind,
         .role = role,
@@ -7984,6 +8476,8 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
         .tool_name = tname,
         .tool_args_summary = args_sum,
         .tool_calls_json = tc_json,
+        .display_json = display,
+        .duration_ms = src.duration_ms,
         .tool_is_error = src.tool_is_error,
         .blob_id = src.blob_id,
         .pruned = src.pruned,
@@ -8019,10 +8513,11 @@ const MCP_CALL_TOOL_DEF: tools.ExternalToolDef = .{
     },
 };
 
-fn registerFrozenMcpMetaTools(reg: *tools.Registry) !struct { search_id: ?u32, call_id: ?u32 } {
+fn registerFrozenMcpMetaTools(reg: *tools.Registry, mcp_enabled: bool) !struct { search_id: ?u32, call_id: ?u32 } {
     var search_id: ?u32 = null;
     var call_id: ?u32 = null;
-    if (reg.minimal) return .{ .search_id = null, .call_id = null };
+    if (reg.minimal or reg.profile == .minimal) return .{ .search_id = null, .call_id = null };
+    if (reg.profile == .core and !mcp_enabled) return .{ .search_id = null, .call_id = null };
 
     if (!reg.frozen and !reg.filtered) {
         if (reg.findDef("mcp_search")) |d| {
@@ -8182,7 +8677,7 @@ fn createInternalWithPreopenedWal(
     const s = try l0.create(Session);
     errdefer l0.destroy(s);
 
-    const mcp_ids = try registerFrozenMcpMetaTools(reg);
+    const mcp_ids = try registerFrozenMcpMetaTools(reg, ext.config.mcp_enabled);
     const eff_sub_tier: SubagentToolTier = blk: {
         const depth: u16 = if (cfg.lineage) |lin| lin.depth else 0;
         const max_depth: u16 = @min(cfg.max_child_depth, hard_cap_child_depth);
@@ -8516,7 +9011,8 @@ fn buildFrozenSystemPromptWithStaged(
     errdefer w.deinit();
 
     // ── L0-A: 跨会话共享核（<preamble> + <rules> + 字典序 <tools> + 角色指令）──
-    try w.writer.writeAll(L0_A_PREAMBLE_AND_RULES);
+    try w.writer.writeAll(L0_A_PREAMBLE);
+    try writeDynamicL0Rules(&w.writer, reg, ext);
 
     if (cfg.role_system_prompt) |rsp| {
         const trimmed_role = std.mem.trim(u8, rsp, " \t\r\n");
@@ -8635,7 +9131,7 @@ fn buildFrozenSystemPromptWithStaged(
 
 fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     switch (cmd) {
-        .send_turn => |st| executeTurnSafe(self, st.prompt, st.enqueue_epoch),
+        .send_turn => |st| executeTurnSafeWithInput(self, st.prompt, st.enqueue_epoch, .{ .message_id = st.client_op_id }),
         .rewind => |rw| _ = try self.rewindToTurnWithFiles(rw.turn_idx, rw.restore_files),
         .compact => |cp| _ = self.compactSession(cp.focus) catch {},
         .reconcile_unknown => |ru| _ = try self.reconcileUnknownCall(ru.call_id, ru.note),
@@ -8706,6 +9202,12 @@ fn finalizeChildPreLoopStatus(self: *Session, turn_id: u64, status: TurnEndStatu
 
 fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload {
     return switch (payload) {
+        .turn_started => |st| blk: {
+            const op = try l0.dupe(u8, st.client_op_id);
+            errdefer l0.free(op);
+            break :blk .{ .turn_started = .{ .turn_id = st.turn_id, .client_op_id = op, .prompt = try l0.dupe(u8, st.prompt) } };
+        },
+        .question_resolved => |qr| .{ .question_resolved = .{ .question_id = try l0.dupe(u8, qr.question_id), .cancelled = qr.cancelled } },
         .text_delta => |s| .{ .text_delta = try l0.dupe(u8, s) },
         .reasoning_delta => |s| .{ .reasoning_delta = try l0.dupe(u8, s) },
         .tool_start => |ts| blk: {
@@ -9444,42 +9946,8 @@ fn resolveInitialSessionWorkspace(
     return resolveWorkspaceRootAbs(io, alloc, ".");
 }
 
-fn pathHasWorkspacePrefix(norm_target: []const u8, ws_norm: []const u8) bool {
-    if (std.mem.eql(u8, ws_norm, "/")) return true;
-    if (std.mem.eql(u8, norm_target, ws_norm)) return true;
-    if (norm_target.len > ws_norm.len and std.mem.startsWith(u8, norm_target, ws_norm)) {
-        return norm_target[ws_norm.len] == '/';
-    }
-    return false;
-}
-
 fn isPathInsideWorkspace(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, target_raw: []const u8) bool {
-    const trimmed = std.mem.trim(u8, target_raw, " \t\r\n");
-    if (trimmed.len == 0) return true;
-    const ws_norm = resolveWorkspaceRootAbs(io, alloc, cwd_raw) catch return false;
-    defer alloc.free(ws_norm);
-
-    const combined = if (std.fs.path.isAbsolute(trimmed))
-        alloc.dupe(u8, trimmed) catch return false
-    else
-        std.fs.path.join(alloc, &.{ ws_norm, trimmed }) catch return false;
-    defer alloc.free(combined);
-
-    const norm = normalizePathLexical(alloc, combined) catch return false;
-    defer alloc.free(norm);
-    if (!pathHasWorkspacePrefix(norm, ws_norm)) return false;
-
-    // Follow realpath of existing target or nearest existing parent to block symlink escapes.
-    // Fail closed if no ancestor can be resolved.
-    var probe: []const u8 = norm;
-    while (probe.len > 0) {
-        if (std.Io.Dir.cwd().realPathFileAlloc(io, probe, alloc)) |rp| {
-            defer alloc.free(rp);
-            return pathHasWorkspacePrefix(rp, ws_norm);
-        } else |_| {}
-        probe = std.fs.path.dirname(probe) orelse break;
-    }
-    return false;
+    return tools.isPathInsideWorkspace(io, alloc, cwd_raw, target_raw);
 }
 
 const SafetyPolicySnapshot = struct {
@@ -9519,7 +9987,9 @@ fn probeEffectiveSandboxCapability(self: *Session) tools.SandboxCapability {
 fn ensureSessionSandboxDirs(self: *Session) ?tools.SandboxDirs {
     if (self.jobs.sandbox_dirs) |d| return d;
     const l0 = self.allocs.l0;
-    const base_parent: []u8 = if (self.ext.global_dir.len > 0 and self.ext.global_dir[0] == '/')
+    const global_disjoint = self.ext.global_dir.len > 0 and self.ext.global_dir[0] == '/' and
+        !isPathInsideWorkspace(self.io, l0, self.effectiveCwd(), self.ext.global_dir);
+    const base_parent: []u8 = if (global_disjoint)
         std.fs.path.join(l0, &.{ self.ext.global_dir, "sandbox" }) catch return null
     else
         l0.dupe(u8, "/tmp/zbit-sandbox") catch return null;
@@ -9536,6 +10006,10 @@ const BashDecision = struct {
     reason: []const u8 = "",
     reason_owned: bool = false,
     command: []const u8 = "",
+    cwd: []const u8 = "",
+    cwd_canon: []const u8 = "",
+    cwd_dev: ?u64 = null,
+    cwd_inode: ?u64 = null,
     target_scope: tools.SandboxScope,
     target_enforcement: tools.SandboxEnforcement,
     extra_write_roots: []const []const u8 = &.{},
@@ -9546,6 +10020,40 @@ const BashPlan = union(enum) {
     reject: []const u8,
     decision: BashDecision,
 };
+
+fn resolveEffectiveBashCwdMeta(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ws_raw: []const u8,
+    req_cwd_opt: ?[]const u8,
+) !struct { canon: []u8, dev: ?u64, inode: u64 } {
+    const ws_canon = try resolveWorkspaceRootAbs(io, alloc, ws_raw);
+    defer alloc.free(ws_canon);
+    const joined = if (req_cwd_opt) |rc| blk: {
+        if (rc.len == 0 or std.mem.indexOfScalar(u8, rc, 0) != null) return error.InvalidCwd;
+        break :blk if (std.fs.path.isAbsolute(rc)) try alloc.dupe(u8, rc) else try std.fs.path.join(alloc, &.{ ws_canon, rc });
+    } else try alloc.dupe(u8, ws_canon);
+    defer alloc.free(joined);
+    var dir = try std.Io.Dir.openDirAbsolute(io, joined, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try dir.realPath(io, &buf);
+    if (comptime builtin.os.tag != .windows) {
+        const id = try tools.statFdIdentity(dir.handle);
+        if (!id.isDir()) return error.NotDir;
+        return .{
+            .canon = try alloc.dupe(u8, buf[0..n]),
+            .dev = id.dev,
+            .inode = id.ino,
+        };
+    }
+    const st = try dir.stat(io);
+    return .{
+        .canon = try alloc.dupe(u8, buf[0..n]),
+        .dev = null,
+        .inode = st.inode,
+    };
+}
 
 fn planBashExecution(
     self: *Session,
@@ -9561,6 +10069,21 @@ fn planBashExecution(
         tools.freeBashSandboxRequest(alloc, req);
         return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] extra_write_roots must be an array of valid absolute paths." };
     }
+    if (req.invalid_cwd) {
+        tools.freeBashSandboxRequest(alloc, req);
+        return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] Invalid 'cwd'; refusing execution." };
+    }
+
+    const cwd_meta = resolveEffectiveBashCwdMeta(
+        self.io,
+        alloc,
+        self.effectiveCwd(),
+        if (req.has_cwd) req.cwd else null,
+    ) catch {
+        tools.freeBashSandboxRequest(alloc, req);
+        return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] Invalid or nonexistent cwd; refusing execution." };
+    };
+    errdefer alloc.free(cwd_meta.canon);
 
     // Orthogonal policy model (docs/SANDBOX_MCP_DESIGN.md § 3.5):
     // `base_scope` is governed strictly by `snap.sandbox`; `permission_mode` only controls prompt behavior.
@@ -9583,6 +10106,11 @@ fn planBashExecution(
         esc_reason = "bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)";
     } else if (req.extra_write_roots.len > 0 and target_scope != .unrestricted) {
         needs_escalation = true;
+    } else if (req.has_cwd and target_scope != .unrestricted) {
+        if (!isPathInsideWorkspace(self.io, alloc, self.effectiveCwd(), cwd_meta.canon)) {
+            needs_escalation = true;
+            esc_reason = "bash requested cwd outside workspace";
+        }
     }
 
     // Kernel-enforced OS sandbox availability check (fail-closed in strict & auto; never silent fallback).
@@ -9590,6 +10118,7 @@ fn planBashExecution(
         const cap = probeEffectiveSandboxCapability(self);
         if (!cap.available) {
             if (eff_enforcement == .strict) {
+                alloc.free(cwd_meta.canon);
                 tools.freeBashSandboxRequest(alloc, req);
                 return .{ .reject = "[SANDBOX_UNAVAILABLE enforcement=strict] OS sandbox unavailable; refusing unsandboxed execution." };
             }
@@ -9618,6 +10147,10 @@ fn planBashExecution(
         .reason = verdict.reason,
         .reason_owned = esc_reason_owned and verdict.outcome == .escalate,
         .command = req.command,
+        .cwd = req.cwd,
+        .cwd_canon = cwd_meta.canon,
+        .cwd_dev = cwd_meta.dev,
+        .cwd_inode = cwd_meta.inode,
         .target_scope = target_scope,
         .target_enforcement = eff_enforcement,
         .extra_write_roots = req.extra_write_roots,
@@ -9644,6 +10177,18 @@ fn buildExecutionGrant(
     ph.update(&.{0});
     ph.update(@tagName(eff_enf));
     ph.update(&.{0});
+    ph.update(dec.cwd);
+    ph.update(&.{0});
+    ph.update(dec.cwd_canon);
+    ph.update(&.{0});
+    if (dec.cwd_dev) |dev| {
+        ph.update(std.mem.asBytes(&dev));
+    }
+    ph.update(&.{0});
+    if (dec.cwd_inode) |ino| {
+        ph.update(std.mem.asBytes(&ino));
+    }
+    ph.update(&.{0});
     for (dec.extra_write_roots) |wr| {
         ph.update(wr);
         ph.update(&.{0});
@@ -9662,6 +10207,9 @@ fn buildExecutionGrant(
         .scope = dec.target_scope,
         .enforcement = eff_enf,
         .extra_write_roots = dec.extra_write_roots,
+        .cwd_canon = dec.cwd_canon,
+        .cwd_dev = dec.cwd_dev,
+        .cwd_inode = dec.cwd_inode,
     };
 }
 
@@ -9690,7 +10238,10 @@ fn formatWorkspaceRelativePath(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []
     const norm_target = normalizePathLexical(alloc, trimmed) catch return alloc.dupe(u8, trimmed);
     defer alloc.free(norm_target);
     if (std.mem.eql(u8, norm_target, ws_norm)) return alloc.dupe(u8, ".");
-    if (!std.mem.eql(u8, ws_norm, "/") and norm_target.len > ws_norm.len and
+    if (std.mem.eql(u8, ws_norm, "/")) {
+        return alloc.dupe(u8, std.mem.trimStart(u8, norm_target, "/"));
+    }
+    if (norm_target.len > ws_norm.len and
         std.mem.startsWith(u8, norm_target, ws_norm) and norm_target[ws_norm.len] == '/')
     {
         return alloc.dupe(u8, norm_target[ws_norm.len + 1 ..]);
@@ -9804,7 +10355,7 @@ fn extractToolDisplayTarget(
     return collapseInlineWhitespaceTruncated(alloc, args_json, 56);
 }
 
-fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) ![]u8 {
+fn extractToolArgsSummaryWithCwd(io: std.Io, alloc: std.mem.Allocator, base_cwd: ?[]const u8, tool_name: []const u8, args_json: []const u8) ![]u8 {
     if (std.mem.eql(u8, tool_name, "mcp_call")) {
         if (try parseMcpCallArgsAlloc(alloc, args_json)) |parsed_const| {
             var parsed = parsed_const;
@@ -9813,8 +10364,7 @@ fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_
             defer alloc.free(raw);
             const redacted = try ext_mod.redactSecrets(alloc, raw, &.{});
             defer alloc.free(redacted);
-            const cap: usize = @min(redacted.len, 220);
-            return alloc.dupe(u8, redacted[0..cap]);
+            return alloc.dupe(u8, clampUtf8Bytes(redacted, 220));
         }
     }
     if (std.mem.eql(u8, tool_name, "bash")) {
@@ -9822,12 +10372,27 @@ fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_
         defer tools.freeBashSandboxRequest(alloc, req);
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
-        try tools.formatBashSandboxPrefix(&w.writer, req, .summary_inline);
+        if (req.has_cwd and base_cwd != null) {
+            if (resolveEffectiveBashCwdMeta(io, alloc, base_cwd.?, req.cwd)) |meta| {
+                defer alloc.free(meta.canon);
+                if (!std.mem.eql(u8, meta.canon, req.cwd)) {
+                    try w.writer.print("[cwd: {s} -> {s}] ", .{ req.cwd, meta.canon });
+                    var stripped = req;
+                    stripped.has_cwd = false;
+                    try tools.formatBashSandboxPrefix(&w.writer, stripped, .summary_inline);
+                } else {
+                    try tools.formatBashSandboxPrefix(&w.writer, req, .summary_inline);
+                }
+            } else |_| {
+                try tools.formatBashSandboxPrefix(&w.writer, req, .summary_inline);
+            }
+        } else {
+            try tools.formatBashSandboxPrefix(&w.writer, req, .summary_inline);
+        }
         const cmd_src = if (req.has_command) req.command else args_json;
         try w.writer.writeAll(std.mem.trim(u8, cmd_src, " \t\r\n"));
         const raw = w.written();
-        const cap: usize = @min(raw.len, 220);
-        return alloc.dupe(u8, raw[0..cap]);
+        return alloc.dupe(u8, clampUtf8Bytes(raw, 220));
     }
     const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write"))
         extractJsonStrField(alloc, args_json, "path")
@@ -9836,8 +10401,11 @@ fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_
     defer if (raw_opt) |r| alloc.free(r);
 
     const src = std.mem.trim(u8, raw_opt orelse args_json, " \t\r\n");
-    const cap: usize = @min(src.len, 220);
-    return alloc.dupe(u8, src[0..cap]);
+    return alloc.dupe(u8, clampUtf8Bytes(src, 220));
+}
+
+fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) ![]u8 {
+    return extractToolArgsSummaryWithCwd(undefined, alloc, null, tool_name, args_json);
 }
 
 /// Classifies non-`bash` tool permissions; `bash` always uses `planBashExecution`.
@@ -9888,11 +10456,13 @@ fn classifyToolPermission(
         return .{ .outcome = .escalate, .reason = "MCP external tool call requires approval" };
     }
 
-    // 3. Evaluate scope / escalation for edit, write, job(kill), external tools
+    // 3. Evaluate scope / escalation for edit, write, job(kill), external tools — fail closed if path extraction fails!
     if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write")) {
-        const p = extractJsonStrField(alloc, args_json, "path");
-        defer if (p) |pv| alloc.free(pv);
-        const inside = if (p) |pv| isPathInsideWorkspace(self.io, alloc, self.effectiveCwd(), pv) else true;
+        const p = extractJsonStrField(alloc, args_json, "path") orelse {
+            return .{ .outcome = .escalate, .reason = "unable to resolve file modification path; requires approval" };
+        };
+        defer alloc.free(p);
+        const inside = isPathInsideWorkspace(self.io, alloc, self.effectiveCwd(), p);
         if (!inside) {
             return .{ .outcome = .escalate, .reason = "file modification outside workspace" };
         }
@@ -9939,7 +10509,7 @@ fn awaitInteractiveApproval(
         if (cached_ok) return .{ .allowed = true };
     }
 
-    const args_summary = try extractToolArgsSummary(l2, tool_name, args_json);
+    const args_summary = try extractToolArgsSummaryWithCwd(self.io, l2, self.effectiveCwd(), tool_name, args_json);
     var args_sha256: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha256, .{});
 
@@ -10053,7 +10623,7 @@ fn handleAskUserQuestionTool(
     call_id: []const u8,
     args_json: []const u8,
     pre_committed: *std.ArrayList(DeferredToolWal),
-) !void {
+) !bool {
     const l0 = self.allocs.l0;
     const parsed = std.json.parseFromSlice(std.json.Value, l2, args_json, .{ .ignore_unknown_fields = true }) catch {
         const msg = "[MALFORMED_TOOL_CALL] invalid JSON for ask_user_question";
@@ -10061,7 +10631,7 @@ fn handleAskUserQuestionTool(
         try pre_committed.append(l2, .{ .call_id = call_id, .payload = err_payload });
         try emitEvent(self, .{ .tool_end = .{ .call_id = call_id, .name = "ask_user_question", .content = msg, .is_error = true } });
         try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, "ask_user_question", "", true, msg);
-        return;
+        return false;
     };
     defer parsed.deinit();
 
@@ -10073,9 +10643,14 @@ fn handleAskUserQuestionTool(
         if (parsed.value.object.get("question")) |qv| if (qv == .string) {
             question_text = qv.string;
         };
-        if (parsed.value.object.get("multi_select")) |mv| if (mv == .bool) {
-            multi_select = mv.bool;
-        };
+        if (parsed.value.object.get("multi_select")) |mv| {
+            if (mv == .bool) {
+                multi_select = mv.bool;
+            } else if (mv == .string) {
+                const t = std.mem.trim(u8, mv.string, " \t\r\n");
+                if (std.ascii.eqlIgnoreCase(t, "true")) multi_select = true;
+            }
+        }
         if (parsed.value.object.get("options")) |ov| if (ov == .array) {
             var wrote_opt = false;
             for (ov.array.items) |item| {
@@ -10089,8 +10664,22 @@ fn handleAskUserQuestionTool(
     try opts_writer.writer.writeByte(']');
     const options_json = opts_writer.written();
 
-    var final_answer: []const u8 = "Interactive user prompt is unavailable in headless mode; proceed with your best judgment.";
-    if (isInteractiveMode(self)) {
+    if (!isInteractiveMode(self)) {
+        const reply = "[QUESTION_UNAVAILABLE] Interactive user prompt is unavailable in headless mode; proceed with your best judgment.";
+        const q_wal_payload = try makeToolCommittedPayload(l2, true, "ask_user_question", "", true, reply);
+        try pre_committed.append(l2, .{ .call_id = call_id, .payload = q_wal_payload });
+        try emitEvent(self, .{ .tool_end = .{
+            .call_id = call_id,
+            .name = "ask_user_question",
+            .content = reply,
+            .is_error = true,
+        } });
+        try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, "ask_user_question", "", true, reply);
+        return false;
+    }
+
+    var final_answer: []const u8 = "[cancelled]";
+    {
         self.interact_mutex.lockUncancelable(self.io);
         const qnum = self.next_question_id;
         self.next_question_id += 1;
@@ -10129,6 +10718,7 @@ fn handleAskUserQuestionTool(
                 self.pending_question_id = &.{};
             }
         }
+        try emitEvent(self, .{ .question_resolved = .{ .question_id = qid, .cancelled = std.mem.eql(u8, final_answer, "[cancelled]") } });
         if (self.lineage != null) updateParentChildStatusAndEmit(self, .running);
     }
 
@@ -10142,6 +10732,7 @@ fn handleAskUserQuestionTool(
         .is_error = false,
     } });
     try appendToolHistoryAndSegment(self, turn_id, step_idx, call_id, "ask_user_question", reply);
+    return true;
 }
 
 /// 仅在持有对应 `<wal>.lock` 独占锁期间调用：再次校验 WAL 确为 0 字节普通文件后删除 `.wal`，
@@ -11379,16 +11970,21 @@ fn runModelStep(
     traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, out_stats, true, "");
     try emitEvent(self, .{ .turn_stats = out_stats });
 
-    if (stats.finish == .length) {
+    if (stats.finish == .length or stats.finish == .content_filter) {
         return .{ .stopped = .{
             .status = .failed,
             .step_idx = step_idx,
             .attempt_id = stats.attempt_id,
-            .err_msg = "finish_reason=length truncated",
+            .err_msg = if (stats.finish == .content_filter)
+                "finish_reason=content_filter blocked"
+            else
+                "finish_reason=length truncated",
         } };
     }
 
     const l0 = self.allocs.l0;
+    // Sort collected tool calls deterministically by model tool index before history, WAL, approval, and execution (H9).
+    sortCollectedCallsByIndex(step_ctx.calls.items);
     // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
     var owned_in_history = false;
     const extra_sec_buf = [_][]const u8{self.cfg.api_key};
@@ -11448,6 +12044,15 @@ fn recordToolRejection(
     try step_outcomes.append(l2, .{ .name = name, .args_json = effective_args, .is_error = true });
 }
 
+fn sortCollectedCallsByIndex(calls: []CollectedCall) void {
+    if (calls.len <= 1) return;
+    std.mem.sort(CollectedCall, calls, {}, struct {
+        fn lt(_: void, a: CollectedCall, b: CollectedCall) bool {
+            return a.index < b.index;
+        }
+    }.lt);
+}
+
 const ToolBatchOutcome = struct {
     step_had_malformed: bool,
     valid_non_error_count: usize,
@@ -11496,6 +12101,8 @@ fn executeToolBatchWithCancel(
         host_op_id: [32]u8 = @splat('0'),
         bash_grant: ?ExecutionGrant = null,
         bash_command: []const u8 = "",
+        require_inside_workspace: bool = false,
+        approved_target: ?tools.ApprovedTargetBinding = null,
     };
     const PendingSpawn = struct {
         tool_index: u32,
@@ -11578,7 +12185,7 @@ fn executeToolBatchWithCancel(
         }
 
         // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
-        if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
+        if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, tc.args.items)) |malformed_msg| {
             step_had_malformed = true;
             try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
             continue;
@@ -11597,7 +12204,7 @@ fn executeToolBatchWithCancel(
                 hook_ask_reason = reason;
             },
             .modify => |new_args| {
-                if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                     step_had_malformed = true;
                     try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                     continue;
@@ -11623,7 +12230,7 @@ fn executeToolBatchWithCancel(
                     hook_ask_reason = reason;
                 },
                 .modify => |new_args| {
-                    if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                    if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                         step_had_malformed = true;
                         try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                         continue;
@@ -11659,8 +12266,9 @@ fn executeToolBatchWithCancel(
 
         // 3b. ask_user_question 交互问答工具
         if (std.mem.eql(u8, tc.name, "ask_user_question")) {
-            try handleAskUserQuestionTool(self, l2, turn_id, step_idx, tc.id, effective_args, &pre_committed);
-            valid_non_error_count += 1;
+            if (try handleAskUserQuestionTool(self, l2, turn_id, step_idx, tc.id, effective_args, &pre_committed)) {
+                valid_non_error_count += 1;
+            }
             continue;
         }
 
@@ -11687,6 +12295,8 @@ fn executeToolBatchWithCancel(
         // 3c. 单一 permission_mode (ask / auto / full-access) 与 OS 沙箱单次授权 Grant 门控
         var bash_grant: ?ExecutionGrant = null;
         var bash_command: []const u8 = "";
+        var require_inside_workspace = false;
+        var approved_target: ?tools.ApprovedTargetBinding = null;
         if (std.mem.eql(u8, tc.name, "bash")) {
             const plan = try planBashExecution(self, l2, effective_args, hook_ask_reason);
             switch (plan) {
@@ -11719,6 +12329,30 @@ fn executeToolBatchWithCancel(
             }
         } else {
             const base_verdict = classifyToolPermission(self, l2, tc.name, effective_args);
+            const is_edit_or_write = std.mem.eql(u8, tc.name, "edit") or std.mem.eql(u8, tc.name, "write");
+            if (is_edit_or_write) {
+                if (getPermissionMode(self) != .full_access and base_verdict.outcome != .escalate) {
+                    require_inside_workspace = true;
+                }
+                const raw_p = extractJsonStrField(l2, effective_args, "path") orelse {
+                    const bind_err = "[TOOL_DENIED code=TARGET_BIND_FAILED] Missing target path for approval binding.";
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    continue;
+                };
+                const ws_abs = resolveWorkspaceRootAbs(self.io, l2, eff_cwd) catch |err| {
+                    const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to resolve workspace for '{s}' ({s}).", .{ raw_p, @errorName(err) });
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    continue;
+                };
+                approved_target = tools.captureApprovedTargetBinding(self.io, l2, ws_abs, raw_p) catch |err| blk: {
+                    if (comptime builtin.os.tag == .windows) {
+                        if (err == error.Unsupported) break :blk null;
+                    }
+                    const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to bind target identity for '{s}' ({s}).", .{ raw_p, @errorName(err) });
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    continue;
+                };
+            }
             const verdict: PermissionVerdict = if (hook_ask_reason) |hr|
                 .{ .outcome = .escalate, .reason = hr }
             else
@@ -11855,6 +12489,8 @@ fn executeToolBatchWithCancel(
             .host_op_id = slot_host_op_id,
             .bash_grant = bash_grant,
             .bash_command = bash_command,
+            .require_inside_workspace = require_inside_workspace,
+            .approved_target = approved_target,
         });
     }
 
@@ -11967,6 +12603,11 @@ fn executeToolBatchWithCancel(
                     .cwd = if (self.session_cwd.len > 0) self.session_cwd else null,
                     .sandbox_policy = sb_policy,
                     .effect_override = ap.effect,
+                    .require_inside_workspace = ap.require_inside_workspace,
+                    .approved_cwd_canon = if (ap.bash_grant) |g| if (g.cwd_canon.len > 0) g.cwd_canon else null else null,
+                    .approved_cwd_dev = if (ap.bash_grant) |g| g.cwd_dev else null,
+                    .approved_cwd_inode = if (ap.bash_grant) |g| g.cwd_inode else null,
+                    .approved_target = ap.approved_target,
                 },
             );
         }
@@ -12223,7 +12864,7 @@ fn executeToolBatchWithCancel(
                 try post_batch.append(l2, rec);
             } else {
                 const not_started_fenced = (!slot_ro and res.is_error and std.mem.startsWith(u8, res.content, "[TOOL_DENIED code=OUTCOME_UNKNOWN"));
-                const payload = try makeToolCommittedWithOpPayload(l2, slot_ro, res.name, args_sum, op_id_hex, not_started_fenced, res.is_error, res.content);
+                const payload = try makeToolCommittedWithOpPayload(l2, slot_ro, res.name, args_sum, op_id_hex, not_started_fenced, res.is_error, res.content, res.duration_ms, historyDisplay(res.display_json, extra_secrets));
                 var rec = makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload);
                 rec.schema_ver = 2;
                 rec.host_op_id = op_id_hex;
@@ -12343,7 +12984,7 @@ fn executeToolBatchWithCancel(
             if (!u.is_error and u.todo_items_json.len > 0) {
                 try emitEvent(self, .{ .todo_updated = .{ .items_json = u.todo_items_json } });
             }
-            try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, u.call_id, u.name, u.args_summary, u.is_error, u.content);
+            try appendToolHistoryWithDisplay(self, turn_id, step_idx, u.call_id, u.name, u.args_summary, u.is_error, u.content, u.duration_ms, historyDisplay(u.display_json, extra_secrets));
             try step_outcomes.append(l2, .{ .name = u.name, .args_json = u.args_json, .is_error = u.is_error });
 
             if (u.is_error and std.mem.startsWith(u8, u.content, "[MALFORMED_TOOL_CALL")) {
@@ -12543,6 +13184,11 @@ fn executeTurnWithInput(
     self.last_turn_end_status = null;
     self.last_turn_unclosed = true;
 
+    const turn_started_seq = if (self.tree_pump_active.load(.acquire) and self.lineage == null)
+        try enqueueEvent(self, .{ .turn_started = .{ .turn_id = turn_id, .client_op_id = input_meta.message_id, .prompt = prompt } })
+    else
+        0;
+
     // 将用户消息写入 history 与 L1 SegmentStore
     {
         var owned_in_history = false;
@@ -12560,6 +13206,7 @@ fn executeTurnWithInput(
             .role = role_d,
             .content = content_d,
             .est_tokens = estimateTokens(prompt),
+            .turn_started_seq = turn_started_seq,
             .images = refs.images,
         });
         owned_in_history = true;
@@ -13027,8 +13674,25 @@ fn appendToolHistoryAndSegmentWithSummary(
     is_error: bool,
     content: []const u8,
 ) !void {
+    return appendToolHistoryWithDisplay(self, turn_id, step_idx, call_id, tool_name, args_summary, is_error, content, null, "");
+}
+
+fn appendToolHistoryWithDisplay(
+    self: *Session,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    tool_name: []const u8,
+    args_summary: []const u8,
+    is_error: bool,
+    content: []const u8,
+    duration_ms: ?u64,
+    display_json: []const u8,
+) !void {
     const l0 = self.allocs.l0;
     var owned_in_history = false;
+    const display = try l0.dupe(u8, display_json);
+    errdefer if (!owned_in_history) l0.free(display);
     const role_d = try l0.dupe(u8, "tool");
     errdefer if (!owned_in_history) l0.free(role_d);
     const content_d = try l0.dupe(u8, content);
@@ -13049,6 +13713,8 @@ fn appendToolHistoryAndSegmentWithSummary(
         .role = role_d,
         .content = content_d,
         .tool_call_id = cid_d,
+        .duration_ms = duration_ms,
+        .display_json = display,
         .tool_name = tname_d,
         .tool_args_summary = sum_d,
         .tool_is_error = is_error,
@@ -13719,17 +14385,31 @@ fn readRestoreFileResolved(io: std.Io, alloc: std.mem.Allocator, resolved: []con
     const cwd = std.Io.Dir.cwd();
     const st = try cwd.statFile(io, resolved, .{ .follow_symlinks = false });
     if (st.kind != .file) return error.ExternalEdit;
-    const max_restore_bytes: usize = 8 * 1024 * 1024;
+    const max_restore_bytes: usize = tools.EditMaxBytes;
     if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
-    const bytes = cwd.readFileAlloc(io, resolved, alloc, .limited(max_restore_bytes +| 1)) catch |err| switch (err) {
-        error.StreamTooLong => return error.SnapshotFileTooLarge,
+    const file = tools.openRegularFileNonBlocking(io, cwd, resolved, false) catch |err| switch (err) {
+        error.NotRegularFile, error.SymlinkNotAllowed => return error.ExternalEdit,
         else => return err,
     };
-    if (bytes.len > max_restore_bytes) {
-        alloc.free(bytes);
-        return error.SnapshotFileTooLarge;
+    defer file.close(io);
+    const fst = try file.stat(io);
+    if (fst.kind != .file) return error.ExternalEdit;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var chunk: [16 * 1024]u8 = undefined;
+    while (out.written().len <= max_restore_bytes) {
+        const want = @min(chunk.len, (max_restore_bytes + 1) - out.written().len);
+        var iov = [_][]u8{chunk[0..want]};
+        const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        try out.writer.writeAll(chunk[0..n]);
     }
-    return bytes;
+    if (out.written().len > max_restore_bytes) return error.SnapshotFileTooLarge;
+    return out.toOwnedSlice();
 }
 
 fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
@@ -13738,30 +14418,93 @@ fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, p
     return readRestoreFileResolved(io, alloc, resolved);
 }
 
-fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8) !void {
+fn readRestoreFileFromDir(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, base: []const u8) ![]u8 {
+    const st = try dir.statFile(io, base, .{ .follow_symlinks = false });
+    if (st.kind != .file) return error.ExternalEdit;
+    const max_restore_bytes: usize = tools.EditMaxBytes;
+    if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
+    const file = tools.openRegularFileNonBlocking(io, dir, base, false) catch |err| switch (err) {
+        error.FileNotFound, error.NotRegularFile, error.SymlinkNotAllowed => return error.ExternalEdit,
+        else => return err,
+    };
+    defer file.close(io);
+    const fst = try file.stat(io);
+    if (fst.kind != .file) return error.ExternalEdit;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var chunk: [16 * 1024]u8 = undefined;
+    while (out.written().len <= max_restore_bytes) {
+        const want = @min(chunk.len, (max_restore_bytes + 1) - out.written().len);
+        var iov = [_][]u8{chunk[0..want]};
+        const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        try out.writer.writeAll(chunk[0..n]);
+    }
+    if (out.written().len > max_restore_bytes) {
+        return error.SnapshotFileTooLarge;
+    }
+    return out.toOwnedSlice();
+}
+
+fn verifyRestoreParentIdentity(io: std.Io, dir: std.Io.Dir, expected_dev: ?u64, expected_inode: ?u64) !void {
+    if (comptime builtin.os.tag != .windows) {
+        const id = tools.statFdIdentity(dir.handle) catch return error.ExternalEdit;
+        if (!id.isDir()) return error.ExternalEdit;
+        if (expected_dev) |ed| if (id.dev != ed) return error.ExternalEdit;
+        if (expected_inode) |ei| if (id.ino != ei) return error.ExternalEdit;
+    } else {
+        const dst = try dir.stat(io);
+        if (expected_inode) |ei| if (dst.inode != ei) return error.ExternalEdit;
+    }
+}
+
+fn verifyRestoreLeafIdentity(
+    alloc: std.mem.Allocator,
+    dir: std.Io.Dir,
+    base: []const u8,
+    expected_dev: ?u64,
+    expected_inode: ?u64,
+) !void {
+    if (comptime builtin.os.tag == .windows) return;
+    const base_z = try alloc.dupeSentinel(u8, base, 0);
+    defer alloc.free(base_z);
+    const lst = tools.statAtIdentity(dir.handle, base_z.ptr) catch return error.ExternalEdit;
+    if (!lst.isRegular()) return error.ExternalEdit;
+    if (expected_dev) |ed| if (lst.dev != ed) return error.ExternalEdit;
+    if (expected_inode) |ei| if (lst.ino != ei) return error.ExternalEdit;
+}
+
+fn readRestoreDirTargetChecked(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_path: []const u8,
+    path: []const u8,
+    expected_parent_dev: ?u64,
+    expected_parent_inode: ?u64,
+    expected_leaf_dev: ?u64,
+    expected_leaf_inode: ?u64,
+) ![]u8 {
     const resolved = try resolveSessionPath(cwd_path, alloc, path);
     defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
     const parent_sub = std.fs.path.dirname(resolved) orelse ".";
-    var dir = try cwd.openDir(io, parent_sub, .{ .iterate = true });
+    var dir = cwd.openDir(io, parent_sub, .{ .follow_symlinks = false }) catch return error.ExternalEdit;
     defer dir.close(io);
-
+    try verifyRestoreParentIdentity(io, dir, expected_parent_dev, expected_parent_inode);
     const base = std.fs.path.basename(resolved);
-    var atomic = try dir.createFileAtomic(io, base, .{
-        .make_path = false,
-        .replace = true,
-    });
-    defer atomic.deinit(io);
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    return readRestoreFileFromDir(io, alloc, dir, base);
+}
 
-    try atomic.file.writeStreamingAll(io, data);
-    try atomic.file.sync(io);
-    const current = readRestoreFileResolved(io, alloc, resolved) catch |err| switch (err) {
-        error.SnapshotFileTooLarge, error.OutOfMemory => return err,
-        else => return error.ExternalEdit,
-    };
-    defer alloc.free(current);
-    if (!matchesDigest(current, expected)) return error.ExternalEdit;
-    try atomic.replace(io);
+fn readRestoreDirTarget(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected_parent_inode: ?u64) ![]u8 {
+    return readRestoreDirTargetChecked(io, alloc, cwd_path, path, null, expected_parent_inode, null, null);
+}
+
+fn fsyncParentDir(dir: std.Io.Dir) !void {
     const os_tag = @import("builtin").os.tag;
     if (os_tag == .linux or os_tag.isDarwin()) {
         while (true) {
@@ -13774,6 +14517,105 @@ fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u
             }
         }
     }
+}
+
+fn deleteCreatedFileCheckedSync(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_path: []const u8,
+    path: []const u8,
+    expected: [32]u8,
+    expected_parent_dev: ?u64,
+    expected_parent_inode: ?u64,
+    expected_leaf_dev: ?u64,
+    expected_leaf_inode: ?u64,
+) !?anyerror {
+    const resolved = try resolveSessionPath(cwd_path, alloc, path);
+    defer alloc.free(resolved);
+    const cwd = std.Io.Dir.cwd();
+    const parent_sub = std.fs.path.dirname(resolved) orelse ".";
+    var dir = cwd.openDir(io, parent_sub, .{ .iterate = true, .follow_symlinks = false }) catch return error.ExternalEdit;
+    defer dir.close(io);
+    try verifyRestoreParentIdentity(io, dir, expected_parent_dev, expected_parent_inode);
+    const base = std.fs.path.basename(resolved);
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    const current = readRestoreFileFromDir(io, alloc, dir, base) catch |err| switch (err) {
+        error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+        else => return error.ExternalEdit,
+    };
+    defer alloc.free(current);
+    if (!matchesDigest(current, expected)) return error.ExternalEdit;
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    dir.deleteFile(io, base) catch return error.ExternalEdit;
+    var sync_err: ?anyerror = null;
+    fsyncParentDir(dir) catch |err| {
+        sync_err = err;
+    };
+    return sync_err;
+}
+
+fn deleteCreatedFileSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
+    if (try deleteCreatedFileCheckedSync(io, alloc, cwd_path, path, expected, null, expected_parent_inode, null, null)) |err| {
+        return err;
+    }
+}
+
+const AtomicWriteRestoreOutcome = struct {
+    id: ?tools.PosixFileIdentity = null,
+    dir_sync_err: ?anyerror = null,
+};
+
+fn writeFileAtomicCheckedSync(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_path: []const u8,
+    path: []const u8,
+    data: []const u8,
+    expected: [32]u8,
+    expected_parent_dev: ?u64,
+    expected_parent_inode: ?u64,
+    expected_leaf_dev: ?u64,
+    expected_leaf_inode: ?u64,
+) !AtomicWriteRestoreOutcome {
+    const resolved = try resolveSessionPath(cwd_path, alloc, path);
+    defer alloc.free(resolved);
+    const cwd = std.Io.Dir.cwd();
+    const parent_sub = std.fs.path.dirname(resolved) orelse ".";
+    var dir = cwd.openDir(io, parent_sub, .{ .iterate = true, .follow_symlinks = false }) catch return error.ExternalEdit;
+    defer dir.close(io);
+    try verifyRestoreParentIdentity(io, dir, expected_parent_dev, expected_parent_inode);
+
+    const base = std.fs.path.basename(resolved);
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    var atomic = try dir.createFileAtomic(io, base, .{
+        .make_path = false,
+        .replace = true,
+    });
+    defer atomic.deinit(io);
+
+    try atomic.file.writeStreamingAll(io, data);
+    try atomic.file.sync(io);
+    const written_id: ?tools.PosixFileIdentity = if (comptime builtin.os.tag != .windows) tools.statFdIdentity(atomic.file.handle) catch null else null;
+
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    const current = readRestoreFileFromDir(io, alloc, dir, base) catch |err| switch (err) {
+        error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+        else => return error.ExternalEdit,
+    };
+    defer alloc.free(current);
+    if (!matchesDigest(current, expected)) return error.ExternalEdit;
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    try atomic.replace(io);
+    var sync_err: ?anyerror = null;
+    fsyncParentDir(dir) catch |err| {
+        sync_err = err;
+    };
+    return .{ .id = written_id, .dir_sync_err = sync_err };
+}
+
+fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
+    const res = try writeFileAtomicCheckedSync(io, alloc, cwd_path, path, data, expected, null, expected_parent_inode, null, null);
+    if (res.dir_sync_err) |err| return err;
 }
 
 fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -13826,6 +14668,9 @@ const StepCollector = struct {
                 self.reasoning_bytes += r.len;
                 try emitEvent(self.session, .{ .reasoning_delta = r });
             },
+            .tool_arg_bytes => |n| {
+                if (self.budget_tracker) |bt| bt.noteDeltaBytes(n);
+            },
             .tool_begin => |tb| {
                 if (self.budget_tracker) |bt| bt.noteDeltaBytes(tb.id.len + tb.name.len);
                 try self.calls.append(self.l2, .{
@@ -13835,7 +14680,6 @@ const StepCollector = struct {
                 });
             },
             .tool_args => |ta| {
-                if (self.budget_tracker) |bt| bt.noteDeltaBytes(ta.chunk.len);
                 for (self.calls.items) |*tc| {
                     if (tc.index == ta.index) {
                         try tc.args.appendSlice(self.l2, ta.chunk);
@@ -13879,13 +14723,14 @@ const CompactCollector = struct {
             .reasoning => |r| {
                 if (self.budget_tracker) |bt| bt.noteDeltaBytes(r.len);
             },
+            .tool_arg_bytes => |n| {
+                if (self.budget_tracker) |bt| bt.noteDeltaBytes(n);
+            },
             .tool_begin => |tb| {
                 if (self.budget_tracker) |bt| bt.noteDeltaBytes(tb.id.len + tb.name.len);
                 self.tool_call_count += 1;
             },
-            .tool_args => |ta| {
-                if (self.budget_tracker) |bt| bt.noteDeltaBytes(ta.chunk.len);
-            },
+            .tool_args => {},
             .attempt_discarded => |ad| {
                 if (self.budget_tracker) |bt| bt.noteAttemptDiscarded(ad.reason);
                 self.text.clearRetainingCapacity();
@@ -16108,6 +16953,13 @@ fn makeToolDispatchedMetaPayload(
     return w.toOwnedSlice();
 }
 
+// Metadata stays out of model context. Skip oversized or sensitive previews.
+const max_history_display = 128 * 1024;
+fn historyDisplay(display: []const u8, secrets: []const []const u8) []const u8 {
+    if (display.len == 0 or display.len > max_history_display or ext_mod.containsPotentialSecret(display, secrets)) return "";
+    return display;
+}
+
 fn makeToolCommittedWithOpPayload(
     alloc: std.mem.Allocator,
     read_only: bool,
@@ -16117,6 +16969,8 @@ fn makeToolCommittedWithOpPayload(
     not_started: bool,
     is_error: bool,
     content: []const u8,
+    duration_ms: u64,
+    display: []const u8,
 ) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
@@ -16134,6 +16988,8 @@ fn makeToolCommittedWithOpPayload(
     }
     try w.writer.print(",\"is_error\":{},\"content\":", .{is_error});
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.print(",\"duration_ms\":{d}", .{duration_ms});
+    if (display.len > 0) try w.writer.print(",\"display\":{s}", .{display});
     try w.writer.writeByte('}');
     return w.toOwnedSlice();
 }
@@ -16231,6 +17087,8 @@ fn freeTestBashPlan(alloc: std.mem.Allocator, plan: BashPlan) void {
         .decision => |d| {
             if (d.reason_owned and d.reason.len > 0) alloc.free(d.reason);
             if (d.command.len > 0) alloc.free(d.command);
+            if (d.cwd.len > 0) alloc.free(d.cwd);
+            if (d.cwd_canon.len > 0) alloc.free(d.cwd_canon);
             for (d.extra_write_roots) |r| alloc.free(r);
             if (d.extra_write_roots.len > 0) alloc.free(d.extra_write_roots);
         },
@@ -16774,6 +17632,11 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
     self.mcp = staged_mcp;
     staged_mcp = null;
     setMcpLoadErrorLocked(self, staged_mcp_err);
+    self.mcp_restart_required = next_mcp_enabled and
+        self.reg.frozen and
+        !self.reg.minimal and
+        self.reg.profile != .minimal and
+        !self.reg.contains("mcp_search");
     updateMcpStatusSnapshotLocked(self, next_mcp_enabled);
 
     return .{
@@ -16826,8 +17689,9 @@ fn formatSessionMcpStatusJsonOptsLocked(
     const live_count: usize = if (self.mcp) |m| m.liveServerCount() else 0;
     const total_spawns: u64 = if (self.mcp) |m| m.totalSpawns() else 0;
     const err_view = if (transient_err.len > 0) transient_err else self.mcp_load_error;
+    const tools_available = enabled and self.reg.isAllowedAtRuntime("mcp_search") != null;
 
-    try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"load_error\":", .{ enabled, loaded });
+    try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"restart_required\":{},\"tools_available\":{},\"load_error\":", .{ enabled, loaded, self.mcp_restart_required, tools_available });
     try std.json.Stringify.encodeJsonString(err_view, .{}, &w.writer);
     try w.writer.print(",\"live_servers\":{d},\"total_spawns\":{d}", .{ live_count, total_spawns });
     if (counts_unavailable) {
@@ -16903,7 +17767,8 @@ fn formatSessionMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
     if (snap_copy.len >= 2 and snap_copy[snap_copy.len - 1] == '}') {
         return alloc.print("{s},\"busy\":true}}", .{snap_copy[0 .. snap_copy.len - 1]});
     }
-    return alloc.print("{{\"enabled\":{},\"loaded\":{},\"busy\":true,\"load_error\":\"\",\"live_servers\":0,\"total_spawns\":0,\"servers\":[]}}", .{ enabled, enabled });
+    const tools_avail = enabled and self.reg.isAllowedAtRuntime("mcp_search") != null;
+    return alloc.print("{{\"enabled\":{},\"loaded\":{},\"restart_required\":{},\"tools_available\":{},\"busy\":true,\"load_error\":\"\",\"live_servers\":0,\"total_spawns\":0,\"servers\":[]}}", .{ enabled, enabled, self.mcp_restart_required, tools_avail });
 }
 
 const ParsedMcpCallArgs = struct {
@@ -19259,23 +20124,7 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     defer gpa.free(after_edit);
     try std.testing.expectEqualStrings("mutated line\n", after_edit);
 
-    // Preview is advisory. A changed or deleted target at execution must not be overwritten.
-    const before = try sess.previewRestoreJson(gpa, 0);
-    defer gpa.free(before);
-    try std.testing.expect(std.mem.indexOf(u8, before, "\"conflict\":false") != null);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "external edit\n" });
-    const conflict = try sess.previewRestoreJson(gpa, 0);
-    defer gpa.free(conflict);
-    try std.testing.expect(std.mem.indexOf(u8, conflict, "\"conflict\":true") != null);
-    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
-    try std.testing.expectEqual(@as(u32, 0), sess.branch_generation);
-    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, demo_path, gpa, .limited(4096));
-    defer gpa.free(unchanged);
-    try std.testing.expectEqualStrings("external edit\n", unchanged);
-    try std.Io.Dir.cwd().deleteFile(io, demo_path);
-    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = after_edit });
-    // Consecutive edits under different spellings still form a single digest chain.
+    // Consecutive edits under different spellings form an unbroken digest + inode chain.
     const dotted = try l2.print("./{s}", .{demo_path});
     const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, demo_path, l2);
     for ([_][]const u8{ dotted, absolute }, [_][]const u8{ "mutated", "again" }, [_][]const u8{ "again", "final" }, 0..) |path, old, new, i| {
@@ -19290,8 +20139,36 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     const combined = try sess.previewRestoreJson(gpa, 0);
     defer gpa.free(combined);
     try std.testing.expect(std.mem.indexOf(u8, combined, "\"file_count\":1,\"conflict\":false") != null);
+
+    // Preview is advisory. An externally modified or deleted target at execution must not be overwritten.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "external edit\n" });
+    const conflict = try sess.previewRestoreJson(gpa, 0);
+    defer gpa.free(conflict);
+    try std.testing.expect(std.mem.indexOf(u8, conflict, "\"conflict\":true") != null);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
+    try std.testing.expectEqual(@as(u32, 0), sess.branch_generation);
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, demo_path, gpa, .limited(4096));
+    defer gpa.free(unchanged);
+    try std.testing.expectEqualStrings("external edit\n", unchanged);
+    try std.Io.Dir.cwd().deleteFile(io, demo_path);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
+
+    // Restore on-disk file and rebuild an unbroken snapshot before testing full rewind + files-only rewind.
+    const wal2_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "rw2.wal" });
+    defer gpa.free(wal2_path);
+    var sess2 = try Session.create(&allocs, io, .{
+        .wal_path = wal2_path,
+        .blob_dir = blob_dir,
+    }, &ext, &reg);
+    defer sess2.deinit();
+    var sched2 = tools.Scheduler.init(l2, io, &sess2.jobs, &reg, null, null);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "original line\n" });
+    try sched2.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "c1b", .name = "read", .args_json = read_args });
+    _ = try sched2.joinAll();
+    try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "c2b", .name = "edit", .args_json = edit_args });
+    _ = try sched2.joinAll();
     // Fork back to turn 0 with restore_files=true
-    const rw = try sess.rewindToTurnWithFiles(0, true);
+    const rw = try sess2.rewindToTurnWithFiles(0, true);
     try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
     try std.testing.expect(rw.files_restored);
     try std.testing.expectEqual(@as(usize, 1), rw.restored_file_count);
@@ -19302,17 +20179,17 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     try std.testing.expectEqualStrings("original line\n", after_rewind);
 
     // Files-only restore must not change active messages or the branch generation.
-    const n = sess.history.items.len;
-    try sched.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
-    _ = try sched.joinAll();
-    const files = try sess.rewindScoped(0, true, true);
+    const n = sess2.history.items.len;
+    try sched2.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
+    _ = try sched2.joinAll();
+    const files = try sess2.rewindScoped(0, true, true);
     try std.testing.expectEqual(@as(usize, 1), files.restored_file_count);
-    try std.testing.expectEqual(n, sess.history.items.len);
+    try std.testing.expectEqual(n, sess2.history.items.len);
     try std.testing.expectEqual(rw.new_branch_generation, files.new_branch_generation);
-    try std.testing.expectError(error.NoFileSnapshots, sess.rewindScoped(0, true, true));
+    try std.testing.expectError(error.NoFileSnapshots, sess2.rewindScoped(0, true, true));
 
     // <branch_fork> appended to L1 tail
-    const last_entry = sess.history.items[sess.history.items.len - 1];
+    const last_entry = sess2.history.items[sess2.history.items.len - 1];
     try std.testing.expect(std.mem.indexOf(u8, last_entry.content, "<branch_fork from_turn=\"0\" new_gen=\"1\" files_restored=\"true\">") != null);
 }
 
@@ -27278,7 +28155,7 @@ test "BUG-03: pre-publication tree repair failure preserves prior session and op
     try std.testing.expectEqualStrings("old_session", sess.history.items[0].content);
 }
 
-test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes SnapshotFileTooLarge from ExternalEdit" {
+test "BUG-04: restore read enforces inclusive 32 MiB boundary and distinguishes SnapshotFileTooLarge from ExternalEdit" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -27286,25 +28163,25 @@ test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes S
 
     const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer gpa.free(ws);
-    const max_bytes: usize = 8 * 1024 * 1024;
+    const max_bytes: usize = tools.EditMaxBytes;
     const exact_buf = try gpa.alloc(u8, max_bytes);
     defer gpa.free(exact_buf);
     @memset(exact_buf, 'a');
-    try tmp.dir.writeFile(io, .{ .sub_path = "exact_8m.txt", .data = exact_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact_32m.txt", .data = exact_buf });
 
-    const exact_read = try readRestoreFile(io, gpa, ws, "exact_8m.txt");
+    const exact_read = try readRestoreFile(io, gpa, ws, "exact_32m.txt");
     defer gpa.free(exact_read);
     try std.testing.expectEqual(max_bytes, exact_read.len);
 
     const over_buf = try gpa.alloc(u8, max_bytes + 1);
     defer gpa.free(over_buf);
     @memset(over_buf, 'b');
-    try tmp.dir.writeFile(io, .{ .sub_path = "over_8m.txt", .data = over_buf });
-    try std.testing.expectError(error.SnapshotFileTooLarge, readRestoreFile(io, gpa, ws, "over_8m.txt"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "over_32m.txt", .data = over_buf });
+    try std.testing.expectError(error.SnapshotFileTooLarge, readRestoreFile(io, gpa, ws, "over_32m.txt"));
 
     var expected_sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(over_buf, &expected_sha, .{});
-    try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_8m.txt", "new", expected_sha));
+    try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_32m.txt", "new", expected_sha, null));
 }
 
 test "D-1: pending approval snapshot tracks real args_sha256, redacts secrets in reason, and blocks escalated allow_session" {
@@ -28384,6 +29261,742 @@ test "D-7b: accepted-but-unstarted queued child turn cancels cleanly and does no
     try std.testing.expectEqual(TurnEndStatus.completed, comp2.status);
     try std.testing.expectEqual(@as(usize, 1), mock.http_calls.load(.acquire));
     try srv_grp.await(io);
+}
+
+test "tools_profile core headless vs interactive registration, MCP omission when disabled, and L0 prompt tool accuracy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "proj/.zbit/agents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.zbit/agents/reviewer.md",
+        .data = "---\nname: reviewer\ndescription: Read-only code reviewer\ntools: [read, grep, find]\n---\nReview changes carefully.\n",
+    });
+    const proj_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj" });
+    defer gpa.free(proj_rel);
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    // 1. core + headless + mcp_enabled=false + compact_task_only
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .core, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .interactive_mode = false,
+            .subagent_tool_tier = .compact_task_only,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        for ([_][]const u8{ "bash", "edit", "find", "grep", "read", "task", "write" }) |name| {
+            try std.testing.expect(reg.contains(name));
+        }
+        for ([_][]const u8{ "ask_user_question", "job", "todo", "mcp_search", "mcp_call", "send_input", "wait_agent" }) |absent| {
+            try std.testing.expect(!reg.contains(absent));
+        }
+        const prompt = sess.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "`question`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "ask_user_question") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "use `job`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "edit(path, edits=[...])") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "explore (read-only)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "reviewer") != null);
+    }
+
+    // 2. core + interactive + mcp_enabled=false + full subagent tier
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .core, true);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .interactive_mode = true,
+            .subagent_tool_tier = .full,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        for ([_][]const u8{ "ask_user_question", "bash", "edit", "find", "grep", "read", "send_input", "task", "wait_agent", "write" }) |name| {
+            try std.testing.expect(reg.contains(name));
+        }
+        for ([_][]const u8{ "job", "todo", "mcp_search", "mcp_call" }) |absent| {
+            try std.testing.expect(!reg.contains(absent));
+        }
+        const prompt = sess.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "`question`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "ask_user_question") != null);
+    }
+
+    // 3. core + headless + mcp_enabled=true registers mcp_search & mcp_call
+    {
+        const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "g_mcp_on" });
+        defer gpa.free(gdir);
+        try std.Io.Dir.cwd().createDirPath(io, gdir);
+        const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+        defer gpa.free(cfg_p);
+        try agentTestWrite0600File(io, cfg_p, "{\"mcp\":{\"enabled\":true}}");
+
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{ .global_dir = gdir });
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .core, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{ .interactive_mode = false }, &ext, &reg);
+        defer sess.deinit();
+
+        try std.testing.expect(reg.contains("mcp_search"));
+        try std.testing.expect(reg.contains("mcp_call"));
+    }
+
+    // 4. minimal omits file/delegation rules from L0 prompt
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.initProfile(gpa, .minimal, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+        defer sess.deinit();
+
+        const prompt = sess.dumpSystemPrompt();
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "`question`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "Prefer `read`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "use `job`") != null);
+    }
+}
+
+test "validateToolCallArgsJson pre-validates builtin tool schemas with coerced types before approval or WAL dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const bad_cases = [_]struct { name: []const u8, args: []const u8 }{
+        .{ .name = "read", .args = "{}" },
+        .{ .name = "read", .args = "{\"path\":\"   \"}" },
+        .{ .name = "read", .args = "{\"path\":\"a.txt\",\"limit\":\"abc\"}" },
+        .{ .name = "write", .args = "{\"path\":\"a.txt\"}" },
+        .{ .name = "write", .args = "{\"content\":\"hello\"}" },
+        .{ .name = "write", .args = "{\"path\":\"a.txt\",\"content\":123}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"old_text\":\"\",\"new_text\":\"x\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"edits\":[]}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"edits\":[{\"old_text\":\"\"}]}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.txt\",\"edits\":\"{bad\"}" },
+        .{ .name = "find", .args = "{}" },
+        .{ .name = "find", .args = "{\"pattern\":123}" },
+        .{ .name = "find", .args = "{\"pattern\":\"*.zig\",\"max_results\":\"bad\"}" },
+        .{ .name = "grep", .args = "{}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"fn\",\"ignore_case\":\"maybe\"}" },
+        .{ .name = "bash", .args = "{}" },
+        .{ .name = "bash", .args = "{\"command\":\"   \"}" },
+        .{ .name = "bash", .args = "{\"command\":\"ls\",\"timeout\":\"nope\"}" },
+        .{ .name = "bash", .args = "{\"command\":\"ls\",\"extra_write_roots\":[1]}" },
+        .{ .name = "job", .args = "{}" },
+        .{ .name = "job", .args = "{\"action\":\"bogus\"}" },
+        .{ .name = "job", .args = "{\"action\":\"wait\"}" },
+        .{ .name = "job", .args = "{\"action\":\"tail\",\"job_id\":\"\"}" },
+        .{ .name = "todo", .args = "{}" },
+        .{ .name = "todo", .args = "{\"items\":\"bad\"}" },
+        .{ .name = "todo", .args = "{\"items\":[123]}" },
+        .{ .name = "ask_user_question", .args = "{}" },
+        .{ .name = "ask_user_question", .args = "{\"question\":\"  \"}" },
+        .{ .name = "ask_user_question", .args = "{\"question\":\"ok?\",\"multi_select\":\"nope\"}" },
+    };
+    for (bad_cases) |tc| {
+        const err_msg = (try validateToolCallArgsJson(gpa, tc.name, tc.args)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(err_msg);
+        try std.testing.expect(std.mem.startsWith(u8, err_msg, "[MALFORMED_TOOL_CALL"));
+    }
+
+    const ok_cases = [_]struct { name: []const u8, args: []const u8 }{
+        .{ .name = "read", .args = "{\"path\":\"src/main.zig\",\"offset\":\"1\",\"limit\":\"50\"}" },
+        .{ .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"old_text\":\"a\",\"new_text\":\"\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}]}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"edits\":{\"oldText\":\"a\",\"newText\":\"b\"}}" },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"edits\":\"[{\\\"old_text\\\":\\\"a\\\",\\\"new_text\\\":\\\"b\\\"}]\"}" },
+        .{ .name = "find", .args = "{\"pattern\":\"**/*.zig\",\"max_results\":\"25\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\" \",\"ignore_case\":\"true\",\"context\":\"2\"}" },
+        .{ .name = "bash", .args = "{\"command\":\"echo hi\",\"timeout\":\"5.5\",\"background\":\"false\"}" },
+        .{ .name = "job", .args = "{\"action\":\"list\"}" },
+        .{ .name = "job", .args = "{\"action\":\"wait\",\"job_id\":\"1\",\"timeout_ms\":\"150\"}" },
+        .{ .name = "todo", .args = "{\"items\":[\"step 1\",{\"title\":\"step 2\",\"status\":\"pending\"}]}" },
+        .{ .name = "ask_user_question", .args = "{\"question\":\"Continue?\",\"options\":[\"yes\",\"no\"],\"multi_select\":\"true\"}" },
+    };
+    for (ok_cases) |tc| {
+        if (try validateToolCallArgsJson(gpa, tc.name, tc.args)) |unexpected| {
+            defer gpa.free(unexpected);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Verify malformed write is rejected BEFORE interactive approval and WAL tool_dispatched.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "preval" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "preval.wal" });
+    defer gpa.free(wal_path);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.initProfile(gpa, .core, true);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_path,
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    var bad_args: std.ArrayList(u8) = .empty;
+    try bad_args.appendSlice(l2, "{\"path\":\"missing_content.txt\"}");
+    var calls = [_]CollectedCall{.{ .index = 0, .id = "call_preval_1", .name = "write", .args = bad_args }};
+    var emitted_done = false;
+    const out = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &emitted_done);
+    try std.testing.expect(out.step_had_malformed);
+    try std.testing.expectEqual(@as(?u64, null), sess.pending_approval_id);
+
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        try std.testing.expect(ev.payload != .approval_required);
+    }
+
+    const recs = try store.WalReader.init(wal_path).replayRange(io, gpa, 1, 16);
+    defer store.WalReader.freeReplay(gpa, recs);
+    for (recs) |r| {
+        try std.testing.expect(r.kind != .tool_dispatched);
+    }
+}
+
+test "hardening: H9 tool index sorting, C2 workspace containment, M13 parity & M14 cwd summary/grant" {
+    if (comptime builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a.txt", .data = "ok\n" });
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const out_abs = try tmp.dir.realPathFileAlloc(io, "outside", gpa);
+    defer gpa.free(out_abs);
+    const link_out = try std.fs.path.join(gpa, &.{ ws_abs, "link_out" });
+    defer gpa.free(link_out);
+    try std.Io.Dir.cwd().symLink(io, out_abs, link_out, .{ .is_directory = true });
+
+    // C2 via agent helper
+    try std.testing.expect(!isPathInsideWorkspace(io, gpa, ws_abs, "link_out/../a.txt"));
+    try std.testing.expect(!isPathInsideWorkspace(io, gpa, ws_abs, "missing/../a.txt"));
+    try std.testing.expect(isPathInsideWorkspace(io, gpa, ws_abs, "sub/new/file.txt"));
+
+    // M13 via agent validator: edits:null & mixed edits+old_text rejected
+    {
+        const m1 = (try validateToolCallArgsJson(gpa, "edit", "{\"path\":\"a.txt\",\"edits\":null}")).?;
+        gpa.free(m1);
+        const m2 = (try validateToolCallArgsJson(gpa, "edit", "{\"path\":\"a.txt\",\"old_text\":\"x\",\"new_text\":\"y\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}]}")).?;
+        gpa.free(m2);
+        try std.testing.expect((try validateToolCallArgsJson(gpa, "bash", "{\"command\":\"pwd\",\"cwd\":null,\"timeout_ms\":null}")) == null);
+    }
+
+    // M14 cwd summary + policy_sha256 binding
+    const sum = try extractToolArgsSummary(gpa, "bash", "{\"command\":\"pwd\",\"cwd\":\"sub\"}");
+    defer gpa.free(sum);
+    try std.testing.expect(std.mem.indexOf(u8, sum, "[cwd: sub]") != null);
+
+    // H9 out-of-order CollectedCall index sort before serialization
+    {
+        var b0: std.ArrayList(u8) = .empty;
+        defer b0.deinit(gpa);
+        try b0.appendSlice(gpa, "{\"path\":\"b.txt\"}");
+        var b1: std.ArrayList(u8) = .empty;
+        defer b1.deinit(gpa);
+        try b1.appendSlice(gpa, "{\"path\":\"a.txt\"}");
+        var calls = [_]CollectedCall{
+            .{ .index = 2, .id = "call_2", .name = "read", .args = b0 },
+            .{ .index = 0, .id = "call_0", .name = "read", .args = b1 },
+        };
+        sortCollectedCallsByIndex(&calls);
+        try std.testing.expectEqual(@as(u32, 0), calls[0].index);
+        try std.testing.expectEqualStrings("call_0", calls[0].id);
+        try std.testing.expectEqual(@as(u32, 2), calls[1].index);
+    }
+
+    // M14 grant binding differs across distinct cwd values
+    const sdir = try std.fs.path.join(gpa, &.{ ws_abs, ".state" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .cwd = ws_abs }, &ext, &reg);
+    defer sess.deinit();
+
+    const p1 = try planBashExecution(sess, gpa, "{\"command\":\"pwd\",\"cwd\":\"sub\"}", null);
+    defer freeTestBashPlan(gpa, p1);
+    const p2 = try planBashExecution(sess, gpa, "{\"command\":\"pwd\",\"cwd\":\".\"}", null);
+    defer freeTestBashPlan(gpa, p2);
+    const g1 = buildExecutionGrant(sess, @splat(1), "c1", "{\"command\":\"pwd\",\"cwd\":\"sub\"}", p1.decision);
+    const g2 = buildExecutionGrant(sess, @splat(1), "c1", "{\"command\":\"pwd\",\"cwd\":\".\"}", p2.decision);
+    try std.testing.expect(!std.mem.eql(u8, &g1.policy_sha256, &g2.policy_sha256));
+}
+
+test "qa rewind & validation parity: 8.5+ MiB read->edit->rewind, relative-path rewind, unread write rewind, H9 out-of-order StepCollector, and runtime/validator parity" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/sub/rel.txt", .data = "rel_orig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/unread_over.txt", .data = "before_overwrite\n" });
+
+    // 8.6 MiB file for H2 regression (8-32 MiB rewind parity)
+    var big_orig = try gpa.alloc(u8, 8 * 1024 * 1024 + 600 * 1024);
+    defer gpa.free(big_orig);
+    @memset(big_orig, 'A');
+    const marker = "UNIQUE_8_6MB_TAIL\n";
+    @memcpy(big_orig[big_orig.len - marker.len ..], marker);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/big_8_6mb.txt", .data = big_orig });
+
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const wal_path = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "qa.wal" });
+    defer gpa.free(wal_path);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "blobs" });
+    defer gpa.free(blob_dir);
+    try std.Io.Dir.cwd().createDirPath(io, blob_dir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .wal_path = wal_path,
+        .blob_dir = blob_dir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. 8.6 MiB read -> edit -> rewindToTurnWithFiles(0, true)
+    //    AND relative-path read ("./sub/rel.txt") + edit -> rewind
+    //    AND H1 prior-read write guard + read->write overwrite + new-file creation rewind deletion
+    {
+        var sched = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "r_big", .name = "read", .args_json = "{\"path\":\"big_8_6mb.txt\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "r_rel", .name = "read", .args_json = "{\"path\":\"./sub/rel.txt\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 2 }, .{ .call_id = "w_unr_deny", .name = "write", .args_json = "{\"path\":\"unread_over.txt\",\"content\":\"denied\\n\"}" });
+        const rr = try sched.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+        try std.testing.expect(!rr[1].is_error);
+        try std.testing.expect(rr[2].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, rr[2].content, "UNREAD_FILE") != null);
+
+        var sched_r2 = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched_r2.submitAtSlot(.{ .step_idx = 0, .tool_index = 3 }, .{ .call_id = "r_over", .name = "read", .args_json = "{\"path\":\"unread_over.txt\"}" });
+        const rr2 = try sched_r2.joinAll();
+        try std.testing.expect(!rr2[0].is_error);
+
+        var sched2 = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "e_big", .name = "edit", .args_json = "{\"path\":\"big_8_6mb.txt\",\"old_text\":\"UNIQUE_8_6MB_TAIL\",\"new_text\":\"PATCHED_8_6MB_TAIL\"}" });
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 1 }, .{ .call_id = "e_rel", .name = "edit", .args_json = "{\"path\":\"./sub/rel.txt\",\"old_text\":\"rel_orig\",\"new_text\":\"rel_new\"}" });
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 2 }, .{ .call_id = "w_over", .name = "write", .args_json = "{\"path\":\"unread_over.txt\",\"content\":\"after_overwrite\\n\"}" });
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 3 }, .{ .call_id = "w_new", .name = "write", .args_json = "{\"path\":\"created_new.txt\",\"content\":\"delete_me_on_rewind\\n\"}" });
+        const er = try sched2.joinAll();
+        try std.testing.expect(!er[0].is_error);
+        try std.testing.expect(!er[1].is_error);
+        try std.testing.expect(!er[2].is_error);
+        try std.testing.expect(!er[3].is_error);
+
+        const rw = try sess.rewindToTurnWithFiles(0, true);
+        try std.testing.expect(rw.files_restored);
+        try std.testing.expectEqual(@as(usize, 4), rw.restored_file_count);
+
+        const big_after = try tmp.dir.readFileAlloc(io, "ws/big_8_6mb.txt", gpa, .limited(10 * 1024 * 1024));
+        defer gpa.free(big_after);
+        try std.testing.expectEqualSlices(u8, big_orig, big_after);
+
+        const rel_after = try tmp.dir.readFileAlloc(io, "ws/sub/rel.txt", gpa, .limited(256));
+        defer gpa.free(rel_after);
+        try std.testing.expectEqualStrings("rel_orig\n", rel_after);
+
+        const unr_after = try tmp.dir.readFileAlloc(io, "ws/unread_over.txt", gpa, .limited(256));
+        defer gpa.free(unr_after);
+        try std.testing.expectEqualStrings("before_overwrite\n", unr_after);
+
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "ws/created_new.txt", .{}));
+    }
+
+    // 2. Validation parity: line_numbers/replace_all bad types, >i64 float, background:"false" runtime parity
+    {
+        for ([_][]const u8{
+            "{\"path\":\"a.txt\",\"line_numbers\":\"maybe\"}",
+        }) |bad_read| {
+            const msg = (try validateToolCallArgsJson(gpa, "read", bad_read)) orelse return error.TestUnexpectedResult;
+            gpa.free(msg);
+        }
+        for ([_][]const u8{
+            "{\"path\":\"a.txt\",\"old_text\":\"a\",\"new_text\":\"b\",\"replace_all\":123}",
+            "{\"path\":\"a.txt\",\"edits\":null}",
+        }) |bad_edit| {
+            const msg = (try validateToolCallArgsJson(gpa, "edit", bad_edit)) orelse return error.TestUnexpectedResult;
+            gpa.free(msg);
+        }
+        const big_float_msg = (try validateToolCallArgsJson(gpa, "read", "{\"path\":\"a.txt\",\"offset\":1e20}")) orelse return error.TestUnexpectedResult;
+        gpa.free(big_float_msg);
+
+        // background:"false" accepted by BOTH validateToolCallArgsJson and executeBash runtime!
+        try std.testing.expect((try validateToolCallArgsJson(gpa, "bash", "{\"command\":\"echo parity\",\"background\":\"false\"}")) == null);
+        var sched = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "b_bg_str",
+            .name = "bash",
+            .args_json = "{\"command\":\"echo parity\",\"background\":\"false\"}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+        });
+        const br = try sched.joinAll();
+        try std.testing.expect(!br[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, br[0].content, "parity") != null);
+    }
+
+    // 3. H9: StepCollector receives index=2 before index=0; sortCollectedCallsByIndex orders execution 0 -> 2
+    {
+        var sc = StepCollector.init(sess, l2);
+        try StepCollector.onDelta(&sc, .{ .tool_begin = .{ .index = 2, .id = "call_2", .name = "write" } });
+        try StepCollector.onDelta(&sc, .{ .tool_args = .{ .index = 2, .chunk = "{\"path\":\"seq.txt\",\"content\":\"second\\n\"}" } });
+        try StepCollector.onDelta(&sc, .{ .tool_begin = .{ .index = 0, .id = "call_0", .name = "write" } });
+        try StepCollector.onDelta(&sc, .{ .tool_args = .{ .index = 0, .chunk = "{\"path\":\"seq.txt\",\"content\":\"first\\n\"}" } });
+        sortCollectedCallsByIndex(sc.calls.items);
+        try std.testing.expectEqual(@as(u32, 0), sc.calls.items[0].index);
+        try std.testing.expectEqual(@as(u32, 2), sc.calls.items[1].index);
+        var emitted_done = false;
+        _ = try executeToolBatch(sess, l2, 1, 0, 1, "{}", sc.calls.items, &emitted_done);
+        const seq_disk = try tmp.dir.readFileAlloc(io, "ws/seq.txt", gpa, .limited(256));
+        defer gpa.free(seq_disk);
+        // call_0 executed first ("first"), call_2 executed second ("second")
+        try std.testing.expectEqualStrings("second\n", seq_disk);
+    }
+}
+
+test "qa Pass-2 agent integration: runModelStep sorts out-of-order calls and fails on content_filter" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const MockStepServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        mode: enum { unordered_tools, content_filter },
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch return) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = self.gpa.alloc(u8, clen) catch return;
+                defer self.gpa.free(body);
+                _ = r.interface.readSliceAll(body) catch return;
+            }
+            const sse = switch (self.mode) {
+                .unordered_tools => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"id_two\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]}}]}\n\n" ++
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_zero\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n" ++
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                    "data: [DONE]\n\n",
+                .content_filter => "data: {\"choices\":[{\"delta\":{\"content\":\"blocked\"}}]}\n\n" ++
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n" ++
+                    "data: [DONE]\n\n",
+            };
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch return;
+            w.interface.flush() catch {};
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws_abs);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.initProfile(gpa, .core, false);
+    defer reg.deinit();
+
+    // 1. Out-of-order tool_calls collected and sorted deterministically inside runModelStep
+    {
+        const wal1 = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "step1.wal" });
+        defer gpa.free(wal1);
+        const blob1 = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "blobs1" });
+        defer gpa.free(blob1);
+        try std.Io.Dir.cwd().createDirPath(io, blob1);
+
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+        var mock: MockStepServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .unordered_tools };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, MockStepServer.run, .{&mock});
+
+        const sess = try Session.create(&allocs, io, .{
+            .endpoint_url = endpoint,
+            .model = "test-model",
+            .cwd = ws_abs,
+            .wal_path = wal1,
+            .blob_dir = blob1,
+            .interactive_mode = false,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        try sess.setConfigKey("mcp.enabled", "true", false);
+        try std.testing.expect(sess.mcp_restart_required);
+        try sess.setConfigKey("mcp.enabled", "false", false);
+        try std.testing.expect(!sess.mcp_restart_required);
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const l2 = arena.allocator();
+        var sc = StepCollector.init(sess, l2);
+        const tok1 = sess.cancel_scope.beginEpoch(io, 0);
+        defer sess.cancel_scope.clearActiveEpoch(io, tok1.epoch);
+        const outcome = try runModelStep(sess, l2, 1, 0, tok1, &sc);
+        try grp.await(io);
+        switch (outcome) {
+            .ok => {},
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 2), sc.calls.items.len);
+        try std.testing.expectEqual(@as(u16, 0), sc.calls.items[0].index);
+        try std.testing.expectEqualStrings("id_zero", sc.calls.items[0].id);
+        try std.testing.expectEqual(@as(u16, 2), sc.calls.items[1].index);
+        try std.testing.expectEqualStrings("id_two", sc.calls.items[1].id);
+    }
+
+    // 2. content_filter fails cleanly in runModelStep without saving history
+    {
+        const wal2 = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "step2.wal" });
+        defer gpa.free(wal2);
+        const blob2 = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "blobs2" });
+        defer gpa.free(blob2);
+        try std.Io.Dir.cwd().createDirPath(io, blob2);
+
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+        var mock: MockStepServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .content_filter };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, MockStepServer.run, .{&mock});
+
+        const sess = try Session.create(&allocs, io, .{
+            .endpoint_url = endpoint,
+            .model = "test-model",
+            .cwd = ws_abs,
+            .wal_path = wal2,
+            .blob_dir = blob2,
+            .interactive_mode = false,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const l2 = arena.allocator();
+        var sc = StepCollector.init(sess, l2);
+        const tok2 = sess.cancel_scope.beginEpoch(io, 0);
+        defer sess.cancel_scope.clearActiveEpoch(io, tok2.epoch);
+        const outcome = try runModelStep(sess, l2, 1, 0, tok2, &sc);
+        try grp.await(io);
+        switch (outcome) {
+            .stopped => |st| {
+                try std.testing.expect(st.status == .failed);
+                try std.testing.expect(std.mem.indexOf(u8, st.err_msg, "content_filter") != null);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
+    }
+}
+
+test "qa Pass-4 audit: C2 approval binding & N4 sequential multi-rewind across atomic replaces" {
+    if (comptime builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.state/blobs");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const wal_path = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "n4.wal" });
+    defer gpa.free(wal_path);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "blobs" });
+    defer gpa.free(blob_dir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.initProfile(gpa, .core, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:1/v1",
+        .model = "test-model",
+        .cwd = ws_abs,
+        .wal_path = wal_path,
+        .blob_dir = blob_dir,
+        .interactive_mode = false,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var l2_arena = std.heap.ArenaAllocator.init(gpa);
+    defer l2_arena.deinit();
+    const l2 = l2_arena.allocator();
+
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 0, .msg_count = 0, .edit_snapshot_idx = 0 });
+    // Turn 1: create seq.txt
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "n4_w1",
+            .name = "write",
+            .args_json = "{\"path\":\"seq.txt\",\"content\":\"v1\\n\"}",
+            .cwd = ws_abs,
+        });
+        const r = try sc.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 1, .msg_count = 0, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+    }
+    // Turn 2: edit seq.txt -> v2
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "n4_e2",
+            .name = "edit",
+            .args_json = "{\"path\":\"seq.txt\",\"old_text\":\"v1\",\"new_text\":\"v2\"}",
+            .cwd = ws_abs,
+        });
+        const r = try sc.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 2, .msg_count = 0, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+    }
+    // Turn 3: edit seq.txt -> v3
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "n4_e3",
+            .name = "edit",
+            .args_json = "{\"path\":\"seq.txt\",\"old_text\":\"v2\",\"new_text\":\"v3\"}",
+            .cwd = ws_abs,
+        });
+        const r = try sc.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 3, .msg_count = 0, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+    }
+
+    // Rewind 3 -> 2 -> 1 -> 0 sequentially without ExternalEdit inode mismatch
+    _ = try sess.rewindScoped(2, true, true);
+    const d2 = try tmp.dir.readFileAlloc(io, "ws/seq.txt", gpa, .limited(256));
+    defer gpa.free(d2);
+    try std.testing.expectEqualStrings("v2\n", d2);
+
+    _ = try sess.rewindScoped(1, true, true);
+    const d1 = try tmp.dir.readFileAlloc(io, "ws/seq.txt", gpa, .limited(256));
+    defer gpa.free(d1);
+    try std.testing.expectEqualStrings("v1\n", d1);
+
+    _ = try sess.rewindScoped(0, true, true);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "ws/seq.txt", .{}));
+
+    // C2: external target binding + normal Session.create workspace identity check when call.cwd != null
+    const outside_target = try std.fs.path.join(gpa, &.{ ws_abs, "..", "ext_bound.txt" });
+    defer gpa.free(outside_target);
+    const bt_ext = try tools.captureApprovedTargetBinding(io, l2, ws_abs, outside_target);
+    try std.testing.expect(!bt_ext.inside_workspace);
+    const r_ws_id = try std.json.Stringify.valueAlloc(l2, .{
+        .path = "bound_ok.txt",
+        .content = "ok",
+    }, .{});
+    const bt_ws = try tools.captureApprovedTargetBinding(io, l2, ws_abs, "bound_ok.txt");
+    var sc_ok = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+    try sc_ok.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
+        .call_id = "c2_ok",
+        .name = "write",
+        .args_json = r_ws_id,
+        .cwd = ws_abs,
+        .require_inside_workspace = true,
+        .approved_target = bt_ws,
+    });
+    const r_ok = try sc_ok.joinAll();
+    try std.testing.expect(!r_ok[0].is_error);
+
+    // N4 Pass-5: identical-bytes external atomic replace breaks snapshot inode continuity even after agent re-read + edit
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/cont.txt", .data = "same_bytes\n" });
+    var cp_base: usize = sess.jobs.edit_snapshots.items.len;
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 10, .msg_count = 0, .edit_snapshot_idx = cp_base });
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 10, .tool_index = 0 }, .{ .call_id = "cont_r1", .name = "read", .args_json = "{\"path\":\"cont.txt\"}", .cwd = ws_abs });
+        _ = try sc.joinAll();
+        var sc2 = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc2.submitAtSlot(.{ .step_idx = 10, .tool_index = 1 }, .{ .call_id = "cont_e1", .name = "edit", .args_json = "{\"path\":\"cont.txt\",\"old_text\":\"same_bytes\",\"new_text\":\"v2_bytes\"}", .cwd = ws_abs });
+        const rr = try sc2.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+        cp_base = sess.jobs.edit_snapshots.items.len;
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 11, .msg_count = 0, .edit_snapshot_idx = cp_base });
+    }
+    // External atomic replace with IDENTICAL bytes ("v2_bytes\n") -> new inode
+    {
+        var at = try tmp.dir.createFileAtomic(io, "ws/cont.txt", .{ .replace = true });
+        defer at.deinit(io);
+        try at.file.writeStreamingAll(io, "v2_bytes\n");
+        try at.replace(io);
+    }
+    // Agent re-reads & edits v2_bytes -> v3_bytes, then user rewinds sequentially 11 -> 10: must STILL fail on 10!
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 11, .tool_index = 0 }, .{ .call_id = "cont_r2", .name = "read", .args_json = "{\"path\":\"cont.txt\"}", .cwd = ws_abs });
+        _ = try sc.joinAll();
+        var sc2 = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc2.submitAtSlot(.{ .step_idx = 11, .tool_index = 1 }, .{ .call_id = "cont_e2", .name = "edit", .args_json = "{\"path\":\"cont.txt\",\"old_text\":\"v2_bytes\",\"new_text\":\"v3_bytes\"}", .cwd = ws_abs });
+        const rr = try sc2.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+    }
+    try std.testing.expectError(error.ExternalEdit, sess.rewindScoped(10, true, true));
+    // Stepping one turn at a time (11 then 10) must NOT erase turn 10's conflict!
+    _ = try sess.rewindScoped(11, true, true);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindScoped(10, true, true));
+
+    // MCP tools_available reflects disabled state accurately
+    try sess.setConfigKey("mcp.enabled", "false", false);
+    const mcp_st_json = try sess.formatMcpStatusJson(gpa);
+    defer gpa.free(mcp_st_json);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_st_json, "\"tools_available\":false") != null);
 }
 
 test "exhaustive 0..N FailingAllocator: Session.spawn(.worktree), prepareWorktreeIsolation, and Session.sendInput never leak or return WriteFailed" {
