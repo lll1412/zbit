@@ -1238,6 +1238,9 @@ pub const Layout = struct {
     pub const composer_pad_min_height: u16 = 14;
     pub const composer_border_min_height: u16 = 10;
     pub const composer_gap_min_height: u16 = 10;
+    // Use the terminal height, never the transient space left by the composer or overlays.
+    pub const roomy_timeline_min_rows: u16 = 28;
+    pub const turn_gap_rows: usize = 2;
     pub const user_msg_fold_lines: usize = 12;
     pub const timeline_width_focused: u16 = 76;
     pub const sidebar_min_cols: u16 = 120;

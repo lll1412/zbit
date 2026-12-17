@@ -1336,7 +1336,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         !state.pending_approval.?.deny_note_active and
         state.approval_preview.fullscreen and
         state.approval_preview.forApproval(state.pending_approval.?.approval_id) != null;
-    const top_gap: u16 = if (state.focus_layout and top_hdr_rows > 0 and win.height >= 20) 1 else 0;
+    const roomy = state.focus_layout and win.height >= Layout.roomy_timeline_min_rows;
+    // In roomy mode the first prompt owns this row as its top padding.
+    const top_gap: u16 = if (state.focus_layout and !roomy and top_hdr_rows > 0 and win.height >= 20) 1 else 0;
     // Settings float above the transcript. Keep the same scroll anchor as the
     // composer, including a multi-line draft, throughout the panel stack.
     if (show_composer and !list_open) state.composer_rows = composer_chrome_from_bottom -| Layout.bottom_bar_rows + strip_rows;
@@ -1359,6 +1361,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const tl_auto: *bool = if (is_root_tl) &state.auto_scroll else &state.child_view.auto_scroll;
         const tl_anchor: *?state_mod.ScrollAnchor = if (is_root_tl) &state.scroll_anchor else &state.child_view.scroll_anchor;
 
+        if (tl_auto.* or tl_vp.scroll_offset != tl_cache.last_scroll_offset) tl_cache.follow_after_fold = false;
         if (is_root_tl and state.preserve_scroll_anchor_once) {
             state.preserve_scroll_anchor_once = false;
         } else if (tl_auto.*) {
@@ -1369,6 +1372,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             layout.captureScrollAnchorFor(tl_cache, tl_vp, tl_anchor);
         }
 
+        tl_cache.setRoomy(roomy);
         const prev_misses = tl_cache.misses;
         const prev_tail_gen = tl_cache.tail_generation;
         const prev_tail_tenth = tl_cache.tail_working_tenth;
@@ -1440,7 +1444,10 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             (tl_cache.tail_body_w != prev_tail_bw) or
             (tl_cache.tail_card_w != prev_tail_cw);
         if (!tl_auto.* and (cache_rebuilt or tail_rebuilt)) {
-            if (tl_anchor.*) |anch| layout.restoreScrollAnchorFor(tl_cache, tl_vp, anch, body_h);
+            // A sticky prompt consumes a row. Clamping to the full body here
+            // loses the bottom line when the banner survives a fold toggle.
+            const prev_h = if (tl_cache.last_vis_body_h == 0) body_h else tl_cache.last_vis_body_h;
+            if (tl_anchor.*) |anch| layout.restoreScrollAnchorFor(tl_cache, tl_vp, anch, prev_h);
         }
 
         const probe_off: usize = if (tl_auto.*)
@@ -1474,6 +1481,13 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             @min(tl_vp.scroll_offset, total - vis_body_h)
         else
             0;
+        // A fold only pauses following when its details push content off-screen.
+        // Restore it as soon as the end fits again, unless the user scrolled.
+        if (tl_cache.follow_after_fold and scroll_off + vis_body_h >= total) {
+            tl_cache.follow_after_fold = false;
+            tl_auto.* = true;
+            tl_anchor.* = null;
+        }
         tl_vp.scroll_offset = scroll_off;
         tl_cache.last_scroll_offset = scroll_off;
         tl_cache.last_vis_body_h = vis_body_h;
@@ -1551,6 +1565,10 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }
             switch (vr.vkind) {
                 .blank => {},
+                .user_padding => {
+                    const pad = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
+                    pad.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sentMessageStyle(tokens, true) });
+                },
                 .folded_turn => {
                     const row_win = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
                     const band = if (state.focus_layout) sentMessageStyle(tokens, true) else tokens.barStyle();

@@ -46,6 +46,7 @@ const slashCmdHasArgPicker = comp.slashCmdHasArgPicker;
 pub const VisualRowKind = enum {
     blank,
     folded_turn,
+    user_padding,
     user_message,
     activity_summary,
     thinking_header,
@@ -617,6 +618,7 @@ pub const TableGeometry = struct {
 };
 
 pub const VisualRowCache = struct {
+    roomy: bool = false,
     tail_table: TableGeometry = .{},
     arena: ?std.heap.ArenaAllocator = null,
     key: VisualRowCacheKey = .{},
@@ -665,9 +667,18 @@ pub const VisualRowCache = struct {
     tail_valid: bool = false,
 
     // Last rendered viewport snapshot for ScrollAnchor vs user scroll disambiguation
+    follow_after_fold: bool = false,
     last_scroll_offset: usize = 0,
     last_vis_body_h: u16 = 0,
     last_total_rows: usize = 0,
+
+    // Only crossing the breakpoint changes row geometry. All four segments
+    // must agree, including a cached prefix that may be extended next turn.
+    pub fn setRoomy(self: *VisualRowCache, roomy: bool) void {
+        if (self.roomy == roomy) return;
+        self.roomy = roomy;
+        self.invalidate();
+    }
 
     pub fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
@@ -695,6 +706,7 @@ pub const VisualRowCache = struct {
         self.tail_rows = &.{};
         self.total_turns = 0;
         self.last_turn_id = 0;
+        self.follow_after_fold = false;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
         self.last_total_rows = 0;
@@ -729,6 +741,7 @@ pub const VisualRowCache = struct {
         self.prefix_turn_meta = &.{};
         self.prefix_focus_items = &.{};
         self.tail_rows = &.{};
+        self.follow_after_fold = false;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
         self.last_total_rows = 0;

@@ -3641,13 +3641,155 @@ test "friendly errors: every mapped name has a short status text and a sentence,
     }
 }
 
-fn expectTurnGap(h: *Harness, before: []const u8, after: []const u8) !void {
+fn expectTurnGap(h: *Harness, before: []const u8, after: []const u8, empty_rows: u16) !void {
     const top = (try locate(h, before)).row;
-    try std.testing.expectEqual(top + 2, (try locate(h, after)).row);
-    for (h.state.visible_body_x0..h.state.visible_body_x1) |x| {
-        const cell = h.vx.screen.readCell(@intCast(x), top + 1).?;
-        try std.testing.expect(std.mem.trim(u8, cell.char.grapheme, " ").len == 0);
+    try std.testing.expectEqual(top + empty_rows + 1, (try locate(h, after)).row);
+    for (top + 1..top + 1 + empty_rows) |y| {
+        for (h.state.visible_body_x0..h.state.visible_body_x1) |x| {
+            const cell = h.vx.screen.readCell(@intCast(x), @intCast(y)).?;
+            try std.testing.expect(std.mem.trim(u8, cell.char.grapheme, " ").len == 0);
+        }
     }
+}
+
+test "workbench turn spacing follows terminal height across cached, pending and wrapped messages" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 74, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.theme_mode = .light;
+    h.state.shimmer_enabled = false;
+    const t = h.state.tokens();
+    try h.state.md.appendUserMessage(gpa, "first prompt\nsecond line");
+    try h.state.md.feedText(gpa, "first answer\n");
+    try h.state.md.appendUserMessage(gpa, "follow up");
+    h.state.is_running = true;
+    try h.render();
+    for ([_]u16{ 32, 28, 27, 20, 28, 24, 34 }) |rows| {
+        try h.vx.resize(gpa, &h.out.writer, .{ .cols = 74, .rows = rows, .x_pixel = 0, .y_pixel = 0 });
+        try h.render();
+        const full = rows >= 28;
+        const start = try locate(&h, "first prompt");
+        const end = try locate(&h, "second line");
+        const next = try locate(&h, "follow up");
+        try std.testing.expectEqual(@as(u16, 2), start.row);
+        try std.testing.expectEqual(start.row + 1, end.row);
+        try expectTurnGap(&h, "second line", "first answer", if (full) 2 else 1);
+        try expectTurnGap(&h, "first answer", "follow up", if (full) 3 else 2);
+        try expectTurnGap(&h, "follow up", "●", if (full) 2 else 1);
+        for ([_]u16{ start.row - 1, end.row + 1, next.row - 1, next.row + 1 }) |y| {
+            try std.testing.expectEqual(if (full) t.bg_input else t.bg_canvas, h.vx.screen.readCell(start.col, y).?.style.bg);
+        }
+        try std.testing.expectEqual(t.bg_canvas, h.vx.screen.readCell(start.col, next.row - 2).?.style.bg);
+    }
+    const pending = try locate(&h, "●");
+    try h.state.md.feedText(gpa, "\nreply");
+    try h.render();
+    try std.testing.expectEqual(pending.row, (try locate(&h, "reply")).row);
+    try h.state.md.feedText(gpa, " complete\n");
+    try h.render();
+    try std.testing.expectEqual(pending.row, (try locate(&h, "reply complete")).row);
+}
+
+test "workbench turn spacing keeps child output tight, bridges detail groups and restores collapsed rows" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    try h.state.md.appendUserMessage(gpa, "check files");
+    try h.state.md.feedThinking(gpa, "find both");
+    for ([_][]const u8{ "one.txt", "two.txt" }, [_][]const u8{ "alpha", "beta" }) |name, result| {
+        try h.state.md.appendToolStartWithTarget(gpa, name, "read", name);
+        try h.state.md.appendToolEndWithTarget(gpa, name, "read", name, false, result);
+    }
+    try h.state.md.feedText(gpa, "all done\n");
+    try h.render();
+    const summary = try locate(&h, "已完成 3 步");
+    const answer = try locate(&h, "all done");
+    for ([_]u16{ 32, 24, 28 }) |rows| {
+        try h.vx.resize(gpa, &h.out.writer, .{ .cols = 80, .rows = rows, .x_pixel = 0, .y_pixel = 0 });
+        try h.render();
+        const mark = try locate(&h, "已完成 3 步");
+        h.state.setGlobalDetailFold(.expanded);
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "已完成 3 步"));
+        const step: u16 = if (rows >= 28) 2 else 1;
+        const one = try locate(&h, "one.txt");
+        const two = try locate(&h, "two.txt");
+        try std.testing.expectEqual((try locate(&h, "find both")).row + step, one.row);
+        try std.testing.expectEqual(one.row + 1, (try locate(&h, "alpha")).row);
+        try std.testing.expectEqual(one.row + 1 + step, two.row);
+        try std.testing.expectEqual(two.row + 1, (try locate(&h, "beta")).row);
+        if (step == 2) {
+            try std.testing.expectEqualStrings("│", h.vx.screen.readCell(h.state.visible_body_x0, two.row - 1).?.char.grapheme);
+        }
+        try expectTurnGap(&h, "beta", "all done", 1);
+        h.state.setGlobalDetailFold(.collapsed);
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "已完成 3 步"));
+        try expectTurnGap(&h, "已完成 3 步", "all done", 1);
+    }
+    try std.testing.expectEqual(summary, try locate(&h, "已完成 3 步"));
+    try std.testing.expectEqual(answer, try locate(&h, "all done"));
+}
+
+test "workbench expanding output taller than the room below it keeps its header visible and restores follow" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |by_click| {
+        var h = try Harness.init(gpa, std.testing.io, 80, 20);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.timeline_prefs = TuiAppState.focus_defaults;
+        try h.state.md.appendUserMessage(gpa, "first");
+        try h.state.md.feedText(gpa, "a\nb\nc\n");
+        try h.state.md.appendUserMessage(gpa, "second");
+        try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "example.txt");
+        try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "example.txt", false, "detail A\nB\nC\nD\nE\nF\nG\nH\nI\nJ");
+        try h.state.md.feedText(gpa, "done\n");
+        try h.render();
+        const target = try locate(&h, "example.txt");
+        const answer = try locate(&h, "done");
+        for ([_]bool{ true, false }) |expanded| {
+            if (by_click) try clickAt(&h, target.col, target.row) else try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+            try h.render();
+            try std.testing.expectEqual(target, try locate(&h, "example.txt"));
+            try std.testing.expectEqual(expanded, try h.screenHas("detail A"));
+            if (expanded) {
+                try h.render();
+                try std.testing.expectEqual(target, try locate(&h, "example.txt"));
+            }
+        }
+        try std.testing.expectEqual(answer, try locate(&h, "done"));
+        try std.testing.expect(h.state.auto_scroll);
+    }
+}
+
+test "workbench closing global details restores the entire viewport with a sticky prompt" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 40, 20);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    try h.state.md.appendUserMessage(gpa, "first");
+    try h.state.md.feedThinking(gpa, "inspect");
+    try h.state.md.feedText(gpa, "hello\n");
+    try h.state.md.appendUserMessage(gpa, "second");
+    try h.state.md.feedThinking(gpa, "lookup");
+    try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "file.txt");
+    try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "file.txt", false, "result");
+    try h.state.md.feedText(gpa, "reply\n\n## Title\n- One\n- Two\n");
+    try h.render();
+    const bottom = try locate(&h, "Two");
+    const mark = try locate(&h, "已完成 2 步");
+    try std.testing.expect(h.state.timeline_vp.scroll_offset > 0);
+    for (0..2) |_| {
+        try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+        try h.render();
+        try std.testing.expectEqual(mark, try locate(&h, "已完成 2 步"));
+    }
+    try std.testing.expectEqual(bottom, try locate(&h, "Two"));
+    try std.testing.expect(h.state.auto_scroll);
 }
 
 test "workbench turn spacing survives a file summary, streamed whitespace and the next turn" {
@@ -3664,9 +3806,9 @@ test "workbench turn spacing survives a file summary, streamed whitespace and th
     try h.state.md.appendToolEndWithTarget(gpa, "w", "write", "config.zig", false, "saved");
     try h.state.md.feedText(gpa, "\n\n  \n已保存");
     try h.render();
-    try expectTurnGap(&h, "检查配置", "已完成 2 步");
-    try expectTurnGap(&h, "已完成 2 步", "已保存");
-    try expectTurnGap(&h, "已保存", "• config.zig");
+    try expectTurnGap(&h, "检查配置", "已完成 2 步", 2);
+    try expectTurnGap(&h, "已完成 2 步", "已保存", 1);
+    try expectTurnGap(&h, "已保存", "• config.zig", 1);
     const answer = try locate(&h, "已保存");
     const summary = try locate(&h, "• config.zig");
     try h.state.md.feedText(gpa, "\n\n \n\n");
@@ -3678,7 +3820,7 @@ test "workbench turn spacing survives a file summary, streamed whitespace and th
     h.state.is_running = true;
     try h.render();
     try std.testing.expectEqual(summary, try locate(&h, "• config.zig"));
-    try expectTurnGap(&h, "• config.zig", "下一个问题");
+    try expectTurnGap(&h, "• config.zig", "下一个问题", 3);
     const pending = try locate(&h, "●");
     try h.state.md.feedText(gpa, "\n\n");
     try h.render();
@@ -3687,11 +3829,11 @@ test "workbench turn spacing survives a file summary, streamed whitespace and th
     h.state.is_running = false;
     try h.render();
     try std.testing.expectEqual(pending.row, (try locate(&h, "直接答复")).row);
-    try expectTurnGap(&h, "下一个问题", "直接答复");
-    try expectTurnGap(&h, "直接答复", "第二段");
+    try expectTurnGap(&h, "下一个问题", "直接答复", 2);
+    try expectTurnGap(&h, "直接答复", "第二段", 1);
     try h.state.md.appendUserMessage(gpa, "第三问");
     try h.render();
-    try expectTurnGap(&h, "第二段", "第三问");
+    try expectTurnGap(&h, "第二段", "第三问", 3);
 }
 
 test "workbench turn spacing at a cached boundary keeps tool blocks apart and code whitespace intact" {
@@ -3708,12 +3850,12 @@ test "workbench turn spacing at a cached boundary keeps tool blocks apart and co
     try std.testing.expect(h.state.row_cache.stable_valid);
     try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "main.zig");
     try h.render();
-    try expectTurnGap(&h, "先查文件", "读取文件");
+    try expectTurnGap(&h, "先查文件", "读取文件", 1);
     try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "main.zig", false, "ok");
     try h.state.md.feedText(gpa, "\n\n## 结果");
     try h.render();
     const title = try locate(&h, "结果");
-    try expectTurnGap(&h, "读取文件", "结果");
+    try expectTurnGap(&h, "读取文件", "结果", 1);
     try h.state.md.feedText(gpa, "\n\n- 正常\n\n```zig\nalpha\n\nbeta\n```\n");
     try h.render();
     try std.testing.expectEqual(title, try locate(&h, "结果"));
@@ -3734,7 +3876,7 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try h.render();
         const prompt = try locate(&h, "问题");
         const mark = try locate(&h, "⠋");
-        try std.testing.expectEqual(prompt.row + 2, mark.row);
+        try std.testing.expectEqual(prompt.row + 3, mark.row);
         try std.testing.expectEqual(prompt.col, mark.col + 2);
         try std.testing.expect(!try h.screenHas("等待响应"));
         try std.testing.expect(!try h.screenHas("思考中"));
@@ -3770,7 +3912,7 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try h.render();
         try std.testing.expectEqual(mark, try locate(&h, "✓ 思考完成"));
         try std.testing.expectEqual(mark.row + 1, (try locate(&h, "first line")).row);
-        try expectTurnGap(&h, "more", "正文开始");
+        try expectTurnGap(&h, "more", "正文开始", 1);
         try clickAt(&h, mark.col, mark.row);
         try h.render();
         try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
@@ -3791,7 +3933,7 @@ test "workbench uses the same text column for the prompt, direct answer, heading
         const pending = try locate(&h, "●");
         try h.state.md.feedText(gpa, "介绍");
         try h.render();
-        try std.testing.expectEqual(sent.row + 2, pending.row);
+        try std.testing.expectEqual(sent.row + 3, pending.row);
         try std.testing.expectEqual(pending.row, (try locate(&h, "介绍")).row);
         try std.testing.expect(!try h.screenHas("思考完成"));
         try h.state.md.feedText(gpa, "内容\n\n# 标题\n## 子标题\n- **项目** 一\n- 读文件");
@@ -3855,9 +3997,9 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     h.state.is_running = true;
     try h.render();
     const second = try locate(&h, "继续");
-    try std.testing.expectEqual(answer.row + 2, second.row);
+    try std.testing.expectEqual(answer.row + 4, second.row);
     try std.testing.expectEqual(answer.col, second.col);
-    try std.testing.expectEqual(second.row + 2, (try locate(&h, "●")).row);
+    try std.testing.expectEqual(second.row + 3, (try locate(&h, "●")).row);
 }
 
 test "workbench preserves wrapped list and quote alignment when streaming commits the line" {

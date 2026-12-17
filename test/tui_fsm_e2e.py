@@ -456,8 +456,8 @@ def sc_turn_anchor(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None
         p.wait_for(lambda s: any(g in s.full_text() for g in spinners), desc="pending marker")
         prompt = next(i for i in range(rows) if "ctl anchor" in p.screen.row_text(i))
         col = p.screen.row_text(prompt).index("ctl anchor")
-        status = prompt + 2
-        assert not p.screen.row_text(prompt + 1).strip(), txt(p)
+        status = prompt + (3 if rows >= 28 else 2)
+        assert all(not p.screen.row_text(i).strip() for i in range(prompt + 1, status)), txt(p)
         line = p.screen.row_text(status)
         assert col >= 2 and len(line.strip()) == 1 and line[col - 2] in spinners, txt(p)
         mock.push("think", "first thought")
@@ -481,19 +481,21 @@ def sc_turn_anchor(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None
 
 
 def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
-    """Keep exactly one empty row between blocks, including across a turn boundary."""
+    """Measure the same text anchors while streaming, unfolding, refolding and resizing."""
     mock.hold_chat = True
     with h.session(cols, rows) as p:
         def row(label: str) -> int:
-            for i in range(rows):
+            for i in range(p.screen.rows):
                 if label in p.screen.row_text(i):
                     return i
             raise AssertionError(f"missing {label!r} in frame:\n{txt(p)}")
 
-        def gap(before: str, after: str) -> None:
+        def gap(before: str, after: str, distance: int = 2) -> None:
             r = row(before)
-            assert row(after) == r + 2 and not p.screen.row_text(r + 1).strip(), txt(p)
+            assert row(after) == r + distance, txt(p)
+            assert all(not p.screen.row_text(i).strip() for i in range(r + 1, r + distance)), txt(p)
 
+        response = 3 if rows >= 28 else 2
         wait_ready(p)
         send(p, "Inspect file")
         wait_until(lambda: mock.ctl_open == 1, desc="first request")
@@ -503,30 +505,46 @@ def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> Non
         wait_until(lambda: mock.ctl_requests == 2, desc="tool result")
         mock.push("text", "Found contents")
         see(p, "Found contents")
-        gap("Inspect file", "Completed 2 steps")
+        gap("Inspect file", "Completed 2 steps", response)
         gap("Completed 2 steps", "Found contents")
-        mock.push("text", "\n\n\n")
-        mock.push("done")
-        wait_idle(p)
+        anchor = row("Completed 2 steps")
+        answer = row("Found contents")
         p.write(b"\x0f")
         see(p, "initial line")
-        gap("Inspect file", "Completed 2 steps")
+        assert row("Completed 2 steps") == anchor, txt(p)
+        assert row("Read a.txt") == row("Looking for file") + response - 1, txt(p)
+        gap("Inspect file", "Completed 2 steps", response)
         assert row("initial line") == row("Read a.txt") + 1, txt(p)
         gap("initial line", "Found contents")
+        expanded_answer = row("Found contents")
+        mock.push("text", " now.\n\n\n")
+        see(p, "Found contents now.")
+        mock.push("done")
+        wait_idle(p)
+        assert row("Found contents now.") == expanded_answer, txt(p)
+        assert row("Completed 2 steps") == anchor, txt(p)
         p.write(b"\x0f")
         not_see(p, "initial line")
         gap("Completed 2 steps", "Found contents")
+        assert row("Completed 2 steps") == anchor and row("Found contents") == answer, txt(p)
         send(p, "Another question")
         wait_until(lambda: mock.ctl_requests == 3, desc="follow-up")
         see(p, "Another question")
-        gap("Found contents", "Another question")
+        gap("Found contents", "Another question", response + 1)
         mock.push("text", "\n\nDirect response")
         see(p, "Direct response")
-        gap("Another question", "Direct response")
+        gap("Another question", "Direct response", response)
         mock.push("done")
         wait_idle(p)
-        gap("Found contents", "Another question")
-        gap("Another question", "Direct response")
+        gap("Found contents", "Another question", response + 1)
+        gap("Another question", "Direct response", response)
+        for height in (27, 28, rows):
+            resize(p, cols, height)
+            see(p, "Direct response")
+            distance = 3 if height >= 28 else 2
+            gap("Inspect file", "Completed 2 steps", distance)
+            gap("Found contents", "Another question", distance + 1)
+            gap("Another question", "Direct response", distance)
 
 
 def sc_double_ctrl_c_exit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:

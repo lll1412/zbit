@@ -262,6 +262,7 @@ pub fn handleMouseEventWithClient(
                         }
                         if (hit.fold_key) |fk| {
                             try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
+                            if (hit.fold_is_folded) layout_mod.anchorExpansion(state, fk);
                             state.immediate_render_needed = true;
                             return;
                         }
