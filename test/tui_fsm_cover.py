@@ -618,7 +618,14 @@ class Driver:
             if event_id == "sse_text":
                 m.push("text", "streamed chunk\n")
             elif event_id == "sse_diff":
+                before_reqs = m.ctl_requests
                 m.push("tool", "write", {"path": "new_diff.txt", "content": "one\ntwo\n"})
+                if self.permission == "auto":
+                    end = time.monotonic() + 4.0
+                    while time.monotonic() < end:
+                        self.p.drain(0.02)
+                        if m.ctl_requests > before_reqs and m.ctl_open > 0:
+                            break
             elif event_id == "sse_approval":
                 if self.permission == "auto":
                     m.push("tool", "write", {"path": str(self.w.base / "outside_probe.txt"), "content": "x\n"})
