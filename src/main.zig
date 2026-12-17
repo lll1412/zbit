@@ -5163,8 +5163,22 @@ fn createPluginTempDirAlloc(gpa: std.mem.Allocator, io: std.Io, env_map: *const 
         break :blk "/tmp";
     };
     const tmp_base_abs: []u8 = blk: {
+        const is_abs = std.fs.path.isAbsolute(tmp_base_raw);
+        const existing_rz_opt: ?[:0]u8 = (if (is_abs)
+            std.Io.Dir.realPathFileAbsoluteAlloc(io, tmp_base_raw, gpa)
+        else
+            std.Io.Dir.cwd().realPathFileAlloc(io, tmp_base_raw, gpa)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (existing_rz_opt) |rz| {
+            defer gpa.free(rz);
+            var existing = try std.Io.Dir.openDirAbsolute(io, rz, .{});
+            existing.close(io);
+            break :blk try gpa.dupe(u8, rz);
+        }
         try std.Io.Dir.cwd().createDirPath(io, tmp_base_raw);
-        const rz = if (std.fs.path.isAbsolute(tmp_base_raw))
+        const rz = if (is_abs)
             try std.Io.Dir.realPathFileAbsoluteAlloc(io, tmp_base_raw, gpa)
         else
             try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_base_raw, gpa);
@@ -7356,6 +7370,24 @@ test "native plugin pass 5: reject multi-stream tar.gz, exclusive 0700 tmpdir cr
     try std.testing.expect(!std.mem.eql(u8, created_a, created_b));
     const st_a = try std.Io.Dir.cwd().statFile(io, created_a, .{ .follow_symlinks = false });
     try std.testing.expectEqual(@as(u32, 0o700), st_a.permissions.toMode() & 0o777);
+
+    // 2b. Symlinked TMPDIR (like macOS `/tmp -> private/tmp`) resolves cleanly without createDirPath failure
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.createDirPath(io, "real_tmp_sub");
+        try tmp.dir.symLink(io, "real_tmp_sub", "tmp_symlink", .{ .is_directory = true });
+        const tmp_link_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "tmp_symlink" });
+        defer gpa.free(tmp_link_abs);
+        var link_env: std.process.Environ.Map = .init(gpa);
+        defer link_env.deinit();
+        try link_env.put("TMPDIR", tmp_link_abs);
+        const created_link = try createPluginTempDirAlloc(gpa, io, &link_env);
+        defer {
+            std.Io.Dir.cwd().deleteTree(io, created_link) catch {};
+            gpa.free(created_link);
+        }
+        const st_link = try std.Io.Dir.cwd().statFile(io, created_link, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(@as(u32, 0o700), st_link.permissions.toMode() & 0o777);
+    }
 
     // 3. `plugin disable zbit-insights --json` with leftover `.trash-zbit-insights-*` resolves to active `insights`
     try tmp.dir.createDirPath(io, "cfg5");

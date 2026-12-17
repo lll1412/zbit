@@ -391,7 +391,12 @@ class Driver:
             self.mock.hold_chat = True
             return
         if self.root == "initial":
-            self.p.wait_for(lambda s: "mock-qwen4" in s.full_text(), timeout=6.0, desc="initial welcome")
+            self.p.wait_for(
+                lambda s: "mock-qwen4" in s.full_text()
+                and (not self.mock.models_gate.is_set() or "Refreshing" not in s.full_text()),
+                timeout=6.0,
+                desc="initial welcome",
+            )
             self.settle(0.04, 0.015)
             self.mock.hold_chat = True
             return

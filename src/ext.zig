@@ -5529,7 +5529,7 @@ fn recoverInterruptedPluginBackups(
             else => .error_other,
         };
         if (dest_state == .missing) {
-            std.Io.Dir.cwd().rename(bak_path, std.Io.Dir.cwd(), dest_path, io) catch continue;
+            renamePluginDirPreservingMode(io, bak_path, dest_path) catch continue;
         } else if (dest_state == .present and delete_obsolete_verified) {
             // Retire obsolete .bak dir into non-recoverable `.trash-*` namespace before deleting
             // so a failed deleteTree (e.g. read-only subdir) can never resurrect it after removal.
@@ -5539,6 +5539,23 @@ fn recoverInterruptedPluginBackups(
             } else |_| {}
         }
     }
+}
+
+fn renamePluginDirPreservingMode(io: std.Io, src_path: []const u8, dst_path: []const u8) !void {
+    std.Io.Dir.cwd().rename(src_path, std.Io.Dir.cwd(), dst_path, io) catch |err| switch (err) {
+        error.AccessDenied => {
+            const st = std.Io.Dir.cwd().statFile(io, src_path, .{ .follow_symlinks = false }) catch return err;
+            if (st.kind != .directory) return err;
+            if ((st.permissions.toMode() & 0o700) == 0o700) return err;
+            var sd = std.Io.Dir.openDirAbsolute(io, src_path, .{ .follow_symlinks = false }) catch return err;
+            defer sd.close(io);
+            checkPosixFdUidMatchesCurrent(sd.handle) catch return err;
+            sd.setPermissions(io, .fromMode(0o700)) catch return err;
+            defer sd.setPermissions(io, st.permissions) catch {};
+            try std.Io.Dir.cwd().rename(src_path, std.Io.Dir.cwd(), dst_path, io);
+        },
+        else => return err,
+    };
 }
 
 fn retirePathToTrashAndDelete(
@@ -5556,7 +5573,7 @@ fn retirePathToTrashAndDelete(
     const trash_dir = try std.fs.path.join(alloc, &.{ canonical_plugins, trash_name });
     defer alloc.free(trash_dir);
     std.Io.Dir.cwd().deleteTree(io, trash_dir) catch {};
-    try std.Io.Dir.cwd().rename(src_path, std.Io.Dir.cwd(), trash_dir, io);
+    try renamePluginDirPreservingMode(io, src_path, trash_dir);
     if (swallow_delete_err) {
         std.Io.Dir.cwd().deleteTree(io, trash_dir) catch {};
     } else {
@@ -7779,10 +7796,10 @@ fn installPluginFromExtractedDirImpl(
                     std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
                 };
             } else {
-                try std.Io.Dir.cwd().rename(dest_dir, std.Io.Dir.cwd(), bak_dir, io);
+                try renamePluginDirPreservingMode(io, dest_dir, bak_dir);
                 replaced = true;
                 std.Io.Dir.cwd().rename(stage_dir, std.Io.Dir.cwd(), dest_dir, io) catch |err| {
-                    std.Io.Dir.cwd().rename(bak_dir, std.Io.Dir.cwd(), dest_dir, io) catch {};
+                    renamePluginDirPreservingMode(io, bak_dir, dest_dir) catch {};
                     return err;
                 };
                 retirePathToTrashAndDelete(alloc, io, canonical_plugins, plugin_name, bak_dir, true) catch {};
@@ -7986,12 +8003,12 @@ fn removeInstalledPluginImpl(
 
     // Move out of discovery path atomically before recursive deletion so partial deleteTree
     // failures (e.g. read-only subdir) never leave a manifestless NotAPluginDirectory behind.
-    try std.Io.Dir.cwd().rename(canonical_pdir, std.Io.Dir.cwd(), trash_dir, io);
+    try renamePluginDirPreservingMode(io, canonical_pdir, trash_dir);
 
     if (disabled_set.fetchRemove(eff_name)) |old| {
         alloc.free(old.key);
         writePluginDisabledSet(alloc, io, canonical_plugins, &disabled_set) catch |werr| {
-            std.Io.Dir.cwd().rename(trash_dir, std.Io.Dir.cwd(), canonical_pdir, io) catch {};
+            renamePluginDirPreservingMode(io, trash_dir, canonical_pdir) catch {};
             return werr;
         };
     }
