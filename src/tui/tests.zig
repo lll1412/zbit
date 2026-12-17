@@ -1077,7 +1077,7 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Used 2 Thought, Shell")) != null);
 }
 
-test "renderFrame: multi-turn folding auto/all/off cycles via Ctrl+T" {
+test "renderFrame: Ctrl+T toggles all earlier turns from the initial automatic view" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 30);
@@ -1118,6 +1118,36 @@ test "renderFrame: multi-turn folding auto/all/off cycles via Ctrl+T" {
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 1A")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 2A")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 3A")) != null);
+}
+
+test "Ctrl+T respects real turn IDs, ignores stale folds on the newest reply and leaves details intact" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 96, 30);
+    defer h.deinit();
+    try h.state.md.appendUserMessage(gpa, "Earlier");
+    try h.state.md.feedText(gpa, "First answer\n");
+    try h.state.md.appendUserMessage(gpa, "Latest");
+    h.state.md.turn_ids.items[0] = 5;
+    h.state.md.turn_ids.items[1] = 9;
+    h.state.is_running = true;
+    try h.state.md.feedText(gpa, "Latest answer");
+    const latest = makeFoldKey(1, 9);
+    try h.state.toggleFoldOverride(gpa, latest, false);
+    try h.state.toggleFoldOverride(gpa, makeFoldKey(1, 5), false);
+    const detail = makeFoldKey(5, 5);
+    try h.state.toggleFoldOverride(gpa, detail, true);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 5:")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Latest answer")) != null);
+    for (h.state.visible_hits[0..h.state.visible_hit_rows]) |hit| try std.testing.expect(hit.fold_key != latest);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
+    try h.state.md.feedText(gpa, " complete\n");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expectEqual(TurnFoldMode.off, h.state.effectiveTurnFold());
+    try std.testing.expectEqual(false, h.state.foldOverride(detail).?);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "First answer")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Latest answer complete")) != null);
 }
 
 test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
@@ -1506,6 +1536,7 @@ test "VisualRowCache hits on scroll/phase updates and invalidates on empty-outpu
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
+    try h.state.md.appendUserMessage(gpa, "earlier turn");
     try h.state.md.appendUserMessage(gpa, "cache test");
     try h.state.md.appendToolStartWithId(gpa, "c_empty", "read");
     try h.render();
@@ -1694,7 +1725,9 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Used 2 Thought, Read")) != null);
 
-    // 4. Click on user prompt row folds/unfolds the turn
+    // 4. A prompt is foldable once another turn has started.
+    try h.state.md.appendUserMessage(gpa, "newest turn");
+    try h.render();
     const user_row = (try findRowContaining(gpa, &h.vx.screen, "foldable turn prompt")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,

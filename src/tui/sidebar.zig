@@ -160,14 +160,15 @@ pub fn renderSessionHeader(
 
     const right_w: usize = utf8DisplayWidth(right_key) + utf8DisplayWidth(right_lbl);
     const show_right = feedback.len > 0 or (right_w > 0 and w >= right_w + 18);
-    const right_reserve: usize = if (show_right) right_w + 2 else 1;
+    const pad: u16 = if (state.focus_layout) theme.Layout.workbench_margin else 1;
+    const right_reserve: usize = if (show_right) right_w + pad + 1 else pad;
 
     const diamond_fg = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
         theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 12)
     else
         tokens.accent;
 
-    var col: u16 = theme.Layout.timeline_col_offset;
+    var col: u16 = theme.Layout.workbench_margin;
     if (!state.focus_layout) {
         _ = hdr_win.printSegment(.{
             .text = "◈",
@@ -220,9 +221,9 @@ pub fn renderSessionHeader(
     }
 
     if (show_right) {
-        var rcol: u16 = @intCast(w -| (right_w + 1));
+        var rcol: u16 = @intCast(w -| (right_w + pad));
         if (sidebar_action) {
-            state.sidebar_rect = .{ .active = true, .x0 = rcol, .x1 = hdr_win.width - 1, .y0 = 0, .y1 = 1 };
+            state.sidebar_rect = .{ .active = true, .x0 = rcol, .x1 = hdr_win.width - pad, .y0 = 0, .y1 = 1 };
         }
         if (right_key.len > 0) {
             const kst: vaxis.Style = if (state.focus_layout) .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } else if (tokens.mode == .no_color)
@@ -252,7 +253,7 @@ const SideRows = struct {
 
     fn line(self: *SideRows, name: []const u8, value: []const u8, fg: vaxis.Color, heading: bool) !void {
         if (self.y >= self.win.height) return;
-        const width = self.win.width - 3;
+        const width = self.win.width - 2 * theme.Layout.workbench_margin;
         const right = try truncateUtf8ToWidth(self.fa, std.mem.sliceTo(value, '\n'), width -| 7);
         const left = try truncateUtf8ToWidth(self.fa, std.mem.sliceTo(name, '\n'), width -| (if (right.len == 0) @as(usize, 0) else utf8DisplayWidth(right) + 1));
         _ = self.win.printSegment(.{ .text = left, .style = .{ .fg = fg, .bold = heading, .bg = self.t.bg_surface } }, .{ .row_offset = self.y, .col_offset = 2, .wrap = .none });
@@ -274,9 +275,9 @@ fn renderWorkbenchSidebar(fa: std.mem.Allocator, win: vaxis.Window, t: ThemeToke
     var rows = SideRows{ .fa = fa, .win = win, .t = t };
     const hide = state.language().text("Ctrl+B hide", "Ctrl+B 收起");
     try rows.section(state.language().text("Session", "当前会话"), hide);
-    const end: u16 = @intCast(win.x_off + win.width - 1);
+    const end: u16 = @intCast(win.x_off + win.width - theme.Layout.workbench_margin);
     state.sidebar_rect = .{ .active = true, .x0 = end - win.gwidth(hide), .x1 = end, .y0 = 0, .y1 = 1 };
-    try rows.line(try tailTruncate(fa, state.workspaceAbs(), win.width - 3), "", t.fg_primary, false);
+    try rows.line(try tailTruncate(fa, state.workspaceAbs(), win.width - 2 * theme.Layout.workbench_margin), "", t.fg_primary, false);
     try rows.line(state.activeModel(), try state.language().print(fa, "{d} turns", "{d} 轮", .{state.md.turn_starts.items.len}), t.fg_secondary, false);
 
     const todos = state.chrome.todos.items;
@@ -309,7 +310,7 @@ fn renderWorkbenchSidebar(fa: std.mem.Allocator, win: vaxis.Window, t: ThemeToke
         for (0..@min(5, files.len)) |i| {
             const file = files[files.len - 1 - i];
             const changes = try fa.print("+{d} −{d}", .{ file.added, file.removed });
-            try rows.line(try tailTruncate(fa, file.path, win.width -| (4 + utf8DisplayWidth(changes))), changes, t.link, true);
+            try rows.line(try tailTruncate(fa, file.path, win.width -| (5 + utf8DisplayWidth(changes))), changes, t.link, true);
         }
     }
     if (state.subagents.items.len > 0 and rows.y < win.height) {

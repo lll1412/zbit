@@ -2044,6 +2044,7 @@ fn mainKey(s0: State, e: Event) Out {
     }
     if (e == .ctrl_g or e == .ctrl_y) return one(s, .none);
     if (e == .ctrl_t) {
+        s.block = false; // Bulk folding can hide the selected step.
         var r = one(s, .none);
         r.items[0].view = true;
         return r;
@@ -3620,11 +3621,9 @@ pub fn viewStep(v: View, e: Event, l: Layout) View {
             .expanded => .collapsed,
             .collapsed => .inherit,
         },
-        .ctrl_t => n.turns = switch (v.turns) {
-            .auto => .all,
-            .all => .off,
-            .off => .auto,
-        },
+        // With history available and no individual overrides, auto keeps the
+        // previous turn open. Only the initial view uses the automatic policy.
+        .ctrl_t => n.turns = if (v.turns == .all) .off else .all,
         else => {},
     }
     return n;

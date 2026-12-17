@@ -547,6 +547,62 @@ def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> Non
             gap("Another question", "Direct response", distance)
 
 
+def sc_turn_controls(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    """Click a single turn, use keyboard focus, then toggle loaded history during a live reply."""
+    mock.hold_chat = True
+    with h.session(cols, rows) as p:
+        def click(label: str) -> None:
+            row = next(r for r in range(rows) if label in p.screen.row_text(r))
+            x = p.screen.row_text(row).index(label) + 1
+            y = row + 1
+            p.write(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
+            p.drain(0.1)
+
+        wait_ready(p)
+        send(p, "First prompt")
+        wait_until(lambda: mock.ctl_open == 1, desc="first request")
+        see(p, "First prompt")
+        click("First prompt")
+        mock.push("text", "First reply")
+        see(p, "First reply")
+        mock.push("done")
+        wait_idle(p)
+        p.write(b"\x14")
+        see(p, "No earlier turns")
+        click("First prompt")
+        assert "First reply" in txt(p), txt(p)
+        send(p, "Latest prompt")
+        wait_until(lambda: mock.ctl_requests == 2, desc="second request")
+        see(p, "▾ First prompt")
+        mock.push("text", "Latest reply")
+        see(p, "Latest reply")
+        click("Latest prompt")
+        assert "Latest reply" in txt(p), txt(p)
+        click("First prompt")
+        see(p, "▸ First prompt")
+        not_see(p, "First reply")
+        assert "Latest reply" in txt(p), txt(p)
+        p.write(b"\x1b[1;3A")  # Alt+Up selects the previous prompt, skipping the latest.
+        see(p, "Enter Expand turn")
+        p.write(b"\r")
+        see(p, "Enter Fold turn")
+        see(p, "First reply")
+        for _ in range(2):
+            p.write(b"\x14")
+            see(p, "Collapsed all earlier turns")
+            not_see(p, "First reply")
+            assert "Latest reply" in txt(p), txt(p)
+            p.write(b"\x14")
+            see(p, "Expanded all earlier turns")
+            see(p, "First reply")
+        mock.push("text", " complete")
+        see(p, "Latest reply complete")
+        mock.push("done")
+        wait_idle(p)
+        click("Latest prompt")
+        assert "Latest reply complete" in txt(p), txt(p)
+
+
 def sc_double_ctrl_c_exit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
     with h.session(cols, rows) as p:
         wait_ready(p)
@@ -567,7 +623,7 @@ SCENARIOS = [
     sc_queue_while_running, sc_queue_returned_on_error, sc_resize_storm_idle, sc_resize_during_stream,
     sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
     sc_tool_approve, sc_tool_deny, sc_tool_deny_note, sc_question_other, sc_diff_review,
-    sc_overlays, sc_scroll_big, sc_thinking, sc_turn_anchor, sc_turn_spacing, sc_double_ctrl_c_exit, sc_unicode_input,
+    sc_overlays, sc_scroll_big, sc_thinking, sc_turn_anchor, sc_turn_spacing, sc_turn_controls, sc_double_ctrl_c_exit, sc_unicode_input,
 ]
 
 

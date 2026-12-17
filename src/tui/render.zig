@@ -155,20 +155,18 @@ pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Write
 
 /// Block-focus highlight: selection background across the card width plus a left marker.
 /// `body` is a borrowed window; cells are rewritten in place.
-fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, tokens: anytype) void {
+fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, tokens: anytype, workbench: bool) void {
     var c: u16 = 0;
     while (c < card_w) : (c += 1) {
         const col = card_x + c;
         var cell = body.readCell(col, row) orelse continue;
         cell.style.bg = tokens.selection_bg;
-        if (c == 0 and card_x == 0 and (cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " "))) {
-            cell.char = .{ .grapheme = "▌", .width = 1 };
-            cell.style.fg = tokens.accent;
-        }
         body.writeCell(col, row, cell);
     }
-    if (card_x > 0) {
-        body.writeCell(card_x - 1, row, .{
+    // The workbench reserves the first cell for a marker. Reuse it in
+    // inspection mode, so selection is also visible without background colors.
+    if (card_w > 0 and (workbench or card_x > 0)) {
+        body.writeCell(if (workbench) card_x else card_x - 1, row, .{
             .char = .{ .grapheme = "▌", .width = 1 },
             .style = .{ .fg = tokens.accent, .bg = tokens.selection_bg, .bold = true },
         });
@@ -215,7 +213,7 @@ fn renderTimelineUserBubble(
     const sent = sentMessageStyle(tokens, focus);
     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sent });
     _ = row_win.printSegment(.{
-        .text = if (focus and !vaxis.Color.eql(sent.bg, tokens.bg_canvas)) " " else "┃",
+        .text = if (focus and vr.fold_key != null and !vr.no_focus) "▾" else if (focus and !vaxis.Color.eql(sent.bg, tokens.bg_canvas)) " " else "┃",
         .style = .{ .fg = if (focus) tokens.fg_secondary else tokens.accent, .bg = sent.bg, .bold = true },
     }, .{ .col_offset = 0 });
     if (!focus) _ = row_win.printSegment(.{
@@ -224,7 +222,7 @@ fn renderTimelineUserBubble(
     }, .{ .col_offset = 1 });
 
     var text_limit: u16 = card_w;
-    if (!focus and vr.fold_key != null and !vr.no_focus and vr.turn_num > 0 and card_w >= 28) {
+    if (!focus and std.mem.eql(u8, vr.prefix, "> ") and vr.turn_num > 0 and card_w >= 28) {
         const shown_turn: u64 = if (vr.turn_id > 0) vr.turn_id else @as(u64, @intCast(vr.turn_num));
         const badge = if (lang == .zh) try fa.print(" 第 {d} 轮 ", .{shown_turn}) else try fa.print(" Turn #{d} ", .{shown_turn});
         const badge_w = row_win.gwidth(badge);
@@ -1115,15 +1113,17 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const top_hdr_rows: u16 = if ((state.child_view.active or !chrome.welcomeVisible(state)) and win.height >= 8) 1 else 0;
 
     // The transcript shares space with the sidebar. The workbench dock spans both.
-    const base_margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.timeline_col_offset else 0;
+    const base_margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.workbench_margin else 0;
     const avail_tl_w: u16 = main_w -| (base_margin_x * 2);
     const max_tl_w: u16 = switch (state.timeline_prefs.width) {
         .focused => Layout.timeline_width_focused,
         .comfortable => Layout.timeline_width_comfortable,
         .wide => avail_tl_w,
     };
-    const tl_w: u16 = @min(avail_tl_w, max_tl_w);
-    const tl_margin_x: u16 = (main_w -| tl_w) / 2;
+    // Center the entire band, including its marker. The canvas on either side
+    // is outside the card, hit targets, and any focus highlight.
+    const marked_w: u16 = @min(avail_tl_w, max_tl_w);
+    const marker_x: u16 = (main_w -| marked_w) / 2;
     const comp_x: u16 = 0;
     const comp_w: u16 = if (state.focus_layout) win.width else main_w;
     const floating = state.settingsOverlay();
@@ -1251,7 +1251,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     if (has_strip and win.height > dynamic_chrome_rows) {
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - strip_rows);
-        const strip_win = win.child(.{ .x_off = @intCast(comp_x), .y_off = strip_y, .width = comp_w, .height = 1 });
+        // Pill labels already include one space at either edge.
+        const strip_pad: u16 = if (state.focus_layout) Layout.workbench_margin - 1 else 0;
+        const strip_win = win.child(.{ .x_off = @intCast(comp_x + strip_pad), .y_off = strip_y, .width = comp_w - 2 * strip_pad, .height = 1 });
         strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
         if (list_open) {
             const q = &state.queue;
@@ -1265,14 +1267,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .cancel => state.language().text("Remove selected message?", "移除 · 确认移除选中的消息？"),
             };
             const pos = try fa.print("{d}/{d}", .{ q.viewport.selected + 1, q.items.items.len });
-            const pos_x = comp_w -| (pos.len + 1);
-            try drawField(fa, area, 0, 1, pos_x -| 1, try state.language().print(fa, "Queue · {s}", "队列 · {s}", .{action}), .{ .fg = if (state.queue_action == .cancel) tokens.warn else tokens.accent, .bg = tokens.bg_card, .bold = true });
+            const pos_x = comp_w -| (pos.len + Layout.workbench_margin);
+            try drawField(fa, area, 0, Layout.workbench_margin, pos_x -| 1, try state.language().print(fa, "Queue · {s}", "队列 · {s}", .{action}), .{ .fg = if (state.queue_action == .cancel) tokens.warn else tokens.accent, .bg = tokens.bg_card, .bold = true });
             try drawField(fa, area, 0, pos_x, comp_w, pos, .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card });
             for (q.items.items[q.viewport.scroll_offset..], 0..) |item, row| {
                 if (row >= Layout.queue_visible_rows) break;
                 const index = q.viewport.scroll_offset + row;
                 const sel = index == q.viewport.selected;
-                const w = area.child(.{ .x_off = 1, .y_off = @intCast(row + 2), .width = comp_w - 2, .height = 1 });
+                const w = area.child(.{ .x_off = 1, .y_off = @intCast(row + 2), .width = comp_w - 1 - Layout.workbench_margin, .height = 1 });
                 const st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = if (sel) tokens.selection_bg else tokens.bg_card, .reverse = sel and tokens.mode == .no_color };
                 w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
                 try drawField(fa, w, 0, 1, 8, try fa.print("{s} #{d}", .{ if (sel) Glyph.cursor else " ", index + 1 }), .{ .fg = if (sel) tokens.accent else tokens.fg_secondary, .bg = st.bg });
@@ -1313,9 +1315,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     .{ .fg = if (state.focus_layout and state.queue_action == .cancel) tokens.err else tokens.accent, .bg = tokens.selection_bg, .bold = true },
             }, .{});
             state.queue_rect = .{
-                .x0 = comp_x,
+                .x0 = comp_x + strip_pad,
                 .y0 = @intCast(strip_y),
-                .x1 = comp_x +| comp_w,
+                .x1 = comp_x + comp_w - strip_pad,
                 .y1 = @intCast(strip_y + 1),
                 .active = true,
             };
@@ -1326,9 +1328,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     for (&state.visible_hits) |*vh| vh.clear();
     state.visible_hit_top_y = top_hdr_rows;
     state.visible_hit_rows = 0;
-    const marker_x = if (state.focus_layout) tl_margin_x -| Layout.timeline_col_offset else tl_margin_x;
     state.visible_body_x0 = marker_x;
-    state.visible_body_x1 = tl_margin_x +| tl_w;
+    state.visible_body_x1 = marker_x + marked_w;
 
     var has_visible_shimmer = false;
     const fullscreen_approval_open: bool = win.height >= Layout.panel_min_screen_height and
@@ -1349,9 +1350,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         state.last_body_rows = body_h;
         state.visible_hit_rows = @min(@as(usize, body_h), state.visible_hits.len);
         const body = win.child(.{ .x_off = 0, .y_off = top_hdr_rows + top_gap, .width = main_w, .height = body_h });
-        const card_x: u16 = tl_margin_x;
-        const card_w: u16 = tl_w;
-        const marked_w = card_w + (card_x - marker_x);
+        const marker_width: u16 = if (state.focus_layout) Layout.timeline_col_offset else 0;
+        const card_x = marker_x + marker_width;
+        const card_w = marked_w -| marker_width;
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
 
         const is_root_tl = !state.child_view.active;
@@ -1523,7 +1524,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const shown_turn: u64 = if (hdr_meta.turn_id > 0) hdr_meta.turn_id else @as(u64, @intCast(sticky_turn));
             const right_tag = if (state.focus_layout) "" else if (state.language() == .zh) try fa.print("第 {d} 轮 ", .{shown_turn}) else try fa.print("Turn #{d} ", .{shown_turn});
             const tag_width = row_win.gwidth(right_tag);
-            const prompt_budget: usize = if (state.focus_layout) card_w else @as(usize, card_w) -| (tag_width + 6);
+            const prompt_budget: usize = if (state.focus_layout) body_text_w else @as(usize, card_w) -| (tag_width + 6);
             const short_p = try truncateUtf8ToWidth(fa, hdr_meta.prompt_snippet, @max(@as(usize, 4), prompt_budget));
             const left_txt = if (state.focus_layout) short_p else try fa.print("▸ {s}", .{short_p});
             _ = row_win.printSegment(.{
@@ -1769,7 +1770,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         3 => tokens.accent_alt,
                         else => tokens.fg_secondary,
                     };
-                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, .{
+                    try renderWrappedSpansRow(fa, body, state.visible_body_x1, tokens, vr.spans, .{
                         .fg = hfg,
                         .bg = tokens.bg_canvas,
                         .bold = true,
@@ -1805,16 +1806,16 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
                     }, .{ .row_offset = row, .col_offset = marker_x });
-                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, marker_x + body.gwidth(vr.prefix), hit_opt);
+                    try renderWrappedSpansRow(fa, body, state.visible_body_x1, tokens, vr.spans, tokens.primaryStyle(), row, marker_x + body.gwidth(vr.prefix), hit_opt);
                 },
                 .table_sep, .table_cells => try renderTimelineTableRow(fa, body, tokens, vr, row, card_x, card_w, hit_opt),
                 .paragraph => {
-                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
+                    try renderWrappedSpansRow(fa, body, state.visible_body_x1, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
                 },
             }
             if (state.focus_layout) paintFoldTree(body, tokens, vr, row, marker_x, marked_w);
             if (state.focus_key) |fk| {
-                if (vr.fold_key) |vk| if (vk == fk) paintFocusedRow(body, row, marker_x, marked_w, tokens);
+                if (vr.fold_key) |vk| if (vk == fk) paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout);
             }
         }
     }
@@ -2991,14 +2992,17 @@ fn renderComposerCard(
     if (state.composer_view_line != cur_line_idx or state.composer.items.len == 0) state.composer_view_left = 0;
     state.composer_view_line = cur_line_idx;
 
-    const prompt_cols: usize = Layout.composerPromptCols(state.focus_layout);
+    // Keep the rules and completion menu full width. Only the editable line
+    // moves inwards. The centered home composer already has its own inset.
+    const inset: u16 = if (state.focus_layout and !home) Layout.workbench_margin else 0;
+    const prompt_cols: usize = inset + Layout.composerPromptCols(state.focus_layout);
     const text_avail_cols: usize = @max(@as(usize, 4), @as(usize, comp_w) -| (prompt_cols + 2));
     var comp_r: u16 = 0;
     var cursor_vis_row: u16 = 0;
     var cursor_vis_col: u16 = @intCast(@min(@as(usize, comp_w -| 1), prompt_cols));
 
     const first_y: u16 = @intCast(comp_y + inner_top);
-    state.composer_rect = .{ .active = true, .x0 = margin_x, .x1 = margin_x + comp_w, .y0 = first_y, .y1 = first_y + comp_text_rows };
+    state.composer_rect = .{ .active = true, .x0 = margin_x + inset, .x1 = margin_x + comp_w - inset, .y0 = first_y, .y1 = first_y + comp_text_rows };
     var line_offset: usize = 0;
     for (comp_lines.items[0..comp_scroll]) |line| line_offset += line.len + 1;
     while (comp_r < comp_text_rows and comp_scroll + comp_r < comp_lines.items.len) : (comp_r += 1) {
@@ -3026,14 +3030,14 @@ fn renderComposerCard(
                 const ph_win = comp_win.child(.{ .x_off = @intCast(prompt_cols), .y_off = @intCast(draw_row), .width = comp_w -| @as(u16, @intCast(prompt_cols)), .height = 1 });
                 const shown_ph = clipSliceToCols(ph_win, raw_placeholder, @intCast(@min(text_avail_cols, @as(usize, ph_win.width))));
                 const ph_muted: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas };
-                if (state.focus_layout and !state.is_running and state.md.turn_starts.items.len > 0 and comp_w >= ph_win.gwidth(shown_ph) + 10) {
+                if (state.focus_layout and !state.is_running and state.md.turn_starts.items.len > 0 and comp_w >= inset + ph_win.gwidth(shown_ph) + 10) {
                     const commands = state.language().text("/ Commands", "/ 命令");
                     const files = state.language().text("@ Files", "@ 文件");
-                    const compact = comp_w < ph_win.gwidth(shown_ph) + ph_win.gwidth(commands) + ph_win.gwidth(files) + 8;
+                    const compact = comp_w < inset + ph_win.gwidth(shown_ph) + ph_win.gwidth(commands) + ph_win.gwidth(files) + 8;
                     const slash_hint = if (compact) "/" else commands;
                     const ref = if (compact) "@" else files;
                     const ref_end = comp_w -| (ph_win.gwidth(slash_hint) + 4);
-                    if (ref_end > ph_win.gwidth(ref) + ph_win.gwidth(shown_ph) + 3) {
+                    if (ref_end > inset + ph_win.gwidth(ref) + ph_win.gwidth(shown_ph) + 3) {
                         const ref_x = ref_end - ph_win.gwidth(ref);
                         try drawField(fa, comp_win, @intCast(draw_row), ref_x, ref_end, ref, ph_muted);
                         state.reference_rect = .{ .active = true, .x0 = margin_x + ref_x, .x1 = margin_x + ref_end, .y0 = first_y, .y1 = first_y + 1 };
@@ -3401,6 +3405,23 @@ fn focusHints3(state: *const TuiAppState) [3][]const u8 {
         // Slash and `@` popups use the 4-tier table in `focusHints`.
         return .{ "", "", "" };
     }
+    if (state.focus_key) |key| {
+        if (key >> 48 == 1) {
+            const lang = state.language();
+            for (state.visible_hits[0..state.visible_hit_rows]) |hit| {
+                if (hit.fold_key != key) continue;
+                return if (hit.fold_is_folded) .{
+                    lang.text("Alt+↑↓ Select · Enter Expand turn · Esc Back", "Alt+↑↓ 选择 · Enter 展开本轮 · Esc 返回"),
+                    lang.text("Enter Expand turn · Esc Back", "Enter 展开本轮 · Esc 返回"),
+                    lang.text("Enter Expand turn", "Enter 展开本轮"),
+                } else .{
+                    lang.text("Alt+↑↓ Select · Enter Fold turn · Esc Back", "Alt+↑↓ 选择 · Enter 折叠本轮 · Esc 返回"),
+                    lang.text("Enter Fold turn · Esc Back", "Enter 折叠本轮 · Esc 返回"),
+                    lang.text("Enter Fold turn", "Enter 折叠本轮"),
+                };
+            }
+        }
+    }
     if (state.focus_key != null) return .{
         state.language().text("Alt+↑↓ Move   Enter Toggle   Esc Back ", "Alt+↑↓ 移动   Enter 切换   Esc 返回 "),
         state.language().text("Enter Toggle   Esc Back ", "Enter 切换   Esc 返回 "),
@@ -3608,7 +3629,7 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const compact = w >= 36 and w < 52;
     const speed_cols: u16 = if (compact) 10 else 13;
     const context_cols: u16 = if (w >= 100) 14 else 8;
-    const right_pad: u16 = if (compact) 1 else 2;
+    const right_pad = Layout.workbench_margin;
     const cache_cols = 5 + 4 + right_pad;
     const width = if (w < 36) speed_cols else speed_cols + context_cols + cache_cols;
     const x = w -| width;
@@ -3619,11 +3640,11 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const info_only = !stacked and w < 52;
     // Budget for all three metrics even when their compact variants are in
     // use, so crossing the 100-column threshold cannot shorten the model.
-    const info_limit = if (stacked or info_only) w -| 1 else if (w >= 90) w - 56 else end;
-    const info_end = try renderModelInfo(fa, info, tokens, state, 0, Layout.timeline_col_offset, info_limit);
-    if (info_end > Layout.timeline_col_offset) state.settings_rect = .{ .active = true, .x0 = Layout.timeline_col_offset, .x1 = info_end, .y0 = info_y, .y1 = info_y + 1 };
+    const info_limit = if (stacked or info_only) w -| right_pad else if (w >= 90) w - 56 else end;
+    const info_end = try renderModelInfo(fa, info, tokens, state, 0, Layout.workbench_margin, info_limit);
+    if (info_end > Layout.workbench_margin) state.settings_rect = .{ .active = true, .x0 = Layout.workbench_margin, .x1 = info_end, .y0 = info_y, .y1 = info_y + 1 };
     if (info_only) return notice;
-    var start: u16 = if (stacked) Layout.timeline_col_offset else info_end +| 2;
+    var start: u16 = if (stacked) Layout.workbench_margin else info_end +| 2;
     const overflow = if (has_header and utf8DisplayWidth(notice) > end -| start) notice else "";
     if (notice.len > 0) {
         if (overflow.len == 0) try drawField(fa, bar, 0, start, end, notice, accent);
@@ -3639,13 +3660,19 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
         start += 10;
     }
     if (notice.len > 0) start +|= @intCast(@min(w, utf8DisplayWidth(notice) + 2));
-    if (start < end) {
-        for (hints) |hint| {
-            if (hint.len > 0 and utf8DisplayWidth(hint) <= end - start) {
-                renderKeycapHintLine(bar, 0, start, end, hint, tokens, tokens.bg_surface);
-                break;
-            }
+    // On a short line, move the shortest actionable hint to the existing
+    // header rather than hiding the selection or shifting the meters.
+    var header_text = overflow;
+    for (hints) |raw_hint| {
+        const hint = std.mem.trimEnd(u8, raw_hint, " ");
+        if (hint.len == 0) continue;
+        if (utf8DisplayWidth(hint) <= end -| start) {
+            renderKeycapHintLine(bar, 0, start, end, hint, tokens, tokens.bg_surface);
+            header_text = overflow;
+            break;
         }
+        if (has_header and notice.len == 0 and (state.focus_key != null or state.popup_rect.active or state.is_running))
+            header_text = hint;
     }
 
     const m = state.md.currentMetrics();
@@ -3667,7 +3694,7 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const rate_w = bar.gwidth(rate);
     try drawField(fa, bar, 0, speed_end - rate_w, speed_end, rate, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true });
     try drawField(fa, bar, 0, speed_end + 1, x + speed_cols - 1, if (compact) "t/s" else "tok/s", secondary);
-    if (w < 36) return overflow;
+    if (w < 36) return header_text;
     const ctx = x + speed_cols;
     const hit = ctx + context_cols;
     var a: [24]u8 = undefined;
@@ -3683,7 +3710,7 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const value_x = hit + 5;
     try drawField(fa, bar, 0, hit, value_x, state.language().text("Hit", "命中"), secondary);
     try drawField(fa, bar, 0, value_x, w - right_pad, cache, plain);
-    return overflow;
+    return header_text;
 }
 
 fn renderStatusBar(
@@ -6914,15 +6941,14 @@ fn renderCtrlPHelpTab(
         .{ .key = "Shift+Tab", .desc = (state.language().text("Cycle permissions (ask / auto / full)", "切换权限模式")) },
         .{ .key = "Alt+E", .desc = (state.language().text("Cycle reasoning effort", "切换思考强度")) },
         .{ .key = "Ctrl+Q", .desc = (state.language().text("Focus queue · Tab mode · Esc back", "待发队列 · Tab 切换 · Esc 返回")) },
-        .{ .key = "Alt+↑/↓", .desc = (state.language().text("Focus blocks (Enter fold · Esc exit)", "选择区块 · Enter 折叠 · Esc 返回")) },
-        .{ .key = if (state.focus_layout) state.language().text("Click row", "点击行") else state.language().text("Click ▸/▾", "点击 ▸/▾"), .desc = (state.language().text("Expand/collapse a thinking or tool block", "展开或收起思考和工具")) },
+        .{ .key = "Alt+↑/↓", .desc = (state.language().text("Select a turn or step · Enter toggle", "选择轮次或步骤 · Enter 展开或折叠")) },
+        .{ .key = if (state.focus_layout) state.language().text("Click row", "点击行") else state.language().text("Click ▸/▾", "点击 ▸/▾"), .desc = (state.language().text("Toggle one earlier turn or step", "点历史提问或步骤，单独展开或折叠")) },
     } ++ actions[1..].*;
     const approval_entries = [_]HelpEntry{
         .{ .is_hdr = true, .key = (state.language().text("▎ Approval", "▎ 授权")) },
         .{ .key = "y a n d", .desc = (state.language().text("Allow once / always / deny / note", "允许一次、会话允许、拒绝、说明")) },
         .{ .key = "t", .desc = (state.language().text("Toggle unified / split diff preview", "切换统一或并排差异")) },
         .{ .key = "f", .desc = (state.language().text("Fullscreen preview (Esc/f back)", "全屏预览，Esc 或 f 返回")) },
-        .{ .key = (state.language().text("Click >", "点击 >")), .desc = (state.language().text("Fold or unfold a turn block", "折叠或展开轮次")) },
         .{ .key = "Ctrl+Click", .desc = (state.language().text("Open URL or workspace path", "打开链接或工作区路径")) },
     };
     const slash_entries = [_]HelpEntry{

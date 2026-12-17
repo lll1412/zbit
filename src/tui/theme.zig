@@ -61,14 +61,6 @@ pub const TurnFoldMode = enum {
     all,
     off,
 
-    pub fn next(self: TurnFoldMode) TurnFoldMode {
-        return switch (self) {
-            .auto => .all,
-            .all => .off,
-            .off => .auto,
-        };
-    }
-
     pub fn fromStr(s: []const u8) ?TurnFoldMode {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "all")) return .all;
@@ -1256,7 +1248,9 @@ pub const Layout = struct {
     pub fn composerPromptCols(focus_layout: bool) u16 {
         return if (focus_layout) 2 else 3;
     }
-    /// Reuse the left margin for a single status glyph or bullet and a space.
+    /// Outer canvas remains clear even when a glyph occupies the first column of a card.
+    pub const workbench_margin: u16 = 2;
+    /// One marker and a space inside the card.
     pub const timeline_col_offset: u16 = 2;
 
     pub fn activityBodyOffset(focus: bool, in_group: bool) u16 {

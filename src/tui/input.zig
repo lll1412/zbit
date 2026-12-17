@@ -1632,16 +1632,24 @@ fn handleKeyPressInner(
         return;
     }
 
-    // Ctrl+T: cycle local turn fold mode (auto -> all -> off)
     if (key.matches('t', .{ .ctrl = true })) {
-        const next_tf = state.effectiveTurnFold().next();
-        state.turn_fold_override = next_tf;
-        state.clearFoldOverrides();
-        const tf_str = @tagName(next_tf);
-        var nbuf: [32]u8 = undefined;
-        var nw: std.Io.Writer = .fixed(&nbuf);
-        nw.print("turns: {s}", .{tf_str}) catch {};
-        state.setNotice(nbuf[0..nw.end]);
+        if (state.focus_key != null) leaveInspection(state);
+        const lang = state.language();
+        const mode = layout_mod.toggleHistory(state) orelse {
+            state.setFeedback(.transient, lang.text("No earlier turns", "暂无历史轮次"));
+            return;
+        };
+        const result = if (mode == .all)
+            lang.text("Collapsed all earlier turns", "已折叠全部历史轮次")
+        else
+            lang.text("Expanded all earlier turns", "已展开全部历史轮次");
+        const hint = lang.text(" · Alt+↑↓ select a prompt", " · Alt+↑↓ 选中提问");
+        var buf: [96]u8 = undefined;
+        const message = if (state.focus_layout and vx.screen.width >= 64)
+            std.fmt.bufPrint(&buf, "{s}{s}", .{ result, hint }) catch result
+        else
+            result;
+        state.setFeedback(.transient, message);
         return;
     }
 
@@ -3750,7 +3758,7 @@ fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vax
     const go_up = key.matches(vaxis.Key.up, .{ .alt = true });
     if (go_up or key.matches(vaxis.Key.down, .{ .alt = true })) {
         if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll;
-        if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setNotice("nothing to focus");
+        if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setFeedback(.transient, state.language().text("No foldable blocks", "没有可折叠的内容"));
         return true;
     }
     if (state.focus_key == null) return false;

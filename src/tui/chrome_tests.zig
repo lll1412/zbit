@@ -764,8 +764,8 @@ test "home centers the actual composer and restores it across commands, settings
     }
     try h.state.md.appendUserMessage(alloc, "first prompt");
     try h.render();
-    try std.testing.expectEqual(0, h.state.composer_rect.x0);
-    try std.testing.expectEqual(h.vx.screen.width, h.state.composer_rect.x1);
+    try std.testing.expectEqual(2, h.state.composer_rect.x0);
+    try std.testing.expectEqual(h.vx.screen.width - 2, h.state.composer_rect.x1);
 }
 
 test "home reads a branch from a worktree and omits detached HEAD" {
@@ -1019,9 +1019,9 @@ test "focus layout: composer and completions span the terminal, settings stay ce
                 const cursor = h.vx.screen.cursor;
                 try std.testing.expect(h.state.composer_rect.active);
                 try std.testing.expect(!try h.screenHas("输入命令、用途或快捷键"));
-                try std.testing.expectEqualStrings("›", h.vx.screen.readCell(0, cursor.row).?.char.grapheme);
-                try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(1, cursor.row).?.char.grapheme);
-                try std.testing.expectEqual(2 + draft.len, cursor.col);
+                try std.testing.expectEqualStrings("›", h.vx.screen.readCell(2, cursor.row).?.char.grapheme);
+                try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(3, cursor.row).?.char.grapheme);
+                try std.testing.expectEqual(4 + draft.len, cursor.col);
                 for ([_]u16{ 0, dock_w - 1 }) |x| {
                     try std.testing.expectEqual(h.state.tokens().bg_canvas, h.vx.screen.readCell(x, cursor.row).?.style.bg);
                 }
@@ -2027,7 +2027,7 @@ test "workbench modals separate the panel from the canvas without relying on ter
                 try std.testing.expectEqual(t.bg_backdrop, gap.style.bg);
             }
         }
-        try std.testing.expectEqualStrings("›", h.vx.screen.readCell(0, input_row).?.char.grapheme);
+        try std.testing.expectEqualStrings("›", h.vx.screen.readCell(2, input_row).?.char.grapheme);
         try press(&h, .{ .codepoint = vaxis.Key.escape });
         try h.render();
         try std.testing.expectEqual(t.bg_input, h.vx.screen.readCell(prompt.col, prompt.row).?.style.bg);
@@ -2124,7 +2124,8 @@ test "workbench code frame and sidebar keep fixed edges with wide text and no gu
         h.state.focus_layout = true;
         h.state.chrome.sidebar_hidden = false;
         try h.state.md.appendUserMessage(gpa, "检查宽度");
-        try h.state.md.feedText(gpa, "\x60\x60\x60zig\nconst n = 3;\n// 重试间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔END\n\n\x60\x60\x60\n");
+        const comment = "// 重试间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔END";
+        try h.state.md.feedText(gpa, "\x60\x60\x60zig\nconst n = 3;\n" ++ comment ++ "\n\n\x60\x60\x60\n");
         try h.state.md.flushPending(gpa);
         try h.render();
         const start = try locate(&h, "╭─ zig");
@@ -2138,8 +2139,20 @@ test "workbench code frame and sidebar keep fixed edges with wide text and no gu
             try std.testing.expectEqual(end, try locate(&h, "╮"));
             try std.testing.expectEqual(first.col - 4 * opt, (try locate(&h, "const n")).col);
             try std.testing.expectEqual(opt == 0, try h.screenHas("1 │ const n"));
-            try std.testing.expect(try h.screenHas("END"));
             const bottom = try locate(&h, "╯");
+            // A wrap can split even the final ASCII token. Read all code cells back.
+            var decoded: std.ArrayList(u8) = .empty;
+            defer decoded.deinit(gpa);
+            for (first.row + 1..bottom.row) |r| {
+                var x: u16 = first.col - @as(u16, @intCast(opt * 4));
+                while (x < end.col - 1) {
+                    const cell = h.vx.screen.readCell(x, @intCast(r)).?;
+                    try decoded.appendSlice(gpa, cell.char.grapheme);
+                    x += @max(1, cell.char.width);
+                }
+                decoded.shrinkRetainingCapacity(std.mem.trimEnd(u8, decoded.items, " ").len);
+            }
+            try std.testing.expectEqualStrings(comment, decoded.items);
             try std.testing.expectEqual(end.col, bottom.col);
             try std.testing.expectEqual(start.col, (try locate(&h, "╰─")).col);
             var y = start.row + 1;
@@ -3950,9 +3963,125 @@ test "workbench uses the same text column for the prompt, direct answer, heading
         try std.testing.expectEqual(sent.col + 2, (try locate(&h, "嵌套")).col);
         try clickAt(&h, sent.col, sent.row);
         try h.render();
-        try std.testing.expect(try h.screenHas("▸ 提问"));
+        try std.testing.expect(!try h.screenHas("▸ 提问"));
         try std.testing.expectEqual(sent, try locate(&h, "提问"));
+        try std.testing.expectEqual(list, try locate(&h, "读文件"));
     }
+}
+
+test "workbench margins protect both edges in light and dark themes including focused rows" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 32, 40, 81, 100, 120 }) |cols| {
+        var h = try Harness.init(gpa, std.testing.io, cols, 30);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.timeline_prefs.width = .wide;
+        const long: [116]u8 = @splat('a');
+        try h.state.md.appendUserMessage(gpa, "问题" ++ long);
+        try h.state.md.feedText(gpa, "正文\n- 列表项" ++ long ++ "\n");
+        try h.state.md.appendUserMessage(gpa, "下一轮");
+        try h.state.md.feedText(gpa, "回答\n");
+        for ([_]theme.ThemeMode{ .light, .dark }) |mode| {
+            h.state.theme_mode = mode;
+            try h.render();
+            const prompt = try locate(&h, "问题");
+            try std.testing.expectEqual(2, h.state.visible_body_x0);
+            try std.testing.expectEqual(cols - 2, h.state.visible_body_x1);
+            try std.testing.expectEqual(4, prompt.col);
+            try std.testing.expectEqual(prompt.col, (try locate(&h, "列表项")).col);
+            try std.testing.expectEqual(2, (try locate(&h, "•")).col);
+            try std.testing.expectEqual(2, (try locate(&h, "›")).col);
+            const editor = h.state.composer_rect;
+            try std.testing.expectEqual(4, h.vx.screen.cursor.col);
+            const bg = h.vx.screen.readCell(prompt.col, prompt.row).?.style.bg;
+            try std.testing.expect(!vaxis.Color.eql(bg, h.state.tokens().bg_canvas));
+            for ([_]u16{ 2, 3, cols - 4, cols - 3 }) |x| {
+                const cell = h.vx.screen.readCell(x, prompt.row).?;
+                try std.testing.expectEqual(bg, cell.style.bg);
+                if (x >= cols - 4) try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+            }
+            try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+            try h.render();
+            for ([_]u16{ 0, 1, cols - 2, cols - 1 }) |x| {
+                for (0..h.vx.screen.height) |row| {
+                    const cell = h.vx.screen.readCell(x, @intCast(row)).?;
+                    if (row + 1 == editor.y0 or row == editor.y1) {
+                        try std.testing.expectEqualStrings("─", cell.char.grapheme);
+                    } else {
+                        try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+                        try std.testing.expectEqual(h.state.tokens().bg_canvas, cell.style.bg);
+                    }
+                }
+            }
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+        }
+    }
+}
+
+test "workbench Ctrl+T toggles history only and a selected prompt controls just that turn" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 36);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const toggle: vaxis.Key = .{ .codepoint = 't', .mods = .{ .ctrl = true } };
+    try h.state.md.appendUserMessage(gpa, "第一问");
+    h.state.is_running = true;
+    try h.render();
+    const first = try locate(&h, "第一问");
+    try clickAt(&h, first.col, first.row);
+    try h.state.md.feedText(gpa, "第一答\n");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expect(try h.screenHas("第一答"));
+    try press(&h, toggle);
+    try h.render();
+    try std.testing.expect(try h.screenHas("暂无历史轮次"));
+    try std.testing.expect(h.state.turn_fold_override == null);
+    try h.state.md.appendUserMessage(gpa, "第二问");
+    try h.state.md.feedText(gpa, "第二答\n");
+    try h.state.md.appendUserMessage(gpa, "最新提问");
+    try h.state.md.feedText(gpa, "最新回答\n");
+    try h.render();
+    try std.testing.expect(try h.screenHas("▸ 第一问"));
+    try std.testing.expect(try h.screenHas("▾ 第二问"));
+    try std.testing.expect(!try h.screenHas("▾ 最新提问"));
+    try std.testing.expect(!try h.screenHas("Ctrl+T"));
+    const latest = try locate(&h, "最新提问");
+    try mouseAt(&h, latest.col, latest.row, .motion);
+    try std.testing.expectEqual(.default, h.vx.screen.mouse_shape);
+    try clickAt(&h, latest.col, latest.row);
+    try h.render();
+    try std.testing.expect(try h.screenHas("最新回答"));
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    try std.testing.expect(try h.screenHas("Enter 折叠本轮"));
+    const selected = try locate(&h, "▌ 第二问");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expectEqual(selected, try locate(&h, "▌ 第二问"));
+    try std.testing.expect(!try h.screenHas("第二答"));
+    try std.testing.expect(try h.screenHas("Enter 展开本轮"));
+    try std.testing.expect(try h.screenHas("最新回答"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try h.render();
+    try std.testing.expectEqual(selected, try locate(&h, "▸ 第二问"));
+    // All earlier turns are now folded by hand. The next bulk action must expand them.
+    try press(&h, toggle);
+    try h.render();
+    try std.testing.expect(try h.screenHas("第一答"));
+    try std.testing.expect(try h.screenHas("第二答"));
+    try std.testing.expect(try h.screenHas("已展开全部历史轮次"));
+    try clickAt(&h, first.col, first.row);
+    try h.render();
+    try std.testing.expect(try h.screenHas("▸ 第一问"));
+    try std.testing.expect(try h.screenHas("第二答"));
+    try press(&h, toggle);
+    try h.render();
+    try std.testing.expect(try h.screenHas("▸ 第一问"));
+    try std.testing.expect(try h.screenHas("▸ 第二问"));
+    try std.testing.expect(try h.screenHas("已折叠全部历史轮次"));
+    try std.testing.expect(try h.screenHas("最新回答"));
 }
 
 test "workbench keeps grouped actions anchored and never reintroduces a waiting row" {
@@ -4009,7 +4138,7 @@ test "workbench preserves wrapped list and quote alignment when streaming commit
     h.state.focus_layout = true;
     h.state.is_running = true;
     try h.state.md.appendUserMessage(gpa, "说明");
-    try h.state.md.feedText(gpa, "- 这里有十四个汉字刚好填满一行换行");
+    try h.state.md.feedText(gpa, "- 这里有十三个汉字填满第一行换行");
     try h.render();
     const first = try locate(&h, "说明");
     const wrapped = try locate(&h, "换行");
@@ -4036,7 +4165,7 @@ test "workbench meters stay anchored with compact gaps at every breakpoint" {
         try h.render();
         const origin = try locate(&h, "问");
         const prompt = try locate(&h, "›");
-        try std.testing.expectEqual(@as(u16, 0), prompt.col);
+        try std.testing.expectEqual(@as(u16, 2), prompt.col);
         try std.testing.expect(!try h.screenHas("▸▸"));
         try std.testing.expect(!try h.screenHas("◎"));
         const usage = try locate(&h, "○");
