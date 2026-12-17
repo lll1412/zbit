@@ -1820,7 +1820,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 state.at_popup_vp.ensureVisible(vis_rows);
                 const pop_h: u16 = @intCast(vis_rows + 2);
                 const pop_y: i17 = @max(@as(i17, @intCast(top_hdr_rows)), @as(i17, @intCast(win.height)) - @as(i17, @intCast(popup_anchor_from_bottom)) - @as(i17, @intCast(pop_h)));
-                const pop_win = try createRoundedPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, state.focus_layout, state.language().text("References", "引用文件"), state.at_popup_vp.selected, mcount, tokens, fa);
+                const pop_win = try createRoundedPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, state.focus_layout, referenceLabel(state.language(), ""), state.at_popup_vp.selected, mcount, tokens, fa);
                 state.popup_rect = .{
                     .x0 = comp_x,
                     .y0 = @intCast(@max(@as(i17, 0), pop_y)),
@@ -2320,7 +2320,7 @@ fn renderDataPanel(fa: std.mem.Allocator, panel_win: vaxis.Window, tokens: Theme
     const hint = if (state.reconcile_review) |r|
         (if (r.confirming) state.language().text("y Mark verified", "y 确认已核实") else state.language().text("↑↓ Select  Enter Review", "↑↓ 选择  Enter 核对"))
     else if (setup) "" else if (state.focus_layout) panelHint(state, pw) else state.panel.statusSlot();
-    const show_saved = !setup and !state.panel.timeline_nested and state.reconcile_review == null and pw >= 62 and settingsSaved(state);
+    const show_saved = !setup and !state.panel.timeline_nested and state.reconcile_review == null and settingsSaved(state);
     const slot_msg_w: usize = if (setup) utf8DisplayWidth(hint) else if (state.panel.timeline_nested and pw < 48) @min(14, utf8DisplayWidth(hint)) else if (state.focus_layout) (if (pw >= 62) @as(usize, 34) else 14) else @min(utf8DisplayWidth(hint), 14);
     const nav_variants = if (state.reconcile_review != null)
         [_][]const u8{ state.language().text("Esc Cancel", "Esc 取消"), "Esc", "", "" }
@@ -2353,15 +2353,19 @@ fn renderDataPanel(fa: std.mem.Allocator, panel_win: vaxis.Window, tokens: Theme
     const nav_w: usize = utf8DisplayWidth(fixed_nav_hint);
     const nav_col: u16 = if (pw > nav_w + 2) @intCast(pw -| 1 -| nav_w) else 1;
     if (nav_col > 3) {
-        const left_budget: usize = nav_col - 3 -| @as(usize, if (show_saved) 9 else 0);
-        const slot_txt = if (state.focus_layout) try fitHintSegments(fa, hint, left_budget) else try truncateUtf8ToWidth(fa, hint, left_budget);
-        _ = slot_win.printSegment(.{
-            .text = slot_txt,
-            .style = .{ .fg = tokens.fg_secondary, .bg = slot_bg },
-        }, .{ .row_offset = 0, .col_offset = 1 });
-    }
-    if (show_saved and nav_col > 11) {
-        try drawField(fa, slot_win, 0, nav_col - 9, nav_col - 1, state.language().text("Saved", "已保存"), .{ .fg = tokens.ok, .bg = slot_bg });
+        // Keep the exit anchored. A confirmed save takes priority over partial help.
+        const saved = state.language().text("Saved", "已保存");
+        const status_col = if (show_saved) @max(1, nav_col -| (slot_win.gwidth(saved) + 3)) else nav_col;
+        const left_budget = status_col -| 3;
+        const first = hint[0 .. std.mem.indexOf(u8, hint, "  ") orelse hint.len];
+        if (!show_saved or utf8DisplayWidth(first) <= left_budget) {
+            const slot_txt = if (state.focus_layout) try fitHintSegments(fa, hint, left_budget) else try truncateUtf8ToWidth(fa, hint, left_budget);
+            _ = slot_win.printSegment(.{
+                .text = slot_txt,
+                .style = .{ .fg = tokens.fg_secondary, .bg = slot_bg },
+            }, .{ .row_offset = 0, .col_offset = 1 });
+        }
+        if (show_saved) try drawField(fa, slot_win, 0, status_col, nav_col - 1, saved, .{ .fg = tokens.ok, .bg = slot_bg });
     }
     if (pw > nav_w + 1) {
         if (state.reconcile_review) |review| {
@@ -2810,6 +2814,10 @@ fn renderModelInfo(fa: std.mem.Allocator, win: vaxis.Window, t: ThemeTokens, sta
     return end + gap + 4;
 }
 
+fn referenceLabel(lang: theme.Language, comptime prefix: []const u8) []const u8 {
+    return lang.text(prefix ++ "References", prefix ++ "引用");
+}
+
 // Borrow the same editor and hit regions as the conversation composer.
 fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Window, t: ThemeTokens, state: *TuiAppState, x: u16, y: u16) !void {
     const lang = state.language();
@@ -2837,12 +2845,16 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
     const empty = state.composer.items.len == 0;
     const stashed = state.stash.text.items.len > 0;
     const action = if (stashed) "Ctrl+S" else if (empty) "/" else "Enter";
-    const label = if (stashed) (if (empty) lang.text(" Recall", " 取回") else lang.text(" Swap", " 交换")) else if (empty) (if (wide) lang.text(" Commands", " 命令") else lang.text(" Cmds", " 命令")) else if (comp.resolveSlashCommand(state.composer.items) != null) lang.text(" Run", " 执行") else lang.text(" Send", " 发送");
+    const recall = lang.text(" Recall", " 取回");
+    const label = if (stashed) (if (empty) recall else lang.text(" Swap", " 交换")) else if (empty) (if (wide) lang.text(" Commands", " 命令") else lang.text(" Cmds", " 命令")) else if (comp.resolveSlashCommand(state.composer.items) != null) lang.text(" Run", " 执行") else lang.text(" Send", " 发送");
     const size = foot.gwidth(action) + (if (labeled) foot.gwidth(label) else 0);
     const left = if (start >= size + 8) start - size - 2 else start;
-    const ref = if (wide) lang.text("@ Files", "@ 文件") else "@";
+    // Reserve the widest action and all three gaps even while typing, so the path stays put.
+    const actions_w = foot.gwidth("Ctrl+S") + foot.gwidth(recall) + 3 * 2;
+    const ref_label = referenceLabel(lang, "@ ");
+    const ref = if (wide and start >= actions_w + foot.gwidth(ref_label) + 4) ref_label else "@";
     const ref_start = left -| (foot.gwidth(ref) + 2);
-    const path_end = if (wide) start -| 25 else ref_start -| 4;
+    const path_end = if (wide) start -| (actions_w + foot.gwidth(ref)) else ref_start -| 4;
     if (!completing and empty and ref_start > 0) {
         try drawField(fa, foot, 0, ref_start, left, ref, meta);
         state.reference_rect = .{ .active = true, .x0 = x + ref_start, .x1 = x + ref_start + foot.gwidth(ref), .y0 = foot_y, .y1 = foot_y + 1 };
@@ -2994,10 +3006,10 @@ fn renderComposerCard(
                 const ph_muted: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas };
                 if (state.focus_layout and !state.is_running and state.md.turn_starts.items.len > 0 and comp_w >= inset + ph_win.gwidth(shown_ph) + 10) {
                     const commands = state.language().text("/ Commands", "/ 命令");
-                    const files = state.language().text("@ Files", "@ 文件");
-                    const compact = comp_w < inset + ph_win.gwidth(shown_ph) + ph_win.gwidth(commands) + ph_win.gwidth(files) + 8;
+                    const references = referenceLabel(state.language(), "@ ");
+                    const compact = comp_w < inset + ph_win.gwidth(shown_ph) + ph_win.gwidth(commands) + ph_win.gwidth(references) + 8;
                     const slash_hint = if (compact) "/" else commands;
-                    const ref = if (compact) "@" else files;
+                    const ref = if (compact) "@" else references;
                     const ref_end = comp_w -| (ph_win.gwidth(slash_hint) + 4);
                     if (ref_end > inset + ph_win.gwidth(ref) + ph_win.gwidth(shown_ph) + 3) {
                         const ref_x = ref_end - ph_win.gwidth(ref);
@@ -3249,7 +3261,7 @@ fn renderCompletion(fa: std.mem.Allocator, win: vaxis.Window, tokens: ThemeToken
         vp.ensureVisible(rows);
     } else menu.syncViewport(state, rows);
     const y = bottom - rows - 2;
-    const title = if (refs) lang.text("References", "引用") else lang.text("Commands", "命令");
+    const title = if (refs) referenceLabel(lang, "") else lang.text("Commands", "命令");
     const dock = try createRoundedPopupWindow(win, x, w, y, rows + 2, header, true, title, vp.selected, total, tokens, fa);
     state.popup_rect = .{ .active = true, .x0 = x, .x1 = x + w, .y0 = y, .y1 = bottom };
     state.completion_first_row = y + 1;
@@ -5785,10 +5797,11 @@ fn renderConnection(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppStat
             .saving => lang.text("Saving connection…", "正在保存连接…"),
             .manual => lang.text("This model will be saved without verification.", "此模型将直接保存，尚未验证可用性。"),
             .address => lang.text("Include the API path, e.g. /v1", "请包含 API 路径，例如 /v1"),
-            .key => if (state.reuseKey()) lang.text("Enter sends the key to this URL.", "按 Enter 会将已有密钥发送至上方地址。") else if (form.preset != 0) lang.text("Enter your provider API key", "请输入该服务的 API 密钥") else lang.text("Leave blank for services without a key.", "服务无需密钥时可留空。"),
+            .key => if (state.reuseKey()) lang.text("Enter sends the key to this URL.", "按 Enter 会将已有密钥发送至上方地址。") else "",
             else => "",
         },
     };
+    if (message.len == 0) return;
     const msg_row: usize = @min(rows, first + 2 + @as(u16, @intFromBool(rows >= 5)));
     const msg_style: vaxis.Style = if (form.problem == .none) muted else .{ .fg = tokens.err, .bg = tokens.bg_card };
     // A sentence that does not fit continues on a second row instead of ending in `…`. With no row

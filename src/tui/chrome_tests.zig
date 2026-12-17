@@ -1814,6 +1814,88 @@ test "settings: wheel previews themes without wrapping or committing, resize and
     try std.testing.expectEqual(ConfigFieldId.theme.idx(), panel.config_vp.selected);
 }
 
+test "feedback: settings acknowledge saves beside a stationary exit on narrow screens" {
+    for ([_]u16{ 20, 28, 42, 60, 67, 68, 120 }) |cols| {
+        for (0..2) |locale| {
+            var h = try Harness.init(std.testing.allocator, std.testing.io, cols, 24);
+            defer h.deinit();
+            h.state.focus_layout = true;
+            const panel = &h.state.panel;
+            panel.fieldPtr(.language).selected_opt = locale;
+            const saved = h.state.language().text("Saved", "已保存");
+            panel.openTab(.config);
+            panel.selectConfig(.smooth_timeline);
+            h.state.pending_config_txs[panel.config_vp.selected] = .{ .req_id = 501, .prev_opt = 0, .new_opt = 1 };
+            try h.render();
+            const exit = try locate(&h, "Esc");
+            try std.testing.expect(!try h.screenHas(saved));
+            try event(&h, "{\"jsonrpc\":\"2.0\",\"id\":501,\"result\":{}}");
+            try h.render();
+            try std.testing.expectEqual(exit, try locate(&h, "Esc"));
+            try std.testing.expectEqual(exit.row, (try locate(&h, saved)).row);
+            panel.selectConfig(.model);
+            try h.render();
+            try std.testing.expect(!try h.screenHas(saved));
+            panel.setStatusSlot("Model updated");
+            try h.render();
+            try std.testing.expectEqual(exit, try locate(&h, "Esc"));
+            try std.testing.expectEqual(exit.row, (try locate(&h, saved)).row);
+        }
+    }
+}
+
+test "feedback: home and chat use the reference picker label and its full hit area" {
+    for (0..2) |locale| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.panel.fieldPtr(.language).selected_opt = locale;
+        h.state.setWorkspaceAbs("/home/work/a-very-long-workspace-name/完整的中文目录/worktree/zbit");
+        const lang = h.state.language();
+        const label = lang.text("@ References", "@ 引用");
+        for ([_]bool{ false, true }) |chat| {
+            if (chat) try h.state.md.appendUserMessage(h.alloc, "question");
+            try h.render();
+            const start = try locate(&h, label);
+            const rect = h.state.reference_rect;
+            try std.testing.expect(rect.active and rect.x0 == start.col and rect.y0 == start.row);
+            try std.testing.expectEqual(h.vx.window().gwidth(label), rect.x1 - rect.x0);
+            try std.testing.expect(rect.x1 + 2 <= h.state.commands_rect.x0);
+            try clickAt(&h, rect.x1 - 1, rect.y0);
+            try std.testing.expectEqualStrings("@", h.state.composer.items);
+            h.state.clearComposerDraft(h.alloc);
+        }
+    }
+}
+
+test "feedback: key entry explains reuse and errors without restating the field" {
+    for (0..2) |locale| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, 96, 24);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.panel.fieldPtr(.language).selected_opt = locale;
+        const lang = h.state.language();
+        h.state.panel.openTab(.config);
+        h.state.connectionStep(.key);
+        h.state.connection.preset = 1;
+        try h.render();
+        try std.testing.expect(try h.screenHas(lang.text("Required", "必填")));
+        try std.testing.expect(!try h.screenHas(lang.text("Enter your provider API key", "请输入该服务的 API 密钥")));
+        h.state.connection.preset = 0;
+        try h.render();
+        try std.testing.expect(try h.screenHas(lang.text("Optional", "可选")));
+        try std.testing.expect(!try h.screenHas(lang.text("Leave blank for services without a key.", "服务无需密钥时可留空。")));
+        h.state.connection.preset = 1;
+        h.state.has_api_key = true;
+        h.state.setBaseUrlBuf(h.state.connection.url());
+        try h.render();
+        try std.testing.expect(try h.screenHas(lang.text("Enter sends the key to this URL.", "按 Enter 会将已有密钥发送至上方地址。")));
+        h.state.connection.problem = .auth;
+        try h.render();
+        try std.testing.expect(try h.screenHas(lang.text("Access denied. Check the API key.", "认证失败，请检查 API 密钥。")));
+    }
+}
+
 test "settings: delayed saves retain the current action, even after changing pages" {
     var h = try Harness.init(std.testing.allocator, std.testing.io, 120, 32);
     defer h.deinit();
@@ -2608,12 +2690,12 @@ test "timeline: every entry opens the same cancellable page and a narrow screen 
     try std.testing.expectEqualDeep(before, h.state.timeline_prefs);
 }
 
-test "mouse: file hint inserts a mention, and approval, question and rewind selections never submit" {
+test "mouse: reference hint inserts a mention, and approval, question and rewind selections never submit" {
     var h = try Harness.init(std.testing.allocator, std.testing.io, 110, 34);
     defer h.deinit();
     h.state.focus_layout = true;
     try h.render();
-    const ref = try locate(&h, "@ 文件");
+    const ref = try locate(&h, "@ 引用");
     try clickAt(&h, ref.col, ref.row);
     try std.testing.expectEqualStrings("@", h.state.composer.items);
     h.state.clearComposerDraft(h.alloc);

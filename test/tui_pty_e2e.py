@@ -142,6 +142,8 @@ def check_connection_dialog(ws: Path, env: dict[str, str], port: int, mock: Mock
         see("Esc Skip")
         p.write(b"\x1b[B\r")
         see("https://api.deepseek.com/v1")
+        see("Required")
+        assert "Enter your provider API key" not in p.screen.full_text()
         p.write(b"\r")
         see("Enter a valid API key")
         p.write(b"\x1b")
@@ -498,7 +500,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             info_row = 30 if width < 90 else 31
             assert "询问 · fixture-vision" in session.screen.row_text(info_row)
             if width == 42:
-                assert "@ 文件" in view and "/ 命令" in view
+                assert "@ 引用" in view and "/ 命令" in view
                 # Real input, a transient notice, overlays and Esc must all
                 # preserve the editor rules, model row and telemetry columns.
                 identity = session.screen.row_text(30)
@@ -507,7 +509,8 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                 hit_col = cells.index("命")
                 assert "".join(cells[hit_col:hit_col + 4]) == "命中"
                 for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "› 模型"),
-                                    (b"\x1b[B" * 4, "Enter 预览"), (b"\x1b[B", "Enter 布局"),
+                                    (b"\x1b[B" * 3 + b"\x1b[C", "已保存"),  # manual compaction at 42 columns
+                                    (b"\x1b[D\x1b[B", "Enter 预览"), (b"\x1b[B", "Enter 布局"),
                                     (b"\r", "时间线宽度"), (esc, "Enter 布局"),
                                     (esc, "END_1"), (b"/", "── 命令"), (esc, "END_1"),
                                     (clear + b"@chart", "@assets/chart.png"), (esc, "END_1")):
