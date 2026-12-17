@@ -3592,7 +3592,8 @@ pub const TuiAppState = struct {
     }
 
     /// Compute the target active model identifier (`activeModelSpec()` if present in `self.models`
-    /// for `activeProvider()`, else wire-matched `activeModel()`) in one linear pass (`borrowed_in_cb`).
+    /// for `activeProvider()`, else wire-matched `activeModel()`) in one linear pass (`self` and
+    /// returned slice are `borrowed_in_cb`).
     pub fn preferredActiveModelId(self: *const TuiAppState, require_exact_provider: bool) []const u8 {
         const cur_prov = self.activeProvider();
         const cur_spec = self.activeModelSpec();
@@ -3621,7 +3622,7 @@ pub const TuiAppState = struct {
         return "";
     }
 
-    /// O(1) comparison against a precomputed `preferredActiveModelId` target (`borrowed_in_cb`).
+    /// O(1) comparison against a precomputed `preferredActiveModelId` target (`self`, `provider_id`, `model_id`, and `target_model_id` are `borrowed_in_cb`).
     pub fn isModelItemActiveWithTarget(
         self: *const TuiAppState,
         provider_id: []const u8,
@@ -3640,12 +3641,14 @@ pub const TuiAppState = struct {
     }
 
     /// Spec-first active check matching `syncSelectionToActiveModel`, falling back to wire ID
-    /// only when a catalog row matches `activeModel()` on both alias and wire `api_model_id`.
+    /// only when a catalog row matches `activeModel()` on both alias and wire `api_model_id`
+    /// (`self`, `provider_id`, and `model_id` are `borrowed_in_cb`).
     pub fn isModelItemActive(self: *const TuiAppState, provider_id: []const u8, model_id: []const u8, require_exact_provider: bool) bool {
         const target = self.preferredActiveModelId(require_exact_provider);
         return self.isModelItemActiveWithTarget(provider_id, model_id, target, require_exact_provider);
     }
 
+    /// Synchronize UI model selector index with active model/spec (`self` is `borrowed_in_cb`).
     pub fn syncSelectionToActiveModel(self: *TuiAppState) void {
         const cur_spec = self.activeModelSpec();
         const cur = self.activeModel();

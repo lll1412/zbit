@@ -2724,6 +2724,7 @@ pub const Session = struct {
     }
 
     /// 供 `/context` 面板使用的上下文遥测快照（短锁读取配置/历史/队列，绝不阻塞在 state_op_mutex 上）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权）。
     pub fn getContextStats(self: *Session) ContextStats {
         const cfg_snap = blk: {
             self.lockConfig();
@@ -3248,6 +3249,7 @@ pub const Session = struct {
     }
 
     /// 移除指定 Provider，并仅在移除当前活动 Provider 时同步回退后的活动 Provider 与配置。
+    /// `self` 与 `provider_id` 为 `borrowed_in_cb`（调用期间借用，不转移所有权）。
     pub fn removeProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
         self.lockConfig();

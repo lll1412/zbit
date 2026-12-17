@@ -1805,6 +1805,7 @@ pub const ConfigStore = struct {
 
     /// Persist only the top-level `effort` setting to `config.json`, preserving all other on-disk keys
     /// (including previously saved `provider`/`model`) without serializing transient session choices.
+    /// `self` and `io` are `borrowed_in_cb`.
     pub fn saveEffortOnly(self: *const ConfigStore, io: std.Io) !void {
         if (self.global_config_path.len == 0) return;
 
@@ -2217,6 +2218,8 @@ pub const ConfigStore = struct {
         return self.getModelProfileForProvider(self.active_provider, self.model);
     }
 
+    /// Look up `alias` under `active_provider` (`self` and `alias` are `borrowed_in_cb`; returned
+    /// `ModelProfile` borrows slices from `self` invalidated by catalog mutations or `deinit`).
     pub fn getModelProfile(self: *const ConfigStore, alias: []const u8) ?ModelProfile {
         const res = self.resolveProviderModel(alias);
         return self.getModelProfileForProvider(res.provider, res.model);
@@ -2224,6 +2227,7 @@ pub const ConfigStore = struct {
 
     /// Effective endpoint (model profile endpoint if set by trusted non-project layer and not explicitly
     /// overridden by `.env` / `.cli` `llm.endpoint`, else `llm.endpoint`).
+    /// `self` is `borrowed_in_cb`; returned slice is `borrowed_in_cb` (valid until next `ConfigStore` mutation).
     pub fn effectiveEndpoint(self: *const ConfigStore) []const u8 {
         return self.effectiveEndpointForModel(self.model);
     }
@@ -3059,7 +3063,7 @@ pub const StagedExtReload = struct {
         return mgr.config.mcp_enabled;
     }
 
-    /// Transfers ownership of `skills_delta` (`owned_transfer`) to the caller prior to `commitStagedReload`.
+    /// Transfers ownership of `skills_delta` (`owned_transfer`) to the caller prior to `commitStagedReload` (`self` is `borrowed_in_cb`).
     pub fn takeSkillsDelta(self: *StagedExtReload) []u8 {
         self.owns_delta = false;
         return self.skills_delta;
@@ -3147,6 +3151,7 @@ pub const PluginInstallResult = struct {
     replaced: bool = false,
     post_install_ok: bool = false,
 
+    /// Frees owned string slices in `self` using `alloc` (`self` is `borrowed_in_cb`; consumes owned fields).
     pub fn deinit(self: *PluginInstallResult, alloc: std.mem.Allocator) void {
         alloc.free(self.name);
         alloc.free(self.version);
@@ -3244,12 +3249,12 @@ pub const PreparedPluginRun = struct {
     io: std.Io,
 
     /// Releases the global shared plugin lock after child spawn while retaining the
-    /// per-plugin shared lifecycle lock and keeping `entrypoint` valid until `deinit`.
+    /// per-plugin shared lifecycle lock and keeping `entrypoint` valid until `deinit` (`self` is `borrowed_in_cb`).
     pub fn releaseLock(self: *PreparedPluginRun) void {
         closeFlockFd(self.io, &self.lock_fd);
     }
 
-    /// Releases any held locks and frees `entrypoint`.
+    /// Releases any held locks and frees `entrypoint` (`self` is `borrowed_in_cb`; consumes `entrypoint`).
     pub fn deinit(self: *PreparedPluginRun, alloc: std.mem.Allocator) void {
         closeFlockFd(self.io, &self.lock_fd);
         closeFlockFd(self.io, &self.op_lock_fd);
@@ -3764,8 +3769,9 @@ pub const ExtManager = struct {
     }
 
     /// Rescan plugins, plugin hooks/MCP owners, skills, commands, and agents, emitting
-    /// `<skills_delta added="..." removed="..."/>` for L1 tail (owned_transfer).
+    /// `<skills_delta added="..." removed="..."/>` for L1 tail (`owned_transfer`).
     /// Returns empty string `""` if the skill set is unchanged. Never modifies frozen L0 prefix.
+    /// `self`, `io`, and `alloc` are `borrowed_in_cb`; returned slice is `owned_transfer`.
     pub fn reloadSkillsDelta(self: *ExtManager, io: std.Io, alloc: std.mem.Allocator) ![]u8 {
         const rep = try self.reloadReport(io, alloc);
         return rep.skills_delta;
@@ -3798,7 +3804,9 @@ pub const ExtManager = struct {
     }
 
     /// Stages a consistent extension, plugin hook, and `.plugin` default-setting reload while holding
-    /// the shared plugin lock (`owned_transfer`). Caller must call `commitStagedReload` or `deinit`.
+    /// the shared plugin lock. `self`, `io`, and `delta_alloc` are `borrowed_in_cb` (no ownership of
+    /// `self` is transferred or retained); returned `StagedExtReload` is `owned_transfer` and caller
+    /// must call `commitStagedReload` or `deinit`.
     pub fn stageReloadBounded(
         self: *ExtManager,
         io: std.Io,
@@ -3819,7 +3827,7 @@ pub const ExtManager = struct {
         };
     }
 
-    /// Commits a previously staged reload into `self` cleanly (`borrowed_in_cb`; consumes `staged`).
+    /// Commits a previously staged reload into `self` cleanly (`self`, `io`, and `delta_alloc` are `borrowed_in_cb`; consumes `staged` as `owned_transfer`).
     pub fn commitStagedReload(
         self: *ExtManager,
         io: std.Io,
@@ -3831,7 +3839,7 @@ pub const ExtManager = struct {
     }
 
     /// Builds a fresh `McpRegistry` using `<global_dir>/mcp.json` and the shared plugin read lock
-    /// already held inside `staged` (`borrowed_in_cb`; returns `owned_transfer`).
+    /// already held inside `staged` (`self`, `io`, and `staged` are `borrowed_in_cb`; returns `owned_transfer`).
     pub fn loadMcpRegistryFromStaged(
         self: *const ExtManager,
         io: std.Io,
@@ -3928,7 +3936,7 @@ pub const ExtManager = struct {
         return self.reloadBounded(io, default_reload_lock_timeout_ms);
     }
 
-    /// Bounded variant of `reload` with caller-specified `lock_timeout_ms` (`borrowed_in_cb`).
+    /// Bounded variant of `reload` with caller-specified `lock_timeout_ms` (`self` and `io` are `borrowed_in_cb`).
     pub fn reloadBounded(self: *ExtManager, io: std.Io, lock_timeout_ms: u64) !void {
         var snap = try stageReloadState(self, io, lock_timeout_ms);
         commitReloadSnapshot(self, io, &snap);
@@ -3976,6 +3984,7 @@ pub const ExtManager = struct {
 
     /// Convenience wrapper for `loadProjectContext` using this manager's cwd and global_dir,
     /// plus trusted declared `context` files from enabled plugins.
+    /// `self`, `io`, and `alloc` are `borrowed_in_cb`; returned buffer is `owned_transfer`.
     pub fn loadProjectContextAlloc(self: *const ExtManager, io: std.Io, alloc: std.mem.Allocator) ![]u8 {
         const gd: ?[]const u8 = if (self.global_dir.len > 0) self.global_dir else null;
         const base = try loadProjectContext(alloc, io, self.cwd, gd);
