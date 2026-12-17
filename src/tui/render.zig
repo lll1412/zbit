@@ -5460,6 +5460,7 @@ fn renderConfigPicker(
 
     const active_orig_theme: usize = state.theme_preview_orig_opt orelse tf.selected_opt;
     const active_orig_view: usize = state.view_preview_orig_opt orelse vf.selected_opt;
+    const picker_active_target: []const u8 = if (search) state.preferredActiveModelId(true) else "";
     var r: usize = 0;
     while (r < list_rows and pk.vp.scroll_offset + r < total) : (r += 1) {
         const i = pk.vp.scroll_offset + r;
@@ -5522,7 +5523,7 @@ fn renderConfigPicker(
             if (search) {
                 const choice = state.model_picker.choices.items[i];
                 const m = state.models.items[choice.index];
-                const current = std.mem.eql(u8, m.id, state.activeModel()) and std.mem.eql(u8, m.provider_id, state.activeProvider());
+                const current = state.isModelItemActiveWithTarget(m.provider_id, m.id, picker_active_target, true);
                 var provider: []const u8 = m.provider_id;
                 for (state.providers.items) |p| if (std.mem.eql(u8, p.id, m.provider_id)) {
                     provider = p.label();

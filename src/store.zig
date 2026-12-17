@@ -87,7 +87,7 @@ pub const FlockGuard = struct {
         var dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
         defer dir.close(io);
         if (std.fs.path.dirname(path)) |parent| {
-            try dir.createDirPath(io, parent);
+            _ = try std.Io.Dir.createDirPathStatus(dir, io, parent, .fromMode(0o700));
         }
         const file = try std.Io.Dir.cwd().createFile(io, path, .{
             .read = true,
@@ -160,7 +160,7 @@ pub const BlobStore = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        try std.Io.Dir.cwd().createDirPath(io, self.root_dir);
+        _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, self.root_dir, .fromMode(0o700));
         var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{ .iterate = true });
         defer dir.close(io);
         try self.syncNextIdLocked(io, dir, false);
@@ -601,7 +601,7 @@ pub const WalWriter = struct {
         const cwd = std.Io.Dir.cwd();
         const parent_sub = std.fs.path.dirname(path) orelse ".";
         if (!std.mem.eql(u8, parent_sub, ".")) {
-            try cwd.createDirPath(io, parent_sub);
+            _ = try std.Io.Dir.createDirPathStatus(cwd, io, parent_sub, .fromMode(0o700));
         }
         var parent_dir = try cwd.openDir(io, parent_sub, .{ .iterate = true });
         errdefer parent_dir.close(io);

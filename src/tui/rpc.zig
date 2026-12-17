@@ -256,6 +256,7 @@ pub fn sendConfigExplainRpc(l0: std.mem.Allocator, client: *serve.Client, state:
 }
 
 pub fn sendSessionResumeRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id: []const u8) !void {
+    if (state.switching_session) return;
     state.switching_session = true;
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
@@ -322,6 +323,7 @@ pub fn sendSessionRewindRpc(
     turn_idx: u32,
     restore_files: bool,
 ) !void {
+    if (state.switching_session) return;
     state.switching_session = true;
     const files_only = state.focus_layout and state.rewind_panel_open and state.rewind_scope == 1 and restore_files;
     const body = if (files_only)
@@ -342,6 +344,7 @@ pub fn sendSessionRestoreBranchRpc(
     state: *TuiAppState,
     restore_seq: u64,
 ) !void {
+    if (state.switching_session) return;
     state.switching_session = true;
     const body = try l0.print("{{\"restore_seq\":{d}}}", .{restore_seq});
     defer l0.free(body);
@@ -501,6 +504,8 @@ pub fn sendConfigSetFieldRpc(
     }
 }
 
+/// Sends a `model/select` RPC for `provider_opt`/`model_id`/`effort_opt`.
+/// `client`, `state`, `provider_opt`, `model_id`, and `effort_opt` are `borrowed_in_cb` (never retained after serialization).
 pub fn sendModelSelectRpc(
     l0: std.mem.Allocator,
     client: *serve.Client,
@@ -508,6 +513,29 @@ pub fn sendModelSelectRpc(
     provider_opt: ?[]const u8,
     model_id: []const u8,
     effort_opt: ?[]const u8,
+) !void {
+    return sendModelSelectRpcOpts(l0, client, state, provider_opt, model_id, effort_opt, false);
+}
+
+/// Sends an effort-only `model/select` RPC for the active provider and model spec.
+/// `client`, `state`, and `effort` are `borrowed_in_cb` (only serialized during this call; `effort` is not retained).
+pub fn sendEffortSelectRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    effort: []const u8,
+) !void {
+    return sendModelSelectRpcOpts(l0, client, state, state.activeProvider(), state.activeModelSpec(), effort, true);
+}
+
+fn sendModelSelectRpcOpts(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    provider_opt: ?[]const u8,
+    model_id: []const u8,
+    effort_opt: ?[]const u8,
+    effort_only: bool,
 ) !void {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
@@ -523,7 +551,10 @@ pub fn sendModelSelectRpc(
         try w.writer.writeAll(",\"effort\":");
         try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
     }
-    const verify = state.focus_layout and effort_opt == null;
+    if (effort_only) {
+        try w.writer.writeAll(",\"effort_only\":true");
+    }
+    const verify = state.focus_layout and effort_opt == null and !effort_only;
     try w.writer.print(",\"persist\":true,\"verify\":{}}}", .{verify});
     const rid_opt = client.request("model/select", w.written()) catch null;
     state.switching_model = verify and rid_opt != null;
@@ -826,18 +857,20 @@ pub fn applyModelIdx(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAp
             }
         }
     }
-    state.setActiveModelBuf(m.id);
+    state.setActiveModelBuf(if (m.api_model_id.len > 0) m.api_model_id else m.id);
+    state.setActiveModelSpecBuf(m.id);
+    const was_non_reasoning = !state.active_supports_reasoning;
     state.active_context_window = m.context_window;
     state.active_max_output_tokens = m.max_output_tokens;
     state.active_supports_vision = m.supports_vision;
     state.active_supports_reasoning = m.supports_reasoning;
-    if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
+    if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (was_non_reasoning and std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
     state.refreshCapsSummary();
     state.panel.setStatusSlot("Switching model...");
     const prov_opt: ?[]const u8 = if (m.provider_id.len > 0) m.provider_id else null;
     var nb: [112]u8 = undefined;
     state.setNotice(std.fmt.bufPrint(&nb, "{s} → {s}", .{ if (state.language() == .zh) "模型" else "model", m.id[0..@min(m.id.len, 96)] }) catch "switching model");
-    try sendModelSelectRpc(l0, client, state, prov_opt, state.activeModel(), state.activeEffortStr());
+    try sendModelSelectRpc(l0, client, state, prov_opt, m.id, null);
 }
 
 pub fn applyPickedConfigOption(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, fid: ConfigFieldId, idx: usize) !void {
@@ -892,13 +925,15 @@ fn updateConfigField(
                 syncLocalStateFromPanelField(state, fid);
                 switch (fid) {
                     .model => {
-                        state.setActiveModelBuf(state.panel.currentModel());
-                        try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
+                        const picked = state.panel.currentModel();
+                        state.setActiveModelBuf(picked);
+                        state.setActiveModelSpecBuf(picked);
+                        try sendModelSelectRpc(l0, client, state, state.activeProvider(), picked, null);
                     },
                     .effort => {
                         var nb: [64]u8 = undefined;
                         state.setFeedback(if (state.panel.open) .routine else .message, comp.formatConfigNotice(&nb, "effort", state.activeEffortStr()));
-                        try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
+                        try sendEffortSelectRpc(l0, client, state, state.activeEffortStr());
                     },
                     .theme, .view, .shimmer, .language, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .mouse, .notify, .exit_summary, .permission_mode, .running_queue_mode, .compaction_enabled, .sandbox_enforcement, .mcp_enabled, .trace_auto_enabled => {
                         const f = state.panel.field(fid);
@@ -923,6 +958,9 @@ pub fn applyProviderPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
         state.has_api_key = v.bool;
     };
     if (obj.get("model")) |v| if (v == .string) state.setActiveModelBuf(v.string);
+    if (obj.get("model_spec")) |v| {
+        if (v == .string) state.setActiveModelSpecBuf(v.string);
+    } else if (obj.get("model")) |v| if (v == .string) state.setActiveModelSpecBuf(v.string);
     if (obj.get("context_window")) |v| if (v == .integer and v.integer > 0) {
         state.active_context_window = @intCast(v.integer);
     };
@@ -1032,6 +1070,9 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         syncLocalStateFromPanelField(state, .notify);
     };
     if (obj.get("version")) |v| if (v == .string) state.chrome.setVersion(v.string);
+    if (obj.get("effort")) |v| if (v == .string) {
+        if (state.active_supports_reasoning) state.setEffortIdxByStr(v.string) else state.setEffortIdxByStr("off");
+    };
     if (obj.get("tui_view")) |v| if (v == .string) {
         if (applied_view_from_fields == null or !std.mem.eql(u8, applied_view_from_fields.?, v.string)) {
             setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
@@ -1103,6 +1144,9 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
 pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     if (obj.get("active_provider")) |v| if (v == .string and v.string.len > 0) state.setActiveProviderBuf(v.string);
     if (obj.get("active_model")) |v| if (v == .string) state.setActiveModelBuf(v.string);
+    if (obj.get("active_model_spec")) |v| {
+        if (v == .string) state.setActiveModelSpecBuf(v.string);
+    } else if (obj.get("active_model")) |v| if (v == .string) state.setActiveModelSpecBuf(v.string);
     if (obj.get("active_effort")) |v| if (v == .string) state.setEffortIdxByStr(v.string);
 
     if (obj.get("models")) |mv| if (mv == .array) {
@@ -1111,6 +1155,7 @@ pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.j
             if (item != .object) continue;
             const mobj = item.object;
             const id = if (mobj.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
+            const api_id = if (mobj.get("api_model_id")) |av| if (av == .string) av.string else "" else "";
             const prov_id = if (mobj.get("provider_id")) |pv| if (pv == .string) pv.string else "" else "";
             const ctx: u32 = if (mobj.get("context_window")) |cv| if (cv == .integer and cv.integer > 0) @intCast(cv.integer) else Telemetry.fallback_model_ctx else Telemetry.fallback_model_ctx;
             const max_out: u32 = if (mobj.get("max_output_tokens")) |ov| if (ov == .integer and ov.integer > 0) @intCast(ov.integer) else Telemetry.fallback_model_out else Telemetry.fallback_model_out;
@@ -1119,9 +1164,13 @@ pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.j
             const disc: bool = if (mobj.get("discovered")) |dv| if (dv == .bool) dv.bool else false else false;
             const dup_id = try l0.dupe(u8, id);
             errdefer l0.free(dup_id);
+            const dup_api: []u8 = if (api_id.len > 0) try l0.dupe(u8, api_id) else &.{};
+            errdefer if (dup_api.len > 0) l0.free(dup_api);
             const dup_prov = try l0.dupe(u8, prov_id);
+            errdefer l0.free(dup_prov);
             try state.models.append(l0, .{
                 .id = dup_id,
+                .api_model_id = dup_api,
                 .provider_id = dup_prov,
                 .context_window = ctx,
                 .max_output_tokens = max_out,
@@ -2176,6 +2225,27 @@ fn hydrateAndEnqueueApproval(
     return ap;
 }
 
+fn completeExtReloadReply(state: *TuiAppState, client: *serve.Client, changed: bool, err_msg: ?[]const u8) void {
+    state.req_ext_reload = null;
+    if (changed) {
+        state.invalidatePathCache();
+        state.req_ext_list = client.request("ext/list", "{}") catch null;
+        state.req_config_get = client.request("config/get", "{}") catch null;
+        state.req_provider_get = client.request("provider/get", "{}") catch null;
+    }
+    if (state.ext_reload_queued) {
+        state.ext_reload_queued = false;
+        state.req_ext_reload = client.request("ext/reload", "{}") catch null;
+        if (err_msg) |em| {
+            state.setNotice(em);
+        } else {
+            state.setNotice(if (state.req_ext_reload != null) "reloading extensions" else if (changed) "extensions reloaded" else "extensions up to date");
+        }
+        return;
+    }
+    state.setNotice(err_msg orelse (if (changed) "extensions reloaded" else "extensions up to date"));
+}
+
 pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, raw_json: []const u8) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, l0, raw_json, .{ .ignore_unknown_fields = true }) catch return;
     defer parsed.deinit();
@@ -2215,7 +2285,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     const msg = if (errv.object.get("message")) |mv| if (mv == .string) mv.string else "rpc error" else "rpc error";
                     const err_code: ?i64 = if (errv.object.get("code")) |cv| if (cv == .integer) cv.integer else null else null;
                     const is_busy = (err_code != null and err_code.? == serve.RpcErrorCode.session_busy);
-                    const busy_notice = "session busy: turn in progress (Esc to interrupt)";
+                    const is_plugin_lock_busy = is_busy and std.mem.indexOf(u8, msg, "plugin state is locked") != null;
+                    const busy_notice: []const u8 = if (is_plugin_lock_busy) msg else "session busy: turn in progress (Esc to interrupt)";
 
                     var handled_config_tx = false;
                     for (&state.pending_config_txs, 0..) |*slot, idx| {
@@ -2289,24 +2360,19 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             state.service_notice = state.language().text("Check failed · Model unchanged", "验证失败，已保留原模型");
                             state.panel.setStatusSlot(state.service_notice);
                             state.setNotice(state.service_notice);
+                            if (state.req_models_list == null) state.req_models_list = client.request("models/list", "{}") catch null;
+                            if (state.req_provider_get == null) state.req_provider_get = client.request("provider/get", "{}") catch null;
                         } else {
                             state.rollbackPrevModel();
                             state.panel.setStatusSlot(msg);
                             state.setNotice(msg);
                         }
-                    } else if ((state.pending_model_req_id != null and resp_id < state.pending_model_req_id.?) or
-                        (state.pending_provider_req_id != null and resp_id < state.pending_provider_req_id.?) or
-                        (state.req_config_set != null and resp_id < state.req_config_set.?))
-                    {
-                        // Stale superseded config/model/provider error: do not overwrite newer local intent.
-                        return;
                     } else if (state.req_config_set != null and resp_id == state.req_config_set.?) {
                         state.req_config_set = null;
                         if (state.panel.open) state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
                     } else if (state.req_ext_reload != null and resp_id == state.req_ext_reload.?) {
-                        state.req_ext_reload = null;
-                        state.setNotice(msg);
+                        completeExtReloadReply(state, client, false, msg);
                     } else if (state.req_mcp_status != null and resp_id == state.req_mcp_status.?) {
                         state.req_mcp_status = null;
                         state.setNotice(msg);
@@ -2364,6 +2430,18 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
                         state.switching_session = false;
+                        if (!state.is_running) {
+                            if (state.queue_auto_paused) {
+                                if (!state.editing_queue) returnQueuedFollowUps(l0, state) catch {};
+                            } else if (state.queue.items.items.len > 0) {
+                                if (state.focus_layout and state.queue.focused) {
+                                    state.queue_waiting = true;
+                                    if (state.queue_action == .steer) state.queue_action = .follow_up;
+                                } else {
+                                    resumeQueue(l0, client, state) catch {};
+                                }
+                            }
+                        }
                         state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
@@ -2374,9 +2452,6 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (state.panel.tab == .jobs) state.panel.setStatusSlot(msg);
                     } else if (state.req_config_explain != null and resp_id == state.req_config_explain.?) {
                         state.req_config_explain = null;
-                        state.setNotice(msg);
-                    } else if (state.req_ext_reload == resp_id) {
-                        state.req_ext_reload = null;
                         state.setNotice(msg);
                     } else if (state.req_outcome_reconcile != null and resp_id == state.req_outcome_reconcile.?) {
                         state.req_outcome_reconcile = null;
@@ -2430,6 +2505,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         defer l0.free(err_line);
                         try state.md.feedText(l0, err_line);
                         try state.md.flushPending(l0);
+                    } else if ((state.pending_model_req_id != null and resp_id < state.pending_model_req_id.?) or
+                        (state.pending_provider_req_id != null and resp_id < state.pending_provider_req_id.?) or
+                        (state.req_config_set != null and resp_id < state.req_config_set.?))
+                    {
+                        // Stale superseded config/model/provider error: do not overwrite newer local intent.
+                        return;
                     } else {
                         if (state.panel.open) state.panel.setStatusSlot(if (is_busy) busy_notice else msg);
                         state.setNotice(if (is_busy) busy_notice else msg);
@@ -2540,7 +2621,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         if (state.switching_model) {
                             state.switching_model = false;
-                            try state.rememberModel(l0, state.activeProvider(), state.activeModel(), false);
+                            try state.rememberModel(l0, state.activeProvider(), state.activeModelSpec(), false);
                             state.service_notice = "";
                             state.setNotice(state.language().text("Model switched", "模型已切换"));
                             state.req_models_list = client.request("models/list", "{}") catch null;
@@ -2585,6 +2666,52 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
                         state.switching_session = false;
+                        state.ext_reload_queued = false;
+                        state.session_epoch +%= 1;
+                        state.active_turn_epoch = null;
+                        state.clearPendingTurnPrompt(l0);
+                        state.clearPendingSteerPrompt(l0);
+                        state.req_turn_inject = null;
+                        state.turn_interrupt_requested = false;
+                        state.queue_auto_paused = false;
+                        state.clearDraftMemory(l0);
+                        state.queue.clear(l0);
+                        state.is_running = false;
+                        state.req_turn_send = null;
+                        state.turn_start_ms = 0;
+                        state.shimmer_active.store(false, .release);
+                        state.pacer.clearRetainingCapacity();
+                        state.ticker_active.store(false, .release);
+                        state.md.reset(l0);
+                        state.clearHistory(l0);
+                        state.chrome.clearTodos(l0);
+                        state.chrome.clearModifiedFiles(l0);
+                        state.setGlobalDetailFold(.inherit);
+                        state.clearFoldOverrides();
+                        state.focus_key = null;
+                        state.scroll_anchor = null;
+                        state.clearRewindTurns(l0);
+                        state.clearUnknownCalls(l0);
+                        state.ctx_telemetry = .{};
+                        state.branch_generation = 0;
+                        state.rewind_vp = .{};
+                        state.rewind_panel_open = false;
+                        state.rewind_step = .pick_turn;
+                        state.rewind_restore_files = false;
+                        state.prompt_tokens = 0;
+                        state.cached_tokens = 0;
+                        state.completion_tokens = 0;
+                        state.ctx_pct = 0;
+                        state.kv_pct = 0;
+                        state.beginMetrics();
+                        state.cache_reported = false;
+                        state.prompt_estimated = false;
+                        state.session_total_prompt_tokens = 0;
+                        state.session_total_completion_tokens = 0;
+                        state.session_total_cached_tokens = 0;
+                        state.session_cache_inputs = 0;
+                        state.auto_scroll = true;
+                        state.row_cache.resetForNewSession();
                         state.session_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
                         if (jsonStr(robj, "session_id")) |sid| {
                             state.setRootSessionId(sid);
@@ -2597,10 +2724,17 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.exitChildView(l0);
                         state.agents_modal_open = false;
                         state.resetTranscriptPagination();
+                        state.invalidatePathCache();
                         if (needsSessionsListRefresh(state)) {
                             sendWelcomeSessionsListRpc(client, state);
                         }
                         sendContextStatsRpc(client, state);
+                        if (robj.get("needs_model_refresh")) |nmr| if (nmr == .bool and nmr.bool and state.provider_setup != .deferred) {
+                            state.req_models_refresh = client.request("models/refresh", "{}") catch null;
+                        };
+                        state.req_ext_list = client.request("ext/list", "{}") catch null;
+                        state.req_config_get = client.request("config/get", "{}") catch null;
+                        state.req_provider_get = client.request("provider/get", "{}") catch null;
                         state.setNotice("new session");
                     } else if (state.req_session_compact != null and resp_id == state.req_session_compact.?) {
                         state.req_session_compact = null;
@@ -2691,9 +2825,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         try applyExtListPayload(l0, state, robj);
                         is_bg_metadata = !state.panel.open and !state_mod.isAtPopupOpen(state) and !state_mod.isSlashPopupOpen(state);
                     } else if (state.req_ext_reload != null and resp_id == state.req_ext_reload.?) {
-                        state.req_ext_reload = null;
                         const changed = if (robj.get("changed")) |cv| if (cv == .bool) cv.bool else false else false;
-                        state.setNotice(if (changed) "extensions reloaded" else "extensions up to date");
+                        completeExtReloadReply(state, client, changed, null);
                     } else if (state.req_mcp_status != null and resp_id == state.req_mcp_status.?) {
                         state.req_mcp_status = null;
                         try handleMcpStatusResponse(l0, state, robj);
@@ -3365,8 +3498,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!ok) {
                     state.queue_auto_paused = true;
                     // Nothing resumes a paused queue, so hand current-epoch follow-ups back to the user (as Esc does)
-                    // instead of stranding them invisibly in an idle session.
-                    if (epoch_matches and !state.editing_queue) try returnQueuedFollowUps(l0, state);
+                    // instead of stranding them invisibly in an idle session (unless a /new session switch is pending).
+                    if (epoch_matches and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
                 }
                 if (outcome == .failed and epoch_matches and state.historyLen() > 0) {
                     state.clearRetry(l0);
@@ -3630,6 +3763,10 @@ test "new session resets elapsed time only on a matching successful reply" {
     defer state.deinit(gpa);
     state.io_opt = io;
     state.session_start_ms = 1;
+    state.branch_generation = 3;
+    try state.md.feedText(gpa, "existing transcript\n");
+    try state.md.flushPending(gpa);
+    try state.history.append(gpa, try gpa.dupe(u8, "turn one"));
     state.req_session_new = 81;
     state.switching_session = true;
 
@@ -3640,6 +3777,34 @@ test "new session resets elapsed time only on a matching successful reply" {
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":81,\"error\":{\"code\":-32011,\"message\":\"busy\"}}");
     try std.testing.expect(state.session_start_ms == 1);
     try std.testing.expect(state.req_session_new == null);
+    try std.testing.expect(!state.switching_session);
+    try std.testing.expectEqual(@as(u32, 3), state.branch_generation);
+    try std.testing.expectEqual(@as(usize, 1), state.history.items.len);
+    try std.testing.expect(state.md.lines.items.len > 0);
+
+    // No-op ext/reload (changed: false) does not send duplicate ext/list
+    state.req_ext_reload = 90;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":90,\"result\":{\"changed\":false}}");
+    try std.testing.expect(state.req_ext_list == null);
+
+    // Coalesced overlapping reload preserves changed:true refresh and dispatches follow-up ext/reload
+    state.req_ext_reload = 91;
+    state.ext_reload_queued = true;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":91,\"result\":{\"changed\":true}}");
+    try std.testing.expect(state.req_ext_list != null);
+    try std.testing.expect(state.req_config_get != null);
+    try std.testing.expect(state.req_provider_get != null);
+    state.req_provider_get = null;
+    try std.testing.expect(!state.ext_reload_queued);
+    try std.testing.expect(state.req_ext_reload != null);
+    const followup_reload_id = state.req_ext_reload.?;
+    const followup_reply = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"changed\":false}}}}", .{followup_reload_id});
+    defer gpa.free(followup_reply);
+    try handleRpcEvent(gpa, &state, &client, followup_reply);
+    try std.testing.expect(state.req_ext_reload == null);
+    try std.testing.expect(state.req_ext_list != null);
+    state.req_ext_list = null;
+    state.req_config_get = null;
 
     state.req_session_new = 82;
     state.switching_session = true;
@@ -3650,4 +3815,239 @@ test "new session resets elapsed time only on a matching successful reply" {
     try std.testing.expect(state.session_start_ms <= after);
     try std.testing.expect(state.req_session_new == null);
     try std.testing.expect(!state.switching_session);
+    try std.testing.expectEqual(@as(u32, 1), state.branch_generation);
+    try std.testing.expectEqual(@as(usize, 0), state.history.items.len);
+    try std.testing.expect(state.req_ext_list != null);
+    try std.testing.expect(state.req_config_get != null);
+    try std.testing.expect(state.req_provider_get != null);
+    state.req_ext_list = null;
+    state.req_config_get = null;
+    state.req_provider_get = null;
+
+    // Interrupted done arriving before session/new success does NOT leak follow-ups into the new session's composer
+    state.composer.clearRetainingCapacity();
+    state.cursor = 0;
+    state.is_running = true;
+    state.active_turn_epoch = state.session_epoch;
+    state.switching_session = true;
+    state.req_session_new = 95;
+    try state.queue.enqueueWithEpoch(gpa, "stale follow-up", .follow_up, state.session_epoch);
+    try handleRpcEvent(gpa, &state, &client, "{\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"interrupted\"}}");
+    try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":95,\"result\":{\"branch_generation\":0}}");
+    try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.queue.items.items.len);
+
+    // If session/new fails after interrupted done, paused follow-ups are returned to the composer cleanly
+    state.is_running = true;
+    state.active_turn_epoch = state.session_epoch;
+    state.switching_session = true;
+    state.req_session_new = 96;
+    try state.queue.enqueueWithEpoch(gpa, "recover me", .follow_up, state.session_epoch);
+    try handleRpcEvent(gpa, &state, &client, "{\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"interrupted\"}}");
+    try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":96,\"error\":{\"code\":-32011,\"message\":\"busy\"}}");
+    try std.testing.expectEqualStrings("recover me", state.composer.items);
+    try std.testing.expectEqual(@as(usize, 0), state.queue.items.items.len);
+
+    // Pass 19: model_spec / active_model_spec hydration + rollback + live top-level effort override + done(ok=true) queue recovery on session/new failure
+    var p19_prov_parsed = try std.json.parseFromSlice(std.json.Value, gpa, "{\"id\":\"one\",\"model\":\"b\",\"model_spec\":\"a\",\"supports_reasoning\":true,\"effort\":\"high\"}", .{});
+    defer p19_prov_parsed.deinit();
+    applyProviderPayload(gpa, &state, p19_prov_parsed.value.object);
+    try std.testing.expectEqualStrings("b", state.activeModel());
+    try std.testing.expectEqualStrings("a", state.activeModelSpec());
+
+    state.savePrevModelForRollback();
+    state.setActiveModelBuf("other");
+    state.setActiveModelSpecBuf("other");
+    state.rollbackPrevModel();
+    try std.testing.expectEqualStrings("b", state.activeModel());
+    try std.testing.expectEqualStrings("a", state.activeModelSpec());
+
+    var p19_models_parsed = try std.json.parseFromSlice(std.json.Value, gpa, "{\"active_provider\":\"one\",\"active_model\":\"b\",\"active_model_spec\":\"a\",\"models\":[]}", .{});
+    defer p19_models_parsed.deinit();
+    try applyModelsPayload(gpa, &state, p19_models_parsed.value.object);
+    try std.testing.expectEqualStrings("a", state.activeModelSpec());
+
+    var p19_cfg_parsed = try std.json.parseFromSlice(std.json.Value, gpa, "{\"effort\":\"low\",\"fields\":[{\"key\":\"effort\",\"value\":\"high\"}]}", .{});
+    defer p19_cfg_parsed.deinit();
+    applyConfigPayload(&state, p19_cfg_parsed.value.object);
+    try std.testing.expectEqualStrings("low", state.activeEffortStr());
+
+    state.composer.clearRetainingCapacity();
+    state.cursor = 0;
+    state.queue_waiting = false;
+    state.queue_auto_paused = false;
+    state.is_running = true;
+    state.active_turn_epoch = state.session_epoch;
+    state.switching_session = true;
+    state.req_session_new = 97;
+    try state.queue.enqueueWithEpoch(gpa, "resume after busy", .follow_up, state.session_epoch);
+    try handleRpcEvent(gpa, &state, &client, "{\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
+    try std.testing.expect(!state.is_running);
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":97,\"error\":{\"code\":-32011,\"message\":\"busy\"}}");
+    try std.testing.expect(!state.switching_session);
+    try std.testing.expect(state.is_running);
+    try std.testing.expect(state.req_turn_send != null);
+    try std.testing.expectEqual(@as(usize, 0), state.queue.items.items.len);
+
+    // Pass 20a: syncSelectionToActiveModel matches activeModelSpec ("fast") before wire ID ("m1"), preserving capabilities.
+    state.setEffortIdxByStr("high");
+    var p20_m_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"active_provider\":\"one\",\"active_model\":\"m1\",\"active_model_spec\":\"fast\",\"models\":[{\"id\":\"m1\",\"provider_id\":\"one\",\"context_window\":16000,\"supports_reasoning\":false},{\"id\":\"fast\",\"provider_id\":\"one\",\"context_window\":64000,\"supports_reasoning\":true}]}",
+        .{},
+    );
+    defer p20_m_parsed.deinit();
+    try applyModelsPayload(gpa, &state, p20_m_parsed.value.object);
+    try std.testing.expectEqual(@as(usize, 1), state.selected_model_idx);
+    try std.testing.expectEqual(@as(u32, 64000), state.active_context_window);
+    try std.testing.expect(state.active_supports_reasoning);
+    try std.testing.expectEqualStrings("high", state.activeEffortStr());
+
+    // Pass 20b: failed req_ext_reload clears and dispatches queued reload even when a newer config/model/provider request exists.
+    state.req_ext_reload = 10;
+    state.ext_reload_queued = true;
+    state.req_config_set = 15;
+    state.pending_model_req_id = 16;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32011,\"message\":\"plugin lock timeout\"}}");
+    try std.testing.expect(!state.ext_reload_queued);
+    try std.testing.expect(state.req_ext_reload != null);
+    try std.testing.expect(state.req_ext_reload.? != 10);
+    state.req_ext_reload = null;
+    state.req_config_set = null;
+    state.pending_model_req_id = null;
+
+    // Pass 20c: PluginLockTimeout on session/new preserves server lock-contention message instead of "turn in progress".
+    state.req_session_new = 98;
+    state.switching_session = true;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":98,\"error\":{\"code\":-32011,\"message\":\"plugin state is locked by another operation; retry shortly\"}}");
+    try std.testing.expect(!state.switching_session);
+    try std.testing.expect(std.mem.indexOf(u8, state.notice(), "plugin state is locked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.notice(), "turn in progress") == null);
+
+    // Pass 21: adjacentModel cycles spec-first ("fast" -> "m1") instead of repeating "fast" and skipping "m1".
+    var p21_m_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"active_provider\":\"one\",\"active_model\":\"m1\",\"active_model_spec\":\"fast\",\"models\":[{\"id\":\"fast\",\"provider_id\":\"one\",\"context_window\":64000,\"supports_reasoning\":true},{\"id\":\"m1\",\"provider_id\":\"one\",\"context_window\":16000,\"supports_reasoning\":true}]}",
+        .{},
+    );
+    defer p21_m_parsed.deinit();
+    try applyModelsPayload(gpa, &state, p21_m_parsed.value.object);
+    try std.testing.expectEqual(@as(usize, 0), state.selected_model_idx);
+    try std.testing.expectEqual(@as(?usize, 1), state.adjacentModel(false));
+    try std.testing.expectEqual(@as(?usize, 1), state.adjacentModel(true));
+
+    // Pass 23: rememberModel records activeModelSpec() ("@discovered:shared") instead of bare wire activeModel().
+    state.req_model_select = 77;
+    state.switching_model = true;
+    try handleRpcEvent(
+        gpa,
+        &state,
+        &client,
+        "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{\"id\":\"one\",\"model\":\"shared\",\"model_spec\":\"@discovered:shared\",\"effort\":\"high\"}}",
+    );
+    try std.testing.expect(!state.switching_model);
+    try std.testing.expectEqualStrings("@discovered:shared", state.activeModelSpec());
+    try std.testing.expect(state.model_picker.recent.items.len > 0);
+    try std.testing.expectEqualStrings("one/@discovered:shared", state.model_picker.recent.items[0]);
+
+    // Pass 24: spec-first active indicators keep configured alias `fast -> m1` active instead of wire `m1`,
+    // and fall back to wire `m1` only when no row matches `activeModelSpec()`.
+    var p24_m_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"active_provider\":\"one\",\"active_model\":\"m1\",\"active_model_spec\":\"fast\",\"models\":[{\"id\":\"fast\",\"provider_id\":\"one\",\"context_window\":64000,\"supports_reasoning\":true},{\"id\":\"m1\",\"provider_id\":\"one\",\"context_window\":16000,\"supports_reasoning\":true}]}",
+        .{},
+    );
+    defer p24_m_parsed.deinit();
+    try applyModelsPayload(gpa, &state, p24_m_parsed.value.object);
+    try std.testing.expect(state.isModelItemActive("one", "fast", true));
+    try std.testing.expect(!state.isModelItemActive("one", "m1", true));
+
+    var arg_arena = std.heap.ArenaAllocator.init(gpa);
+    defer arg_arena.deinit();
+    const slash_items = try state_mod.collectSlashArgOptions(arg_arena.allocator(), &state, .{
+        .cmd_id = .model,
+        .cmd_name = "model",
+        .query = "",
+    });
+    var fast_active = false;
+    var wire_active = true;
+    for (slash_items) |it| {
+        if (std.mem.eql(u8, it.label, "fast")) fast_active = it.is_active;
+        if (std.mem.eql(u8, it.label, "m1")) wire_active = it.is_active;
+    }
+    try std.testing.expect(fast_active);
+    try std.testing.expect(!wire_active);
+
+    state.setActiveModelSpecBuf("missing-alias");
+    try std.testing.expect(!state.isModelItemActive("one", "fast", true));
+    try std.testing.expect(state.isModelItemActive("one", "m1", true));
+
+    // Pass 26: classic picker applyModelIdx preserves 140-byte @discovered:~L:... IDs without 128-byte truncation.
+    var long_buf: [140]u8 = undefined;
+    const lpfx = "@discovered:~L:";
+    @memcpy(long_buf[0..lpfx.len], lpfx);
+    @memset(long_buf[lpfx.len..], 'x');
+    const long_json = try gpa.print(
+        "{{\"active_provider\":\"one\",\"active_model\":\"m1\",\"active_model_spec\":\"fast\",\"models\":[{{\"id\":\"{s}\",\"provider_id\":\"one\",\"context_window\":32000,\"supports_reasoning\":false}}]}}",
+        .{long_buf[0..]},
+    );
+    defer gpa.free(long_json);
+    var p26_m_parsed = try std.json.parseFromSlice(std.json.Value, gpa, long_json, .{});
+    defer p26_m_parsed.deinit();
+    try applyModelsPayload(gpa, &state, p26_m_parsed.value.object);
+    try applyModelIdx(gpa, &client, &state, 0);
+    try std.testing.expectEqual(@as(usize, 140), state.activeModel().len);
+    try std.testing.expectEqualStrings(long_buf[0..], state.activeModel());
+    try std.testing.expectEqualStrings(long_buf[0..], state.activeModelSpec());
+    state.req_model_select = null;
+    state.pending_model_req_id = null;
+    state.switching_model = false;
+
+    // Pass 29: session/new with needs_model_refresh:true dispatches req_models_refresh ahead of req_provider_get.
+    state.switching_session = true;
+    state.req_session_new = 99;
+    state.req_models_refresh = null;
+    state.req_provider_get = null;
+    state.provider_setup = .configured;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"session_ready\":true,\"branch_generation\":0,\"needs_model_refresh\":true}}");
+    try std.testing.expect(state.req_models_refresh != null);
+    try std.testing.expect(state.req_provider_get != null);
+    try std.testing.expect(state.req_models_refresh.? < state.req_provider_get.?);
+    state.req_models_refresh = null;
+    state.req_ext_list = null;
+    state.req_config_get = null;
+    state.req_provider_get = null;
+
+    // Pass 30: fallback active matching requires matching wire api_model_id, and failed verified select refreshes models & provider.
+    state.setActiveProviderBuf("one");
+    state.setActiveModelBuf("shared");
+    state.setActiveModelSpecBuf("@discovered:shared");
+    var p30_m_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"active_provider\":\"one\",\"active_model\":\"shared\",\"active_model_spec\":\"@discovered:shared\",\"models\":[{\"id\":\"shared\",\"api_model_id\":\"shared-wire\",\"provider_id\":\"one\",\"context_window\":64000,\"supports_reasoning\":true}]}",
+        .{},
+    );
+    defer p30_m_parsed.deinit();
+    try applyModelsPayload(gpa, &state, p30_m_parsed.value.object);
+    try std.testing.expect(!state.isModelItemActive("one", "shared", true));
+    try std.testing.expectEqual(@as(?usize, 0), state.adjacentModel(false));
+
+    state.switching_model = true;
+    state.req_model_select = 101;
+    state.req_models_list = null;
+    state.req_provider_get = null;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":101,\"error\":{\"code\":-32602,\"message\":\"ModelNotFound\"}}");
+    try std.testing.expect(!state.switching_model);
+    try std.testing.expect(state.req_models_list != null);
+    try std.testing.expect(state.req_provider_get != null);
+    state.req_models_list = null;
+    state.req_provider_get = null;
 }

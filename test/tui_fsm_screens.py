@@ -12,11 +12,14 @@ Per-area modules are merged below; each exports a RECOGNIZERS dict.
 from __future__ import annotations
 
 import importlib
+import sys
+from pathlib import Path
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 
 RECOGNIZERS: dict = {}
 
 for _mod in ("tui_fsm_screens_main", "tui_fsm_screens_panels"):
-    try:
-        RECOGNIZERS.update(importlib.import_module(_mod).RECOGNIZERS)
-    except ImportError:
-        pass
+    RECOGNIZERS.update(importlib.import_module(_mod).RECOGNIZERS)

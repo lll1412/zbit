@@ -2845,10 +2845,22 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
     const turn_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, turn_req, "Check src/main.zig carefully") != null);
 
-    // 3. /new interrupts running turn, clears queue, resets branch_generation
+    // 3. /new preserves queue/branch_generation until matching session/new success reply
     try h.state.queue.enqueue(gpa, "queued work", .follow_up);
     h.state.branch_generation = 4;
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/new").?);
+    const first_new_id = h.state.req_session_new.?;
+    const busy_new = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32011,\"message\":\"busy\"}}}}", .{first_new_id});
+    defer gpa.free(busy_new);
+    try handleRpcEvent(gpa, &h.state, &h.client, busy_new);
+    try std.testing.expectEqual(@as(usize, 1), h.state.queue.items.items.len);
+    try std.testing.expectEqual(@as(u32, 4), h.state.branch_generation);
+
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/new").?);
+    const ok_new_id = h.state.req_session_new.?;
+    const ok_new = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_ready\":true,\"branch_generation\":0}}}}", .{ok_new_id});
+    defer gpa.free(ok_new);
+    try handleRpcEvent(gpa, &h.state, &h.client, ok_new);
     try std.testing.expect(!h.state.is_running);
     try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
     try std.testing.expectEqual(@as(u32, 0), h.state.branch_generation);
@@ -4602,11 +4614,16 @@ test "composer history is strictly session-scoped per turn, ignores built-in sla
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.down });
         try std.testing.expectEqualStrings("unsent draft", h1.state.composer.items);
 
-        // /new clears session turn history cleanly
+        // /new clears session turn history only upon matching success reply
         h1.state.composer.clearRetainingCapacity();
         try h1.state.composer.appendSlice(gpa, "/new");
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expectEqual(@as(usize, 3), h1.state.history.items.len);
+        const h1_new_id = h1.state.req_session_new.?;
+        const h1_ok = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_ready\":true,\"branch_generation\":0}}}}", .{h1_new_id});
+        defer gpa.free(h1_ok);
+        try handleRpcEvent(gpa, &h1.state, &h1.client, h1_ok);
         try std.testing.expectEqual(@as(usize, 0), h1.state.history.items.len);
     }
 
@@ -7005,6 +7022,11 @@ const Conf = struct {
         try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":{s}}}}}", .{ id, payload });
     }
 
+    fn deliverSessionNew(c: *Conf) !void {
+        const id = c.h.state.req_session_new orelse return;
+        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"s_new\",\"branch_generation\":0}}}}", .{id});
+    }
+
     fn eventEnvelope(c: *Conf, comptime params: []const u8, args: anytype) !void {
         try c.feed("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++ params ++ "}}", args);
     }
@@ -7143,6 +7165,10 @@ const Conf = struct {
         c.drain();
         if (s.req_session_turns != null) {
             try c.deliverTurns();
+            c.drain();
+        }
+        if (s.req_session_new != null) {
+            try c.deliverSessionNew();
             c.drain();
         }
         const fx = c.pendingFx();

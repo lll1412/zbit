@@ -205,7 +205,15 @@ pub const SessionLineage = struct {
 pub const Config = struct {
     endpoint_url: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
+    /// copied_by_callee: model alias or API model ID resolved and duplicated into Session.owned_model on Session.create.
     model: []const u8 = ext_mod.default_model_alias,
+    /// borrowed_in_cb: optional model selection spec / profile alias matching `model` (used for child capability resolution).
+    model_spec: ?[]const u8 = null,
+    /// copied_by_callee: optional provider ID owning `model` / `model_spec` when different from `ext.config.active_provider`.
+    provider_id: ?[]const u8 = null,
+    endpoint_from_ext_override: ?bool = null,
+    explicit_endpoint_override_snap: ?bool = null,
+    context_window_from_profile_override: ?bool = null,
     wal_path: []const u8 = "",
     sessions_dir: []const u8 = "",
     auto_remove_empty_wal: bool = false,
@@ -220,6 +228,7 @@ pub const Config = struct {
     max_steps_per_turn: u32 = 200,
     max_budget_tokens: u64 = 0,
     max_tokens_output: u32 = 4096,
+    max_tokens_output_from_profile: bool = false,
     context_window: u32 = ext_mod.default_context_window,
     reserve_tokens: u32 = ext_mod.default_reserve_tokens,
     keep_recent_tokens: u32 = ext_mod.default_keep_recent_tokens,
@@ -280,6 +289,17 @@ pub const SubagentConfig = struct {
     max_steps: u32,
     max_budget_tokens: u64,
     model: []u8,
+    model_spec: []u8 = &.{},
+    provider_id: []u8 = &.{},
+    endpoint_url: []u8 = &.{},
+    api_key: []u8 = &.{},
+    endpoint_from_ext: bool = true,
+    explicit_endpoint_override: bool = false,
+    explicit_model: bool = false,
+    context_window: u32 = ext_mod.default_context_window,
+    context_window_from_profile: bool = true,
+    max_tokens_output: u32 = 4096,
+    max_tokens_output_from_profile: bool = false,
     effort: ?[]u8,
     role_system_prompt: []u8,
     policy_sha256: [32]u8,
@@ -298,6 +318,13 @@ pub const SubagentConfig = struct {
         for (self.effective_tools) |t| alloc.free(t);
         alloc.free(self.effective_tools);
         if (self.model.len > 0) alloc.free(self.model);
+        if (self.model_spec.len > 0) alloc.free(self.model_spec);
+        if (self.provider_id.len > 0) alloc.free(self.provider_id);
+        if (self.endpoint_url.len > 0) alloc.free(self.endpoint_url);
+        if (self.api_key.len > 0) {
+            @memset(self.api_key, 0);
+            alloc.free(self.api_key);
+        }
         if (self.effort) |ef| alloc.free(ef);
         if (self.role_system_prompt.len > 0) alloc.free(self.role_system_prompt);
         if (self.config_snapshot_json.len > 0) alloc.free(self.config_snapshot_json);
@@ -527,7 +554,12 @@ pub const RestoreBranchResult = struct {
 
 pub const RefreshModelsOptions = struct {
     // borrowed_in_cb. Only used by selectVerifiedModel, never by background discovery.
-    selection: ?struct { id: []const u8, effort: ?ext_mod.EffortLevel, persist: bool } = null,
+    selection: ?struct {
+        id: []const u8,
+        alt_stripped_id: ?[]const u8 = null,
+        effort: ?ext_mod.EffortLevel,
+        persist: bool,
+    } = null,
     persist_first_model: bool = false,
     timeout_ms: u32 = 5_000,
     ttl_ms: u64 = 0,
@@ -1006,6 +1038,7 @@ pub const Session = struct {
     frame_buf: [64 * 1024]u8 = undefined,
 
     l0_system_prompt: []u8,
+    retired_l0_prompts: std.ArrayList([]u8) = .empty,
     l0_tools_json: []const u8,
     l0_prefix_sha256: [32]u8,
     l0_breakdown: L0PrefixBreakdown = .{},
@@ -1047,12 +1080,26 @@ pub const Session = struct {
 
     owned_endpoint: ?[]u8 = null,
     owned_api_key: ?[]u8 = null,
+    owned_provider_id: ?[]u8 = null,
     owned_model: ?[]u8 = null,
+    owned_model_spec: ?[]u8 = null,
     owned_reasoning_effort: ?[]u8 = null,
     owned_shell: ?[]u8 = null,
+    owned_project_context: ?[]u8 = null,
+    owned_memory_index: ?[]u8 = null,
     owned_worktree_repo_root: []u8 = &.{},
     auto_created_worktree: bool = false,
+    model_from_ext: bool = true,
+    endpoint_from_ext: bool = true,
+    api_key_from_ext: bool = true,
+    explicit_endpoint_override: bool = false,
+    max_tokens_output_from_profile: bool = false,
+    context_window_from_profile: bool = true,
+    compaction_enabled_from_ext: bool = true,
+    reserve_tokens_from_ext: bool = true,
+    keep_recent_tokens_from_ext: bool = true,
     active_effort: ext_mod.EffortLevel = .xhigh,
+    effort_clamped_by_model: bool = false,
     active_max_output_tokens: u32 = ext_mod.default_max_output_tokens,
     active_supports_vision: bool = true,
     // Clipboard handles live for this client session. Never accept a user-supplied blob ID.
@@ -1197,10 +1244,17 @@ pub const Session = struct {
         if (self.last_rewound_prompt.len > 0) l0.free(self.last_rewound_prompt);
 
         if (self.owned_endpoint) |ep| l0.free(ep);
-        if (self.owned_api_key) |ak| l0.free(ak);
+        if (self.owned_api_key) |ak| {
+            @memset(ak, 0);
+            l0.free(ak);
+        }
+        if (self.owned_provider_id) |pid| l0.free(pid);
         if (self.owned_model) |md| l0.free(md);
+        if (self.owned_model_spec) |ms| l0.free(ms);
         if (self.owned_reasoning_effort) |re| l0.free(re);
         if (self.owned_shell) |sh| l0.free(sh);
+        if (self.owned_project_context) |pc| l0.free(pc);
+        if (self.owned_memory_index) |mi| l0.free(mi);
         if (self.owned_worktree_repo_root.len > 0) l0.free(self.owned_worktree_repo_root);
 
         var mr_it = self.last_models_refresh_ms.iterator();
@@ -1251,6 +1305,8 @@ pub const Session = struct {
             self.trace_l0_tools_summary_json = &.{};
         }
         self.allocs.destroyPinnedArena(self.turn_arena);
+        for (self.retired_l0_prompts.items) |old_prompt| l0.free(old_prompt);
+        self.retired_l0_prompts.deinit(l0);
         l0.free(self.l0_system_prompt);
         if (self.owned_reg) |r| {
             r.deinit();
@@ -1359,8 +1415,8 @@ pub const Session = struct {
         var nonce: [10]u8 = undefined;
         self.io.random(&nonce);
         const name = try alloc.print("paste-{s}.png", .{std.fmt.bytesToHex(nonce, .lower)});
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         self.clipboard[self.clipboard_count % self.clipboard.len] = .{ .name = name[0..30].*, .image = image };
         self.clipboard_count += 1;
         return name;
@@ -1373,7 +1429,45 @@ pub const Session = struct {
 
     /// 返回 immutable_shared 冻结系统提示词（用于 --dump-system-prompt 或测试审计）。
     pub fn dumpSystemPrompt(self: *const Session) []const u8 {
+        const ms = @constCast(self);
+        ms.config_mutex.lockUncancelable(ms.io);
+        defer ms.config_mutex.unlock(ms.io);
         return self.l0_system_prompt;
+    }
+
+    /// Returns true when the active model comes from `.builtin` provenance and is not confirmed in
+    /// the active provider's discovery catalog (`self` is `borrowed_in_cb`).
+    pub fn needsBuiltinModelDiscovery(self: *Session) bool {
+        self.lockConfig();
+        defer self.unlockConfig();
+        if (!self.model_from_ext) return false;
+        const is_builtin = if (self.ext.config.provenance.get("model")) |pr| pr.source == .builtin else true;
+        if (!is_builtin) return false;
+        const pid = self.ext.config.active_provider;
+        const p = self.ext.config.getProvider(pid) orelse return false;
+        if (!p.enabled) return false;
+        if (p.manual_model.len > 0 and
+            !self.ext.config.hasDiscoveredModelsForProvider(pid) and
+            std.mem.eql(u8, self.cfg.model, p.manual_model))
+        {
+            return false;
+        }
+        const target = self.targetRefreshEndpointAndKey(pid, p, null);
+        if (target.url.len == 0) return false;
+        const active_eff_ep = if (!self.endpoint_from_ext)
+            self.cfg.endpoint_url
+        else
+            self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), self.cfg.model);
+        if (active_eff_ep.len > 0 and !ext_mod.ConfigStore.endpointsEquivalent(active_eff_ep, target.url)) {
+            return false;
+        }
+        if (target.is_profile_endpoint) {
+            if (self.lookupModelProfile(self.activeModelSpec())) |prof| {
+                return !prof.profile_endpoint_verified;
+            }
+            return true;
+        }
+        return !self.ext.config.isWireIdDiscovered(pid, self.cfg.model);
     }
 
     /// Returns the workspace root bound to this `Session` (`immutable_shared` until `deinit`).
@@ -1399,8 +1493,8 @@ pub const Session = struct {
     }
 
     pub fn hasProviderEndpoint(self: *Session) bool {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return self.cfg.endpoint_url.len != 0;
     }
 
@@ -2164,8 +2258,8 @@ pub const Session = struct {
     pub fn pruneObservationsIfNeeded(self: *Session) !PruneResult {
         const l0 = self.allocs.l0;
         const cfg_snap = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             break :blk .{
                 .context_window = self.cfg.context_window,
                 .reserve_tokens = self.cfg.reserve_tokens,
@@ -2397,8 +2491,8 @@ pub const Session = struct {
         errdefer l0.free(clean_summary);
 
         const keep_recent = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             break :blk self.cfg.keep_recent_tokens;
         };
         const plan = computeCompactionSplit(self, keep_recent);
@@ -2630,12 +2724,15 @@ pub const Session = struct {
     }
 
     /// 供 `/context` 面板使用的上下文遥测快照（短锁读取配置/历史/队列，绝不阻塞在 state_op_mutex 上）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权）。
     pub fn getContextStats(self: *Session) ContextStats {
-        const l0_tokens = self.estimateL0Tokens();
         const cfg_snap = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             break :blk .{
+                .l0_tokens = self.estimateL0Tokens(),
+                .l0_breakdown = self.l0_breakdown,
+                .l0_prefix_sha256 = self.l0_prefix_sha256,
                 .context_window = self.cfg.context_window,
                 .reserve_tokens = self.cfg.reserve_tokens,
                 .keep_recent_tokens = self.cfg.keep_recent_tokens,
@@ -2668,6 +2765,7 @@ pub const Session = struct {
             };
         };
 
+        const l0_tokens = cfg_snap.l0_tokens;
         const total_tokens = l0_tokens + hist_snap.l1_tokens;
         const win: usize = @max(@as(usize, 1), @as(usize, cfg_snap.context_window));
         const util_raw = (total_tokens * 100) / win;
@@ -2684,12 +2782,12 @@ pub const Session = struct {
             .context_window = cfg_snap.context_window,
             .reserve_tokens = cfg_snap.reserve_tokens,
             .keep_recent_tokens = cfg_snap.keep_recent_tokens,
-            .l0_a_bytes = self.l0_breakdown.l0_a_bytes,
-            .l0_b_bytes = self.l0_breakdown.l0_b_bytes,
-            .l0_tools_json_bytes = self.l0_breakdown.tools_json_bytes,
-            .l0_total_bytes = self.l0_breakdown.total_bytes,
+            .l0_a_bytes = cfg_snap.l0_breakdown.l0_a_bytes,
+            .l0_b_bytes = cfg_snap.l0_breakdown.l0_b_bytes,
+            .l0_tools_json_bytes = cfg_snap.l0_breakdown.tools_json_bytes,
+            .l0_total_bytes = cfg_snap.l0_breakdown.total_bytes,
             .l0_est_tokens = l0_tokens,
-            .l0_prefix_sha256 = self.l0_prefix_sha256,
+            .l0_prefix_sha256 = cfg_snap.l0_prefix_sha256,
             .l1_bytes = hist_snap.l1_bytes,
             .l1_est_tokens = hist_snap.l1_tokens,
             .l1_segments = hist_snap.l1_segments,
@@ -2716,8 +2814,8 @@ pub const Session = struct {
         errdefer w.deinit();
 
         {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             try w.writer.print("{{\"version\":\"{s}\",\"provider\":", .{self.ext.config.zbitVersion()});
             try std.json.Stringify.encodeJsonString(self.ext.config.active_provider, .{}, &w.writer);
             try w.writer.writeAll(",\"model\":");
@@ -2753,37 +2851,44 @@ pub const Session = struct {
     }
 
     pub fn getConfigRedactedValueAlloc(self: *Session, alloc: std.mem.Allocator, key: []const u8) !?[]u8 {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return self.ext.config.getAlloc(alloc, key);
     }
 
     pub fn explainConfigAlloc(self: *Session, alloc: std.mem.Allocator, key: []const u8) !?ext_mod.ConfigExplain {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return self.ext.config.explainAlloc(alloc, key);
     }
 
     pub fn getActiveProviderAlloc(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return alloc.dupe(u8, self.ext.config.active_provider);
+    }
+
+    fn activeProviderBaseUrlLocked(self: *const Session) []const u8 {
+        return if (!self.endpoint_from_ext) self.cfg.endpoint_url else self.ext.config.endpoint;
     }
 
     /// 返回当前 Provider 与活动模型能力配置 JSON（owned_transfer，API key 永远脱敏）。
     pub fn getProviderJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
 
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         const active_prov = self.ext.config.active_provider;
         const active_auth = if (self.ext.config.activeProviderConfig()) |pc| pc.auth else "api_key";
+        const base_url = self.activeProviderBaseUrlLocked();
         try w.writer.writeAll("{\"id\":");
         try std.json.Stringify.encodeJsonString(active_prov, .{}, &w.writer);
         try w.writer.writeAll(",\"auth\":");
         try std.json.Stringify.encodeJsonString(active_auth, .{}, &w.writer);
         try w.writer.writeAll(",\"base_url\":");
+        try std.json.Stringify.encodeJsonString(base_url, .{}, &w.writer);
+        try w.writer.writeAll(",\"effective_endpoint\":");
         try std.json.Stringify.encodeJsonString(self.cfg.endpoint_url, .{}, &w.writer);
         const has_key = self.cfg.api_key.len > 0;
         const from_env = if (self.ext.config.provenance.get("llm.api_key")) |prov| prov.source == .env else false;
@@ -2793,6 +2898,8 @@ pub const Session = struct {
         try std.json.Stringify.encodeJsonString(masked, .{}, &w.writer);
         try w.writer.writeAll(",\"model\":");
         try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
+        try w.writer.writeAll(",\"model_spec\":");
+        try std.json.Stringify.encodeJsonString(self.activeModelSpec(), .{}, &w.writer);
         try w.writer.print(
             ",\"effort\":\"{s}\",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"providers\":[",
             .{
@@ -2810,8 +2917,8 @@ pub const Session = struct {
 
     /// 返回所有已配置 Provider 列表 JSON（owned_transfer，API key 永远脱敏）。
     pub fn listProvidersJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
 
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
@@ -2828,8 +2935,8 @@ pub const Session = struct {
         if (key) |secret| return secret;
         const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
         const active = std.mem.eql(u8, pid, self.ext.config.active_provider);
-        const endpoint = if (active) self.cfg.endpoint_url else p.base_url;
-        if (!std.mem.eql(u8, url, endpoint) and endpoint.len != 0) return error.InvalidConfigValue;
+        const endpoint = if (active) self.activeProviderBaseUrlLocked() else p.base_url;
+        if (endpoint.len != 0 and !ext_mod.ConfigStore.endpointsEquivalent(url, endpoint)) return error.InvalidConfigValue;
         return if (active) self.cfg.api_key else p.api_key;
     }
 
@@ -2842,8 +2949,8 @@ pub const Session = struct {
         }
         var binding: [32]u8 = undefined;
         const secret = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             const pid = id orelse self.ext.config.active_provider;
             const value = try self.providerSecretLocked(pid, url, key);
             binding = ProviderProbe.fingerprint(pid, url, value, key == null);
@@ -2861,8 +2968,8 @@ pub const Session = struct {
         const ids = try alloc.alloc([]const u8, models.len);
         defer alloc.free(ids);
         for (models, ids) |m, *out| out.* = m.id;
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         self.probe_id +%= 1;
         const json = try std.json.Stringify.valueAlloc(alloc, .{ .probe_id = self.probe_id, .models = ids }, .{});
         if (self.provider_probe) |old| old.deinit(l0);
@@ -2873,8 +2980,8 @@ pub const Session = struct {
     /// url/key/model borrowed_in_cb. The session copies the confirmed values.
     pub fn connectProvider(self: *Session, probe_id: u64, id: ?[]const u8, url: []const u8, key: ?[]const u8, model: []const u8) !usize {
         const l0 = self.allocs.l0;
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         const probe = self.provider_probe orelse return error.ExpiredProbe;
         const target = id orelse self.ext.config.active_provider;
         const binding = ProviderProbe.fingerprint(target, url, try self.providerSecretLocked(target, url, key), key == null);
@@ -2885,6 +2992,7 @@ pub const Session = struct {
                 if (std.mem.eql(u8, m.id, model)) break;
             } else return error.ModelNotFound;
         }
+        try self.ext.config.preflightGlobalSave(self.io, true);
         const update_key = if (key) |k| (if (k.len == 0) "none" else k) else null;
         try self.upsertProviderLocked(id, url, update_key, false);
         const pid = id orelse self.ext.config.active_provider;
@@ -2893,22 +3001,54 @@ pub const Session = struct {
         for (probe.models) |m| {
             try self.ext.config.upsertDiscoveredModelForProvider(pid, m.id, m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning);
         }
+        self.ext.config.markConfiguredProfilesDiscoveredForProvider(pid);
         // The first named provider can replace the builtin active slot on upsert.
         if (std.mem.eql(u8, pid, self.ext.config.active_provider)) {
-            try self.selectModelForProviderLocked(pid, model, null, true);
-        } else {
-            try self.ext.config.saveGlobalConfig(self.io);
+            const wire_spec = try self.ext.config.wireSelectionSpecAlloc(l0, pid, model);
+            defer l0.free(wire_spec);
+            try self.selectResolvedModelForProviderLocked(pid, wire_spec, null, false);
         }
+        try self.ext.config.saveGlobalConfig(self.io);
         const count = probe.models.len;
         probe.deinit(l0);
         self.provider_probe = null;
         return count;
     }
 
+    /// Upsert a provider and optionally set it active as the default provider atomically under config
+    /// lock, persisting credentials when requested (`self`, `provider_id_opt`, `base_url`, `api_key`
+    /// are `borrowed_in_cb`).
+    pub fn upsertAndMaybeSelectProvider(
+        self: *Session,
+        provider_id_opt: ?[]const u8,
+        base_url: []const u8,
+        api_key: ?[]const u8,
+        set_default: bool,
+        persist: bool,
+    ) !void {
+        self.lockConfig();
+        defer self.unlockConfig();
+        if (persist) {
+            try self.ext.config.preflightGlobalSave(self.io, true);
+        }
+        try self.upsertProviderLocked(provider_id_opt, base_url, api_key, if (set_default) false else persist);
+        if (set_default) {
+            const raw_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else self.ext.config.active_provider;
+            const target_id = if (raw_id.len > 0) raw_id else self.ext.config.active_provider;
+            if (target_id.len > 0) {
+                const target_dup = try self.allocs.l0.dupe(u8, target_id);
+                defer self.allocs.l0.free(target_dup);
+                try self.selectProviderImplLocked(target_dup, persist, true);
+            } else if (persist) {
+                try self.ext.config.saveGlobalConfig(self.io);
+            }
+        }
+    }
+
     /// 新增或更新指定 Provider（默认作用于当前活动 Provider），并可选持久化至全局配置。
     pub fn upsertProvider(self: *Session, provider_id_opt: ?[]const u8, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return self.upsertProviderLocked(provider_id_opt, base_url, api_key, persist);
     }
 
@@ -2918,6 +3058,9 @@ pub const Session = struct {
         const target_id = if (raw_id.len > 0) raw_id else self.ext.config.active_provider;
         const trimmed_url = std.mem.trim(u8, base_url, " \t\r\n");
         if (trimmed_url.len == 0) return error.InvalidConfigValue;
+        if (persist) {
+            try self.ext.config.preflightGlobalSave(self.io, true);
+        }
 
         const norm_key: ?[]const u8 = if (api_key) |raw_key| blk: {
             const trimmed_key = std.mem.trim(u8, raw_key, " \t\r\n");
@@ -2943,12 +3086,14 @@ pub const Session = struct {
         const retain_env = norm_key == null and std.mem.eql(u8, id_copy, self.ext.config.active_provider) and
             if (self.ext.config.provenance.get("llm.api_key")) |pr| pr.source == .env else false;
         // An environment override must not move an underlying stored key to a new URL.
-        const stored_key = if (retain_env and !std.mem.eql(u8, trimmed_url, self.cfg.endpoint_url)) "" else norm_key;
+        const stored_key = if (retain_env and !ext_mod.ConfigStore.endpointsEquivalent(trimmed_url, self.activeProviderBaseUrlLocked())) "" else norm_key;
         try self.ext.config.upsertProvider(id_copy, trimmed_url, stored_key, null, .cli);
         invalidateModelRefreshCacheLocked(self, id_copy);
         if (std.mem.eql(u8, id_copy, self.ext.config.active_provider)) {
             try self.ext.config.setKey("provider.base_url", trimmed_url, .cli);
-            const ep_dup = try l0.dupe(u8, trimmed_url);
+            self.endpoint_from_ext = true;
+            self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+            const ep_dup = try l0.dupe(u8, self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), self.cfg.model));
             if (self.owned_endpoint) |old| l0.free(old);
             self.owned_endpoint = ep_dup;
             self.cfg.endpoint_url = ep_dup;
@@ -2956,13 +3101,24 @@ pub const Session = struct {
             if (norm_key) |nk| {
                 try self.ext.config.setKey("provider.api_key", nk, .cli);
                 const key_dup = try l0.dupe(u8, nk);
-                if (self.owned_api_key) |old| l0.free(old);
+                if (self.owned_api_key) |old| {
+                    @memset(old, 0);
+                    l0.free(old);
+                }
                 self.owned_api_key = key_dup;
                 self.cfg.api_key = key_dup;
-            } else if (self.owned_api_key) |retained| {
-                try self.ext.config.setKey("provider.api_key", retained, .cli);
-                if (retain_env) self.ext.config.provenance.getPtr("llm.api_key").?.source = .env;
+            } else if (retain_env and self.owned_api_key != null and self.owned_api_key.?.len > 0) {
+                try self.ext.config.setKey("provider.api_key", self.owned_api_key.?, .cli);
+                self.ext.config.provenance.getPtr("llm.api_key").?.source = .env;
+            } else if (self.owned_api_key) |old| {
+                const key_dup = try l0.dupe(u8, self.ext.config.api_key);
+                @memset(old, 0);
+                l0.free(old);
+                self.owned_api_key = key_dup;
+                self.cfg.api_key = key_dup;
             }
+            if (norm_key != null) self.api_key_from_ext = true;
+            self.syncCapabilitiesFromProfile(self.context_window_from_profile);
         }
 
         if (persist) {
@@ -2977,38 +3133,95 @@ pub const Session = struct {
 
     /// 切换活动 Provider，并原子同步 endpoint、api_key 与当前模型能力上限。
     pub fn selectProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return self.selectProviderLocked(provider_id, persist);
     }
 
     fn selectProviderLocked(self: *Session, provider_id: []const u8, persist: bool) !void {
+        return self.selectProviderImplLocked(provider_id, persist, false);
+    }
+
+    fn selectProviderImplLocked(self: *Session, provider_id: []const u8, persist: bool, save_credentials: bool) !void {
         const l0 = self.allocs.l0;
         const p = self.ext.config.getProvider(std.mem.trim(u8, provider_id, " \t\r\n")) orelse return error.ProviderNotFound;
+        var snap_opt: ?SelectionRollbackSnapshot = if (persist) try SelectionRollbackSnapshot.capture(self) else null;
+        errdefer if (snap_opt) |*sp| sp.restoreAndDeinit(self);
+        const had_override = self.ext.config.explicit_endpoint_override;
+        var models_snap_opt: ?std.StringHashMapUnmanaged(ext_mod.ModelProfile) = if (persist and had_override)
+            try self.ext.config.cloneModelsSnapshot()
+        else
+            null;
+        errdefer if (models_snap_opt) |*ms| self.ext.config.restoreModelsSnapshot(ms);
+        const prev_pid: []u8 = if (had_override) try l0.dupe(u8, self.ext.config.active_provider) else &.{};
+        defer if (prev_pid.len > 0) l0.free(prev_pid);
         try self.ext.config.selectProvider(p.id, .cli);
-        // Ensure endpoint & api_key reflect the newly selected provider immediately
-        const ep_dup = try l0.dupe(u8, p.base_url);
-        errdefer l0.free(ep_dup);
-        const key_dup = try l0.dupe(u8, p.api_key);
+        // Ensure endpoint, api_key & active model alias resolution reflect the newly selected provider immediately
+        const next_wire: []const u8 = if (self.model_from_ext)
+            self.ext.config.resolveConfiguredFirstWireModelOrSpec(self.ext.config.active_provider, self.activeModelSpec())
+        else
+            self.cfg.model;
+        var ep_dup: ?[]u8 = try l0.dupe(u8, self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), next_wire));
+        errdefer if (ep_dup) |e| l0.free(e);
+        var key_dup: ?[]u8 = try l0.dupe(u8, p.api_key);
+        errdefer if (key_dup) |k| l0.free(k);
+        var model_dup: ?[]u8 = if (self.model_from_ext) try l0.dupe(u8, next_wire) else null;
+        errdefer if (model_dup) |m| l0.free(m);
 
         if (self.owned_endpoint) |old| l0.free(old);
-        self.owned_endpoint = ep_dup;
-        self.cfg.endpoint_url = ep_dup;
+        self.owned_endpoint = ep_dup.?;
+        self.cfg.endpoint_url = ep_dup.?;
+        self.endpoint_from_ext = true;
+        self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+        ep_dup = null;
 
-        if (self.owned_api_key) |old| l0.free(old);
-        self.owned_api_key = key_dup;
-        self.cfg.api_key = key_dup;
+        if (self.owned_api_key) |old| {
+            @memset(old, 0);
+            l0.free(old);
+        }
+        self.owned_api_key = key_dup.?;
+        self.cfg.api_key = key_dup.?;
+        self.api_key_from_ext = true;
+        key_dup = null;
 
+        if (model_dup) |md| {
+            if (self.owned_model) |old| l0.free(old);
+            self.owned_model = md;
+            self.cfg.model = md;
+            model_dup = null;
+        }
+
+        self.context_window_from_profile = true;
+        if (self.owned_provider_id) |old_p| {
+            l0.free(old_p);
+            self.owned_provider_id = null;
+        }
         self.syncCapabilitiesFromProfile(true);
         if (persist) {
-            try self.ext.config.saveGlobalConfig(self.io);
+            if (save_credentials) {
+                try self.ext.config.saveGlobalConfig(self.io);
+            } else {
+                try self.ext.config.saveSelection(self.io);
+            }
+        }
+        if (had_override) {
+            invalidateModelRefreshCacheLocked(self, prev_pid);
+            invalidateModelRefreshCacheLocked(self, p.id);
+        }
+        if (models_snap_opt) |*ms| {
+            self.ext.config.freeModelsSnapshot(ms);
+            models_snap_opt = null;
+        }
+        if (snap_opt) |*sp| {
+            sp.deinit();
+            snap_opt = null;
         }
     }
 
     /// id/name borrowed_in_cb. Management never chooses a different active provider.
     pub fn manageProvider(self: *Session, id: []const u8, enabled: ?bool, name: ?[]const u8, remove: bool) !void {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         const cfg = &self.ext.config;
         if ((remove or enabled == false) and std.mem.eql(u8, id, cfg.active_provider)) return error.ProviderInUse;
         if (remove) {
@@ -3035,27 +3248,59 @@ pub const Session = struct {
         invalidateModelRefreshCacheLocked(self, id);
     }
 
-    /// 移除指定 Provider，并同步回退后的活动 Provider 与配置。
+    /// 移除指定 Provider，并仅在移除当前活动 Provider 时同步回退后的活动 Provider 与配置。
+    /// `self` 与 `provider_id` 为 `borrowed_in_cb`（调用期间借用，不转移所有权）。
     pub fn removeProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
 
+        const trimmed_id = std.mem.trim(u8, provider_id, " \t\r\n");
+        const removed_was_active = std.mem.eql(u8, trimmed_id, self.ext.config.active_provider);
         try self.ext.config.removeProvider(provider_id);
-        invalidateModelRefreshCacheLocked(self, std.mem.trim(u8, provider_id, " \t\r\n"));
-        const ep_dup = try l0.dupe(u8, self.ext.config.effectiveEndpoint());
-        errdefer l0.free(ep_dup);
-        const key_dup = try l0.dupe(u8, self.ext.config.api_key);
+        invalidateModelRefreshCacheLocked(self, trimmed_id);
+        if (removed_was_active) {
+            const next_wire: []const u8 = if (self.model_from_ext)
+                self.ext.config.resolveConfiguredFirstWireModelOrSpec(self.ext.config.active_provider, self.activeModelSpec())
+            else
+                self.cfg.model;
+            var ep_dup: ?[]u8 = try l0.dupe(u8, self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), next_wire));
+            errdefer if (ep_dup) |e| l0.free(e);
+            var key_dup: ?[]u8 = try l0.dupe(u8, self.ext.config.api_key);
+            errdefer if (key_dup) |k| l0.free(k);
+            var model_dup: ?[]u8 = if (self.model_from_ext) try l0.dupe(u8, next_wire) else null;
+            errdefer if (model_dup) |m| l0.free(m);
 
-        if (self.owned_endpoint) |old| l0.free(old);
-        self.owned_endpoint = ep_dup;
-        self.cfg.endpoint_url = ep_dup;
+            if (self.owned_endpoint) |old| l0.free(old);
+            self.owned_endpoint = ep_dup.?;
+            self.cfg.endpoint_url = ep_dup.?;
+            self.endpoint_from_ext = true;
+            self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+            ep_dup = null;
 
-        if (self.owned_api_key) |old| l0.free(old);
-        self.owned_api_key = key_dup;
-        self.cfg.api_key = key_dup;
+            if (self.owned_api_key) |old| {
+                @memset(old, 0);
+                l0.free(old);
+            }
+            self.owned_api_key = key_dup.?;
+            self.cfg.api_key = key_dup.?;
+            self.api_key_from_ext = true;
+            key_dup = null;
 
-        self.syncCapabilitiesFromProfile(true);
+            if (model_dup) |md| {
+                if (self.owned_model) |old| l0.free(old);
+                self.owned_model = md;
+                self.cfg.model = md;
+                model_dup = null;
+            }
+
+            self.context_window_from_profile = true;
+            if (self.owned_provider_id) |old_p| {
+                l0.free(old_p);
+                self.owned_provider_id = null;
+            }
+            self.syncCapabilitiesFromProfile(true);
+        }
         if (persist) {
             try self.ext.config.saveGlobalConfig(self.io);
         }
@@ -3081,8 +3326,8 @@ pub const Session = struct {
             const pid = std.mem.trim(u8, raw_pid, " \t\r\n");
             if (pid.len > 0 and !std.mem.eql(u8, pid, "all")) {
                 const owned_pid = blk: {
-                    self.config_mutex.lockUncancelable(self.io);
-                    defer self.config_mutex.unlock(self.io);
+                    self.lockConfig();
+                    defer self.unlockConfig();
                     const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
                     break :blk try l0.dupe(u8, p.id);
                 };
@@ -3092,8 +3337,8 @@ pub const Session = struct {
         }
 
         const owned_pids = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             const raw_ids = try self.ext.config.listProviderIdsAlloc(l0);
             defer l0.free(raw_ids);
             var out: std.ArrayList([]u8) = .empty;
@@ -3130,8 +3375,8 @@ pub const Session = struct {
                 all_from_cache = false;
                 if (first_err == null) first_err = err;
                 const is_act = blk: {
-                    self.config_mutex.lockUncancelable(self.io);
-                    defer self.config_mutex.unlock(self.io);
+                    self.lockConfig();
+                    defer self.unlockConfig();
                     break :blk std.mem.eql(u8, pid, self.ext.config.active_provider);
                 };
                 if (is_act) active_err = err;
@@ -3145,17 +3390,440 @@ pub const Session = struct {
         return .{ .discovered_count = total, .from_cache = all_from_cache };
     }
 
+    fn resolveTargetProviderAndModel(
+        cfg: *const ext_mod.ConfigStore,
+        provider_id_opt: ?[]const u8,
+        trimmed_model: []const u8,
+    ) struct { provider: []const u8, model: []const u8 } {
+        const target_prov_raw: []const u8 = if (provider_id_opt) |p| blk: {
+            const tp = std.mem.trim(u8, p, " \t\r\n");
+            if (tp.len > 0) break :blk tp;
+            break :blk "";
+        } else "";
+
+        const resolved_pair = cfg.resolveProviderModel(trimmed_model);
+        const eff_prov = if (target_prov_raw.len > 0) target_prov_raw else resolved_pair.provider;
+        const eff_model = if (target_prov_raw.len > 0) blk: {
+            if (resolved_pair.provider_explicit and std.mem.eql(u8, resolved_pair.provider, target_prov_raw) and !hasExactKnownModelForProvider(cfg, target_prov_raw, trimmed_model)) {
+                break :blk resolved_pair.model;
+            }
+            break :blk trimmed_model;
+        } else resolved_pair.model;
+        return .{ .provider = eff_prov, .model = eff_model };
+    }
+
+    fn verificationProfileForCandidate(
+        cfg: *const ext_mod.ConfigStore,
+        pid: []const u8,
+        p: ext_mod.ProviderConfig,
+        cand: []const u8,
+    ) ?ext_mod.ModelProfile {
+        if (ext_mod.ConfigStore.stripDiscoveredWirePrefix(cand) != null) return null;
+        const prof = cfg.getModelProfileForProviderExact(pid, cand) orelse return null;
+        if (p.manual_model.len > 0 and std.mem.eql(u8, p.manual_model, cand) and !prof.configured and
+            (!std.mem.eql(u8, prof.api_model_id, cand) or !cfg.profileUsesBaseProviderEndpoint(pid, prof)))
+        {
+            return null;
+        }
+        return prof;
+    }
+
+    fn targetRefreshEndpointAndKey(
+        self: *const Session,
+        pid: []const u8,
+        p: ext_mod.ProviderConfig,
+        sel_id_opt: ?[]const u8,
+    ) struct { url: []const u8, key: []const u8, is_profile_endpoint: bool } {
+        const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
+        const key_src = if (is_active) self.cfg.api_key else p.api_key;
+        const prov_url = if (is_active)
+            (if (!self.endpoint_from_ext) self.cfg.endpoint_url else self.ext.config.endpoint)
+        else
+            p.base_url;
+        if (sel_id_opt) |sel_id| {
+            if (!is_active or self.endpoint_from_ext) {
+                const allow_profile_ep = !is_active or !self.ext.config.explicit_endpoint_override;
+                if (allow_profile_ep) {
+                    if (verificationProfileForCandidate(&self.ext.config, pid, p, sel_id)) |prof| {
+                        if (prof.endpoint) |ep| {
+                            if (ep.len > 0) {
+                                return .{
+                                    .url = ep,
+                                    .key = key_src,
+                                    .is_profile_endpoint = prov_url.len == 0 or !ext_mod.ConfigStore.endpointsEquivalent(ep, prov_url),
+                                };
+                            }
+                        }
+                    }
+                }
+                return .{ .url = prov_url, .key = key_src, .is_profile_endpoint = false };
+            }
+            return .{ .url = self.cfg.endpoint_url, .key = key_src, .is_profile_endpoint = false };
+        }
+        if (is_active and prov_url.len == 0) {
+            const act_ep = self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), self.cfg.model);
+            if (act_ep.len > 0) {
+                return .{
+                    .url = act_ep,
+                    .key = key_src,
+                    .is_profile_endpoint = true,
+                };
+            }
+        }
+        return .{
+            .url = prov_url,
+            .key = key_src,
+            .is_profile_endpoint = false,
+        };
+    }
+
+    const ProvenanceSnapshot = struct {
+        key: []const u8,
+        prov: ?ext_mod.FieldProvenance,
+    };
+
+    const SelectionRollbackSnapshot = struct {
+        l0: std.mem.Allocator,
+        cfg_l0: std.mem.Allocator,
+        sess_model: []u8,
+        sess_spec: ?[]u8,
+        sess_prov: ?[]u8,
+        sess_model_from_ext: bool,
+        sess_ep: []u8,
+        sess_ep_from_ext: bool,
+        sess_explicit_ep_override: bool,
+        sess_key: []u8,
+        sess_key_from_ext: bool,
+        sess_reason_eff: ?[]u8,
+        ext_provider: []u8,
+        ext_model: []u8,
+        ext_ep: []u8,
+        ext_explicit_ep_override: bool,
+        ext_key: []u8,
+        ext_effort: ext_mod.EffortLevel,
+        provs: [5]ProvenanceSnapshot,
+        ctx_win: u32,
+        ctx_from_profile: bool,
+        max_out: u32,
+        cfg_max_out: u32,
+        vis: bool,
+        reason: bool,
+        active_effort: ext_mod.EffortLevel,
+        effort_clamped: bool,
+
+        fn capture(self: *const Session) !SelectionRollbackSnapshot {
+            const l0 = self.allocs.l0;
+            const cfg_l0 = self.ext.config.l0;
+            const s_model = try l0.dupe(u8, self.cfg.model);
+            errdefer l0.free(s_model);
+            const s_spec: ?[]u8 = if (self.owned_model_spec) |ms| try l0.dupe(u8, ms) else null;
+            errdefer if (s_spec) |sp| l0.free(sp);
+            const s_prov: ?[]u8 = if (self.owned_provider_id) |pid| try l0.dupe(u8, pid) else null;
+            errdefer if (s_prov) |sp| l0.free(sp);
+            const s_ep = try l0.dupe(u8, self.cfg.endpoint_url);
+            errdefer l0.free(s_ep);
+            const s_key = try l0.dupe(u8, self.cfg.api_key);
+            errdefer l0.free(s_key);
+            const s_reff: ?[]u8 = if (self.cfg.reasoning_effort) |re| try l0.dupe(u8, re) else null;
+            errdefer if (s_reff) |re| l0.free(re);
+
+            const e_prov = try cfg_l0.dupe(u8, self.ext.config.active_provider);
+            errdefer cfg_l0.free(e_prov);
+            const e_mod = try cfg_l0.dupe(u8, self.ext.config.model);
+            errdefer cfg_l0.free(e_mod);
+            const e_ep = try cfg_l0.dupe(u8, self.ext.config.endpoint);
+            errdefer cfg_l0.free(e_ep);
+            const e_key = try cfg_l0.dupe(u8, self.ext.config.api_key);
+            errdefer cfg_l0.free(e_key);
+
+            return .{
+                .l0 = l0,
+                .cfg_l0 = cfg_l0,
+                .sess_model = s_model,
+                .sess_spec = s_spec,
+                .sess_prov = s_prov,
+                .sess_model_from_ext = self.model_from_ext,
+                .sess_ep = s_ep,
+                .sess_ep_from_ext = self.endpoint_from_ext,
+                .sess_explicit_ep_override = self.explicit_endpoint_override,
+                .sess_key = s_key,
+                .sess_key_from_ext = self.api_key_from_ext,
+                .sess_reason_eff = s_reff,
+                .ext_provider = e_prov,
+                .ext_model = e_mod,
+                .ext_ep = e_ep,
+                .ext_explicit_ep_override = self.ext.config.explicit_endpoint_override,
+                .ext_key = e_key,
+                .ext_effort = self.ext.config.effort,
+                .provs = .{
+                    .{ .key = "provider", .prov = self.ext.config.provenance.get("provider") },
+                    .{ .key = "model", .prov = self.ext.config.provenance.get("model") },
+                    .{ .key = "llm.endpoint", .prov = self.ext.config.provenance.get("llm.endpoint") },
+                    .{ .key = "llm.api_key", .prov = self.ext.config.provenance.get("llm.api_key") },
+                    .{ .key = "effort", .prov = self.ext.config.provenance.get("effort") },
+                },
+                .ctx_win = self.cfg.context_window,
+                .ctx_from_profile = self.context_window_from_profile,
+                .max_out = self.active_max_output_tokens,
+                .cfg_max_out = self.cfg.max_tokens_output,
+                .vis = self.active_supports_vision,
+                .reason = self.active_supports_reasoning,
+                .active_effort = self.active_effort,
+                .effort_clamped = self.effort_clamped_by_model,
+            };
+        }
+
+        fn restoreAndDeinit(snap: *SelectionRollbackSnapshot, self: *Session) void {
+            const l0 = snap.l0;
+            const cfg_l0 = snap.cfg_l0;
+            const cfg = &self.ext.config;
+
+            if (self.owned_model) |old| l0.free(old);
+            self.owned_model = snap.sess_model;
+            self.cfg.model = snap.sess_model;
+            snap.sess_model = &.{};
+
+            if (self.owned_model_spec) |old| l0.free(old);
+            self.owned_model_spec = snap.sess_spec;
+            snap.sess_spec = null;
+            if (self.owned_provider_id) |old| l0.free(old);
+            self.owned_provider_id = snap.sess_prov;
+            snap.sess_prov = null;
+            self.model_from_ext = snap.sess_model_from_ext;
+
+            if (self.owned_endpoint) |old| l0.free(old);
+            self.owned_endpoint = snap.sess_ep;
+            self.cfg.endpoint_url = snap.sess_ep;
+            snap.sess_ep = &.{};
+            self.endpoint_from_ext = snap.sess_ep_from_ext;
+            self.explicit_endpoint_override = snap.sess_explicit_ep_override;
+
+            if (self.owned_api_key) |old| {
+                @memset(old, 0);
+                l0.free(old);
+            }
+            self.owned_api_key = snap.sess_key;
+            self.cfg.api_key = snap.sess_key;
+            self.api_key_from_ext = snap.sess_key_from_ext;
+            snap.sess_key = &.{};
+
+            if (self.owned_reasoning_effort) |old| l0.free(old);
+            self.owned_reasoning_effort = snap.sess_reason_eff;
+            self.cfg.reasoning_effort = snap.sess_reason_eff;
+            snap.sess_reason_eff = null;
+
+            if (cfg.active_provider.len > 0) cfg_l0.free(cfg.active_provider);
+            cfg.active_provider = snap.ext_provider;
+            snap.ext_provider = &.{};
+
+            if (cfg.model.len > 0) cfg_l0.free(cfg.model);
+            cfg.model = snap.ext_model;
+            snap.ext_model = &.{};
+
+            if (cfg.endpoint.len > 0) cfg_l0.free(cfg.endpoint);
+            cfg.endpoint = snap.ext_ep;
+            snap.ext_ep = &.{};
+            cfg.explicit_endpoint_override = snap.ext_explicit_ep_override;
+
+            cfg_l0.free(cfg.api_key);
+            cfg.api_key = snap.ext_key;
+            snap.ext_key = &.{};
+
+            cfg.effort = snap.ext_effort;
+            for (snap.provs) |item| {
+                if (item.prov) |pv| {
+                    if (cfg.provenance.getPtr(item.key)) |ptr| ptr.* = pv;
+                } else if (cfg.provenance.fetchRemove(item.key)) |removed| {
+                    cfg_l0.free(removed.key);
+                }
+            }
+
+            self.cfg.context_window = snap.ctx_win;
+            self.context_window_from_profile = snap.ctx_from_profile;
+            self.active_max_output_tokens = snap.max_out;
+            self.cfg.max_tokens_output = snap.cfg_max_out;
+            self.active_supports_vision = snap.vis;
+            self.active_supports_reasoning = snap.reason;
+            self.active_effort = snap.active_effort;
+            self.effort_clamped_by_model = snap.effort_clamped;
+        }
+
+        fn deinit(snap: *SelectionRollbackSnapshot) void {
+            if (snap.sess_model.len > 0) snap.l0.free(snap.sess_model);
+            if (snap.sess_spec) |sp| snap.l0.free(sp);
+            if (snap.sess_prov) |sp| snap.l0.free(sp);
+            if (snap.sess_ep.len > 0) snap.l0.free(snap.sess_ep);
+            if (snap.sess_key.len > 0) snap.l0.free(snap.sess_key);
+            if (snap.sess_reason_eff) |re| snap.l0.free(re);
+            if (snap.ext_provider.len > 0) snap.cfg_l0.free(snap.ext_provider);
+            if (snap.ext_model.len > 0) snap.cfg_l0.free(snap.ext_model);
+            if (snap.ext_ep.len > 0) snap.cfg_l0.free(snap.ext_ep);
+            if (snap.ext_key.len > 0) snap.cfg_l0.free(snap.ext_key);
+        }
+    };
+
+    const VerifiedCandidateMatch = struct {
+        spec_owned: []u8,
+        disc: ?llm.DiscoveredModel,
+    };
+
+    fn matchVerifiedCandidate(
+        cfg: *const ext_mod.ConfigStore,
+        l0: std.mem.Allocator,
+        pid: []const u8,
+        p: ext_mod.ProviderConfig,
+        models: []const llm.DiscoveredModel,
+        cand: []const u8,
+    ) !?VerifiedCandidateMatch {
+        if (ext_mod.ConfigStore.stripDiscoveredWirePrefix(cand)) |wire_only| {
+            for (models) |m| {
+                if (std.mem.eql(u8, m.id, wire_only)) {
+                    return .{ .spec_owned = try cfg.wireSelectionSpecAlloc(l0, pid, wire_only), .disc = m };
+                }
+            }
+            if (models.len == 0 and p.manual_model.len > 0 and std.mem.eql(u8, p.manual_model, wire_only)) {
+                return .{ .spec_owned = try cfg.wireSelectionSpecAlloc(l0, pid, p.manual_model), .disc = null };
+            }
+            return null;
+        }
+        if (verificationProfileForCandidate(cfg, pid, p, cand)) |pre_prof| {
+            for (models) |m| {
+                if (std.mem.eql(u8, m.id, pre_prof.api_model_id)) {
+                    return .{ .spec_owned = try l0.dupe(u8, pre_prof.alias), .disc = m };
+                }
+            }
+            if (models.len == 0 and p.manual_model.len > 0 and
+                std.mem.eql(u8, pre_prof.api_model_id, p.manual_model) and
+                cfg.profileUsesBaseProviderEndpoint(pid, pre_prof))
+            {
+                return .{ .spec_owned = try l0.dupe(u8, pre_prof.alias), .disc = null };
+            }
+            return null;
+        }
+        for (models) |m| {
+            if (std.mem.eql(u8, m.id, cand)) {
+                return .{ .spec_owned = try cfg.wireSelectionSpecAlloc(l0, pid, cand), .disc = m };
+            }
+        }
+        if (models.len == 0 and p.manual_model.len > 0 and std.mem.eql(u8, p.manual_model, cand)) {
+            return .{ .spec_owned = try cfg.wireSelectionSpecAlloc(l0, pid, p.manual_model), .disc = null };
+        }
+        return null;
+    }
+
+    fn hasExactKnownModelForProvider(cfg: *const ext_mod.ConfigStore, pid: []const u8, mid: []const u8) bool {
+        if (cfg.getModelProfileForProviderExact(pid, mid) != null) return true;
+        if (cfg.getProvider(pid)) |p| {
+            if (p.manual_model.len > 0) {
+                if (std.mem.eql(u8, p.manual_model, mid)) return true;
+                if (ext_mod.ConfigStore.stripDiscoveredWirePrefix(mid)) |wire_only| {
+                    if (std.mem.eql(u8, p.manual_model, wire_only)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// provider/model borrowed_in_cb. Only update a pair after verifying its own endpoint.
     pub fn selectVerifiedModel(self: *Session, provider: ?[]const u8, model: []const u8, effort: ?ext_mod.EffortLevel, persist: bool) !void {
         const l0 = self.allocs.l0;
-        const pid = if (provider) |id| try l0.dupe(u8, id) else try self.getActiveProviderAlloc(l0);
-        defer l0.free(pid);
+        const trimmed = std.mem.trim(u8, model, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidConfigValue;
+        const resolved = blk: {
+            self.lockConfig();
+            defer self.unlockConfig();
+            const explicit_prov = if (provider) |p| std.mem.trim(u8, p, " \t\r\n") else "";
+            var raw_pid: []const u8 = explicit_prov;
+            var raw_mid: []const u8 = trimmed;
+            var raw_alt: ?[]const u8 = null;
+            if (explicit_prov.len > 0) {
+                if (trimmed.len > explicit_prov.len + 1 and
+                    std.mem.startsWith(u8, trimmed, explicit_prov) and
+                    trimmed[explicit_prov.len] == '/' and
+                    !hasExactKnownModelForProvider(&self.ext.config, explicit_prov, trimmed))
+                {
+                    raw_alt = trimmed[explicit_prov.len + 1 ..];
+                }
+            } else {
+                const pair = self.ext.config.resolveProviderModel(trimmed);
+                raw_pid = pair.provider;
+                raw_mid = pair.model;
+            }
+            const pid_dup = try l0.dupe(u8, raw_pid);
+            errdefer l0.free(pid_dup);
+            const mid_dup = try l0.dupe(u8, raw_mid);
+            errdefer l0.free(mid_dup);
+            const alt_dup: ?[]u8 = if (raw_alt) |a| try l0.dupe(u8, a) else null;
+            break :blk .{ .pid = pid_dup, .mid = mid_dup, .alt = alt_dup };
+        };
+        defer {
+            l0.free(resolved.pid);
+            l0.free(resolved.mid);
+            if (resolved.alt) |a| l0.free(a);
+        }
         self.refresh_mutex.lockUncancelable(self.io);
         defer self.refresh_mutex.unlock(self.io);
-        _ = try self.refreshSingleProviderModelsWithOptions(pid, .{
+        _ = self.refreshSingleProviderModelsWithOptions(resolved.pid, .{
             .force = true,
-            .selection = .{ .id = model, .effort = effort, .persist = persist },
-        });
+            .selection = .{
+                .id = resolved.mid,
+                .alt_stripped_id = resolved.alt,
+                .effort = effort,
+                .persist = persist,
+            },
+        }) catch |err| {
+            if ((err != error.ModelNotFound and err != error.ProviderNotConfigured) or resolved.alt == null) return err;
+            const alt_mid = resolved.alt.?;
+            const should_retry_distinct = blk: {
+                self.lockConfig();
+                defer self.unlockConfig();
+                const p = self.ext.config.getProvider(resolved.pid) orelse break :blk false;
+                const pri_target = self.targetRefreshEndpointAndKey(resolved.pid, p, resolved.mid);
+                const alt_target = self.targetRefreshEndpointAndKey(resolved.pid, p, alt_mid);
+                if (alt_target.url.len == 0) break :blk false;
+                break :blk !ext_mod.ConfigStore.endpointsEquivalent(pri_target.url, alt_target.url) or
+                    !std.mem.eql(u8, pri_target.key, alt_target.key) or
+                    pri_target.is_profile_endpoint != alt_target.is_profile_endpoint;
+            };
+            if (!should_retry_distinct) return err;
+            _ = try self.refreshSingleProviderModelsWithOptions(resolved.pid, .{
+                .force = true,
+                .selection = .{
+                    .id = alt_mid,
+                    .alt_stripped_id = null,
+                    .effort = effort,
+                    .persist = persist,
+                },
+            });
+        };
+    }
+
+    fn findProfileFallbackSpecOnEndpointAlloc(
+        cfg: *ext_mod.ConfigStore,
+        alloc: std.mem.Allocator,
+        pid: []const u8,
+        probe_url: []const u8,
+        models: []const llm.DiscoveredModel,
+    ) !?[]u8 {
+        for (models) |m| {
+            var best_alias: ?[]const u8 = null;
+            var it = cfg.models.valueIterator();
+            while (it.next()) |mp| {
+                if (!std.mem.eql(u8, mp.provider_id, pid)) continue;
+                const ep = mp.endpoint orelse continue;
+                if (ep.len == 0 or !ext_mod.ConfigStore.endpointsEquivalent(ep, probe_url)) continue;
+                if (!std.mem.eql(u8, mp.api_model_id, m.id)) continue;
+                if (best_alias == null or std.mem.order(u8, mp.alias, best_alias.?) == .lt) {
+                    best_alias = mp.alias;
+                }
+            }
+            if (best_alias) |alias| {
+                const dup = try alloc.dupe(u8, alias);
+                cfg.applyVerifiedProfileEndpointCaps(pid, dup, m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning);
+                return dup;
+            }
+        }
+        return null;
     }
 
     fn refreshSingleProviderModelsWithOptions(self: *Session, pid: []const u8, opts: RefreshModelsOptions) !RefreshModelsResult {
@@ -3173,12 +3841,17 @@ pub const Session = struct {
         }
 
         {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
 
             const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
             if (!p.enabled) return error.ProviderDisabled;
-            if (!opts.force and opts.ttl_ms > 0) {
+            const target = self.targetRefreshEndpointAndKey(
+                pid,
+                p,
+                if (opts.selection) |sel| sel.id else null,
+            );
+            if (!opts.force and opts.ttl_ms > 0 and opts.selection == null and !target.is_profile_endpoint) {
                 if (self.last_models_refresh_ms.get(pid)) |last_ms| {
                     if (now_ms >= last_ms and @as(u64, @intCast(now_ms - last_ms)) < opts.ttl_ms) {
                         var cached_cnt: usize = 0;
@@ -3189,91 +3862,228 @@ pub const Session = struct {
                             }
                         }
                         if (cached_cnt > 0) {
+                            const is_act_prov = std.mem.eql(u8, pid, self.ext.config.active_provider);
+                            const is_builtin_model = if (self.ext.config.provenance.get("model")) |pr| pr.source == .builtin else true;
+                            const active_eff_ep = if (!self.endpoint_from_ext)
+                                self.cfg.endpoint_url
+                            else
+                                self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), self.cfg.model);
+                            const active_uses_probed_endpoint = active_eff_ep.len == 0 or
+                                ext_mod.ConfigStore.endpointsEquivalent(active_eff_ep, target.url);
+                            if (is_act_prov and
+                                active_uses_probed_endpoint and
+                                self.model_from_ext and
+                                std.mem.eql(u8, self.activeModelSpec(), self.ext.config.model) and
+                                is_builtin_model and
+                                !self.ext.config.isWireIdDiscovered(pid, self.cfg.model))
+                            {
+                                const next_wire_opt: ?[]u8 = if (p.manual_model.len > 0 and self.ext.config.isWireIdDiscovered(pid, p.manual_model))
+                                    try l0.dupe(u8, p.manual_model)
+                                else
+                                    try self.ext.config.firstDiscoveredWireModelAlloc(l0, pid);
+                                if (next_wire_opt) |next_wire| {
+                                    defer l0.free(next_wire);
+                                    const next_spec = try self.ext.config.wireSelectionSpecAlloc(l0, pid, next_wire);
+                                    defer l0.free(next_spec);
+                                    try self.selectResolvedModelForProviderWithSourceLocked(
+                                        pid,
+                                        next_spec,
+                                        null,
+                                        opts.persist_first_model,
+                                        if (opts.persist_first_model) .cli else .builtin,
+                                    );
+                                }
+                            }
                             return .{ .discovered_count = cached_cnt, .from_cache = true };
                         }
                     }
                 }
             }
 
-            const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
-            const url_src = if (is_active) self.cfg.endpoint_url else p.base_url;
-            if (url_src.len == 0) return error.ProviderNotConfigured;
-            const key_src = if (is_active) self.cfg.api_key else p.api_key;
-            eff_url = try l0.dupe(u8, url_src);
-            eff_key = if (key_src.len > 0) try l0.dupe(u8, key_src) else &.{};
+            if (target.url.len == 0) return error.ProviderNotConfigured;
+            eff_url = try l0.dupe(u8, target.url);
+            eff_key = if (target.key.len > 0) try l0.dupe(u8, target.key) else &.{};
         }
 
+        var list_unsupported = false;
         const models = llm.fetchModelsWithOptions(self.io, activePool(self), l0, eff_url, eff_key, .{
             .timeout_ms = opts.timeout_ms,
             .max_attempts = 1,
             .cancel_flag = opts.cancel_flag,
         }) catch |err| switch (err) {
-            error.ModelListUnsupported => if (opts.selection != null) try l0.alloc(llm.DiscoveredModel, 0) else return err,
+            error.ModelListUnsupported => blk: {
+                if (opts.selection == null) return err;
+                list_unsupported = true;
+                break :blk try l0.alloc(llm.DiscoveredModel, 0);
+            },
             else => return err,
         };
         defer llm.freeDiscoveredModels(l0, models);
 
         {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
 
             const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
             const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
-            if (!p.enabled or !std.mem.eql(u8, eff_url, if (is_active) self.cfg.endpoint_url else p.base_url) or
-                !std.mem.eql(u8, eff_key, if (is_active) self.cfg.api_key else p.api_key)) return error.ExpiredProbe;
+            const target = self.targetRefreshEndpointAndKey(
+                pid,
+                p,
+                if (opts.selection) |sel| sel.id else null,
+            );
+            if (!p.enabled or !ext_mod.ConfigStore.endpointsEquivalent(eff_url, target.url) or
+                !std.mem.eql(u8, eff_key, target.key)) return error.ExpiredProbe;
 
+            var verified_spec_owned: ?[]u8 = null;
+            defer if (verified_spec_owned) |vs| l0.free(vs);
+            var matched_disc_model: ?llm.DiscoveredModel = null;
             if (opts.selection) |selection| {
-                const requested = if (self.ext.config.getModelProfileForProvider(pid, selection.id)) |profile| profile.api_model_id else selection.id;
-                for (models) |m| {
-                    if (std.mem.eql(u8, m.id, requested)) break;
-                } else if (models.len != 0 or p.manual_model.len == 0 or !std.mem.eql(u8, p.manual_model, selection.id)) return error.ModelNotFound;
+                const alt_allowed = if (selection.alt_stripped_id) |alt_id| blk: {
+                    const alt_target = self.targetRefreshEndpointAndKey(pid, p, alt_id);
+                    break :blk ext_mod.ConfigStore.endpointsEquivalent(alt_target.url, target.url) and
+                        std.mem.eql(u8, alt_target.key, target.key) and
+                        alt_target.is_profile_endpoint == target.is_profile_endpoint;
+                } else false;
+                const matched = (try matchVerifiedCandidate(&self.ext.config, l0, pid, p, models, selection.id)) orelse
+                    (if (alt_allowed)
+                        try matchVerifiedCandidate(&self.ext.config, l0, pid, p, models, selection.alt_stripped_id.?)
+                    else
+                        null);
+                if (matched == null) {
+                    if (!list_unsupported and !target.is_profile_endpoint) {
+                        var active_seen = false;
+                        self.ext.config.clearDiscoveredModelsForProvider(pid);
+                        for (models) |m| {
+                            if (is_active and std.mem.eql(u8, m.id, self.cfg.model)) active_seen = true;
+                            try self.ext.config.upsertDiscoveredModelForProvider(
+                                pid,
+                                m.id,
+                                m.context_window,
+                                m.max_output_tokens,
+                                m.supports_vision,
+                                m.supports_reasoning,
+                            );
+                        }
+                        self.ext.config.markConfiguredProfilesDiscoveredForProvider(pid);
+                        if (is_active and (active_seen or self.lookupModelProfile(self.activeModelSpec()) != null)) {
+                            self.syncCapabilitiesFromProfile(self.context_window_from_profile);
+                        }
+                    } else if (!list_unsupported and target.is_profile_endpoint) {
+                        self.ext.config.applyVerifiedEndpointCatalogForProvider(pid, target.url, models);
+                        if (is_active) {
+                            self.syncCapabilitiesFromProfile(self.context_window_from_profile);
+                        }
+                    }
+                    return error.ModelNotFound;
+                }
+                verified_spec_owned = matched.?.spec_owned;
+                matched_disc_model = matched.?.disc;
             }
-            self.ext.config.clearDiscoveredModelsForProvider(pid);
             var current_in_discovered = false;
-            for (models) |m| {
-                if (is_active and std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
-                try self.ext.config.upsertDiscoveredModelForProvider(
-                    pid,
-                    m.id,
-                    m.context_window,
-                    m.max_output_tokens,
-                    m.supports_vision,
-                    m.supports_reasoning,
-                );
-            }
-
-            if (opts.selection) |selection| {
-                // Restore the previous pair if writing the selected model fails.
-                const old_provider = try l0.dupe(u8, self.ext.config.active_provider);
-                defer l0.free(old_provider);
-                const old_model = try l0.dupe(u8, self.ext.config.model);
-                defer l0.free(old_model);
-                const old_effort = self.active_effort;
-                const old_caps = .{ self.cfg.context_window, self.active_max_output_tokens, self.active_supports_vision, self.active_supports_reasoning };
-                try self.selectModelForProviderLocked(pid, selection.id, selection.effort, false);
-                if (selection.persist) self.ext.config.saveSelection(self.io) catch |err| {
-                    try self.selectModelForProviderLocked(old_provider, old_model, old_effort, false);
-                    self.cfg.context_window, self.active_max_output_tokens, self.active_supports_vision, self.active_supports_reasoning = old_caps;
-                    return err;
-                };
-                return .{ .discovered_count = models.len, .from_cache = false };
-            } else if (is_active) {
-                if (current_in_discovered) {
-                    self.syncCapabilitiesFromProfile(true);
-                } else if (models.len > 0 and (if (self.ext.config.provenance.get("model")) |pr| pr.source == .builtin else true)) {
-                    try self.selectModelForProviderLocked(pid, models[0].id, null, opts.persist_first_model);
-                } else {
-                    self.syncCapabilitiesFromProfile(true);
+            if (!list_unsupported and !target.is_profile_endpoint) {
+                self.ext.config.clearDiscoveredModelsForProvider(pid);
+                for (models) |m| {
+                    if (is_active and std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
+                    try self.ext.config.upsertDiscoveredModelForProvider(
+                        pid,
+                        m.id,
+                        m.context_window,
+                        m.max_output_tokens,
+                        m.supports_vision,
+                        m.supports_reasoning,
+                    );
+                }
+                self.ext.config.markConfiguredProfilesDiscoveredForProvider(pid);
+                if (opts.selection != null and is_active and !self.endpoint_from_ext) {
+                    if (matched_disc_model) |dm| {
+                        self.ext.config.applyVerifiedProfileEndpointCaps(
+                            pid,
+                            verified_spec_owned.?,
+                            dm.context_window,
+                            dm.max_output_tokens,
+                            dm.supports_vision,
+                            dm.supports_reasoning,
+                        );
+                    }
+                }
+            } else if (!list_unsupported and target.is_profile_endpoint) {
+                self.ext.config.applyVerifiedEndpointCatalogForProvider(pid, target.url, models);
+                if (is_active) {
+                    for (models) |m| {
+                        if (std.mem.eql(u8, m.id, self.cfg.model)) {
+                            current_in_discovered = true;
+                            break;
+                        }
+                    }
+                }
+            } else if (opts.selection != null) {
+                if (matched_disc_model) |dm| {
+                    self.ext.config.applyVerifiedProfileEndpointCaps(
+                        pid,
+                        verified_spec_owned.?,
+                        dm.context_window,
+                        dm.max_output_tokens,
+                        dm.supports_vision,
+                        dm.supports_reasoning,
+                    );
                 }
             }
 
-            const done_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
-            if (self.last_models_refresh_ms.getPtr(pid)) |vp| {
-                vp.* = done_ms;
-            } else {
-                const k = try l0.dupe(u8, pid);
-                errdefer l0.free(k);
-                try self.last_models_refresh_ms.put(l0, k, done_ms);
+            if (opts.selection) |selection| {
+                try self.selectResolvedModelForProviderLocked(pid, verified_spec_owned.?, selection.effort, selection.persist);
+                return .{ .discovered_count = models.len, .from_cache = false };
+            } else if (is_active) {
+                if (current_in_discovered) {
+                    self.syncCapabilitiesFromProfile(self.context_window_from_profile);
+                } else blk_fb: {
+                    const active_eff_ep = if (!self.endpoint_from_ext)
+                        self.cfg.endpoint_url
+                    else
+                        self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), self.cfg.model);
+                    const active_uses_probed_endpoint = active_eff_ep.len == 0 or
+                        ext_mod.ConfigStore.endpointsEquivalent(active_eff_ep, target.url);
+                    if (models.len > 0 and
+                        active_uses_probed_endpoint and
+                        self.model_from_ext and
+                        std.mem.eql(u8, self.activeModelSpec(), self.ext.config.model) and
+                        (if (self.ext.config.provenance.get("model")) |pr| pr.source == .builtin else true))
+                    {
+                        const next_spec_opt: ?[]u8 = if (target.is_profile_endpoint)
+                            try findProfileFallbackSpecOnEndpointAlloc(&self.ext.config, l0, pid, target.url, models)
+                        else blk_live_fb: {
+                            const fb_wire: []const u8 = if (p.manual_model.len > 0) blk_mw: {
+                                for (models) |m| {
+                                    if (std.mem.eql(u8, m.id, p.manual_model)) break :blk_mw p.manual_model;
+                                }
+                                break :blk_mw models[0].id;
+                            } else models[0].id;
+                            break :blk_live_fb try self.ext.config.wireSelectionSpecAlloc(l0, pid, fb_wire);
+                        };
+                        if (next_spec_opt) |first_spec| {
+                            defer l0.free(first_spec);
+                            try self.selectResolvedModelForProviderWithSourceLocked(
+                                pid,
+                                first_spec,
+                                null,
+                                opts.persist_first_model,
+                                if (opts.persist_first_model) .cli else .builtin,
+                            );
+                            break :blk_fb;
+                        }
+                    }
+                    self.syncCapabilitiesFromProfile(self.context_window_from_profile);
+                }
+            }
+
+            if (!list_unsupported and !target.is_profile_endpoint) {
+                const done_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
+                if (self.last_models_refresh_ms.getPtr(pid)) |vp| {
+                    vp.* = done_ms;
+                } else {
+                    const k = try l0.dupe(u8, pid);
+                    errdefer l0.free(k);
+                    try self.last_models_refresh_ms.put(l0, k, done_ms);
+                }
             }
         }
         return .{ .discovered_count = models.len, .from_cache = false };
@@ -3286,8 +4096,8 @@ pub const Session = struct {
 
     /// 列出所有可用模型及其能力（owned_transfer，按活跃 Provider 优先排序）。
     pub fn listModelsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
 
         var prov_has_discovered: std.StringHashMapUnmanaged(void) = .empty;
         defer prov_has_discovered.deinit(alloc);
@@ -3305,14 +4115,64 @@ pub const Session = struct {
             const p = e.value_ptr.*;
             const provider = self.ext.config.getProvider(p.provider_id) orelse continue;
             if (!provider.enabled) continue;
-            if (provider.manual_model.len != 0 and !p.discovered) continue;
-            if (prov_has_discovered.contains(p.provider_id) and !p.discovered) continue;
+            if (provider.manual_model.len != 0 and !p.discovered and !p.configured) continue;
+            if (prov_has_discovered.contains(p.provider_id) and !p.discovered and
+                (!p.configured or self.ext.config.profileUsesBaseProviderEndpoint(p.provider_id, p))) continue;
+            const is_act_prov = std.mem.eql(u8, p.provider_id, self.ext.config.active_provider);
+            const eff_ep: []const u8 = if (is_act_prov and !self.endpoint_from_ext)
+                self.cfg.endpoint_url
+            else if (is_act_prov and self.ext.config.explicit_endpoint_override)
+                self.ext.config.endpoint
+            else if (p.endpoint) |pep|
+                (if (pep.len > 0) pep else if (is_act_prov and self.ext.config.endpoint.len > 0) self.ext.config.endpoint else provider.base_url)
+            else if (is_act_prov and self.ext.config.endpoint.len > 0)
+                self.ext.config.endpoint
+            else
+                provider.base_url;
+            if (eff_ep.len == 0) continue;
             try list.append(alloc, p);
+        }
+        var manual_specs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (manual_specs.items) |ms| alloc.free(ms);
+            manual_specs.deinit(alloc);
         }
         var providers = self.ext.config.providers.valueIterator();
         while (providers.next()) |p| {
             if (!p.enabled or p.manual_model.len == 0 or prov_has_discovered.contains(p.id)) continue;
-            try list.append(alloc, .{ .alias = p.manual_model, .api_model_id = p.manual_model, .provider_id = p.id, .source = .global });
+            const is_act_prov = std.mem.eql(u8, p.id, self.ext.config.active_provider);
+            const manual_prof_ep: []const u8 = if (verificationProfileForCandidate(&self.ext.config, p.id, p.*, p.manual_model)) |mp|
+                (mp.endpoint orelse "")
+            else
+                "";
+            const eff_ep: []const u8 = if (is_act_prov and !self.endpoint_from_ext)
+                self.cfg.endpoint_url
+            else if (is_act_prov and self.ext.config.explicit_endpoint_override)
+                self.ext.config.endpoint
+            else if (manual_prof_ep.len > 0)
+                manual_prof_ep
+            else if (is_act_prov and self.ext.config.endpoint.len > 0)
+                self.ext.config.endpoint
+            else
+                p.base_url;
+            if (eff_ep.len == 0) continue;
+            const manual_spec = try self.ext.config.wireSelectionSpecAlloc(alloc, p.id, p.manual_model);
+            var already_emitted = false;
+            for (list.items) |existing| {
+                if (std.mem.eql(u8, existing.provider_id, p.id) and std.mem.eql(u8, existing.alias, manual_spec)) {
+                    already_emitted = true;
+                    break;
+                }
+            }
+            if (already_emitted) {
+                alloc.free(manual_spec);
+                continue;
+            }
+            manual_specs.append(alloc, manual_spec) catch |err| {
+                alloc.free(manual_spec);
+                return err;
+            };
+            try list.append(alloc, .{ .alias = manual_spec, .api_model_id = p.manual_model, .provider_id = p.id, .source = .global });
         }
         std.mem.sort(ext_mod.ModelProfile, list.items, self.ext.config.active_provider, compareModelProfileWithActive);
 
@@ -3322,6 +4182,8 @@ pub const Session = struct {
         try std.json.Stringify.encodeJsonString(self.ext.config.active_provider, .{}, &w.writer);
         try w.writer.writeAll(",\"active_model\":");
         try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
+        try w.writer.writeAll(",\"active_model_spec\":");
+        try std.json.Stringify.encodeJsonString(self.activeModelSpec(), .{}, &w.writer);
         try w.writer.print(",\"active_effort\":\"{s}\",\"models\":[", .{@tagName(self.active_effort)});
         for (list.items, 0..) |m, i| {
             if (i > 0) try w.writer.writeByte(',');
@@ -3335,7 +4197,10 @@ pub const Session = struct {
             try std.json.Stringify.encodeJsonString(m.provider_id, .{}, &w.writer);
             try w.writer.writeAll(",\"qualified_id\":");
             try std.json.Stringify.encodeJsonString(qual, .{}, &w.writer);
-            if (!m.discovered and self.ext.config.getProvider(m.provider_id).?.manual_model.len != 0)
+            const mp_prov = self.ext.config.getProvider(m.provider_id).?;
+            if (!m.discovered and mp_prov.manual_model.len != 0 and
+                std.mem.eql(u8, m.api_model_id, mp_prov.manual_model) and
+                self.ext.config.profileUsesBaseProviderEndpoint(m.provider_id, m))
                 try w.writer.writeAll(",\"manual\":true");
             try w.writer.print(
                 ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"default_effort\":\"{s}\",\"discovered\":{}}}",
@@ -3361,8 +4226,8 @@ pub const Session = struct {
         effort: ?ext_mod.EffortLevel,
         persist: bool,
     ) !void {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         return self.selectModelForProviderLocked(provider_id_opt, model_id, effort, persist);
     }
 
@@ -3377,59 +4242,141 @@ pub const Session = struct {
         const trimmed = std.mem.trim(u8, model_id, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidConfigValue;
 
-        const target_prov_raw: []const u8 = if (provider_id_opt) |p| blk: {
-            const tp = std.mem.trim(u8, p, " \t\r\n");
-            if (tp.len > 0) break :blk tp;
-            break :blk "";
-        } else "";
-
-        const resolved_pair = self.ext.config.resolveProviderModel(trimmed);
-        const eff_prov = if (target_prov_raw.len > 0) target_prov_raw else resolved_pair.provider;
-        const eff_model = if (target_prov_raw.len > 0) blk: {
-            if (resolved_pair.provider_explicit and std.mem.eql(u8, resolved_pair.provider, target_prov_raw) and self.ext.config.getModelProfileForProvider(target_prov_raw, trimmed) == null) {
-                break :blk resolved_pair.model;
-            }
-            break :blk trimmed;
-        } else resolved_pair.model;
-
-        const prov_owned = try l0.dupe(u8, eff_prov);
+        const target = resolveTargetProviderAndModel(&self.ext.config, provider_id_opt, trimmed);
+        const prov_owned = try l0.dupe(u8, target.provider);
         defer l0.free(prov_owned);
-        const model_in_owned = try l0.dupe(u8, eff_model);
+        const model_in_owned = try l0.dupe(u8, target.model);
+        defer l0.free(model_in_owned);
+        return self.selectResolvedModelForProviderLocked(prov_owned, model_in_owned, effort, persist);
+    }
+
+    fn selectResolvedModelForProviderLocked(
+        self: *Session,
+        provider_id: []const u8,
+        model_id: []const u8,
+        effort: ?ext_mod.EffortLevel,
+        persist: bool,
+    ) !void {
+        return self.selectResolvedModelForProviderWithSourceLocked(provider_id, model_id, effort, persist, .cli);
+    }
+
+    fn selectResolvedModelForProviderWithSourceLocked(
+        self: *Session,
+        provider_id: []const u8,
+        model_id: []const u8,
+        effort: ?ext_mod.EffortLevel,
+        persist: bool,
+        model_source: ext_mod.ConfigSource,
+    ) !void {
+        const l0 = self.allocs.l0;
+        const trimmed = std.mem.trim(u8, model_id, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidConfigValue;
+
+        const prov_owned = try l0.dupe(u8, provider_id);
+        defer l0.free(prov_owned);
+        const model_in_owned = try l0.dupe(u8, trimmed);
         defer l0.free(model_in_owned);
 
-        if (!std.mem.eql(u8, prov_owned, self.ext.config.active_provider)) {
+        var snap = try SelectionRollbackSnapshot.capture(self);
+        errdefer snap.restoreAndDeinit(self);
+
+        const switching_ext_prov = !std.mem.eql(u8, prov_owned, self.ext.config.active_provider);
+        const had_override = self.ext.config.explicit_endpoint_override;
+        var models_snap_opt: ?std.StringHashMapUnmanaged(ext_mod.ModelProfile) = if (persist and switching_ext_prov and had_override)
+            try self.ext.config.cloneModelsSnapshot()
+        else
+            null;
+        errdefer if (models_snap_opt) |*ms| self.ext.config.restoreModelsSnapshot(ms);
+
+        const provider_changed = !std.mem.eql(u8, prov_owned, self.sessionProviderId());
+        if (switching_ext_prov) {
             try self.selectProviderLocked(prov_owned, false);
         }
 
-        const resolved_prof = self.ext.config.getModelProfileForProvider(prov_owned, model_in_owned);
-        const resolved_id: []const u8 = if (resolved_prof) |p| p.api_model_id else model_in_owned;
-        const cfg_key_name: []const u8 = if (resolved_prof) |p| p.alias else model_in_owned;
+        const raw_prof = self.ext.config.getModelProfileForProviderExact(prov_owned, model_in_owned);
+        const manual_collision = if (raw_prof) |rp|
+            isManualLiteralProfileCollision(&self.ext.config, prov_owned, model_in_owned, rp)
+        else
+            false;
+        const resolved_prof: ?ext_mod.ModelProfile = if (manual_collision) null else raw_prof;
+        const resolved_id: []const u8 = if (resolved_prof) |p| p.api_model_id else (ext_mod.ConfigStore.stripDiscoveredWirePrefix(model_in_owned) orelse ext_mod.ConfigStore.stripEscapedConfiguredAliasPrefix(model_in_owned) orelse model_in_owned);
+        const manual_escaped_spec: ?[]u8 = if (manual_collision)
+            try self.ext.config.wireSelectionSpecAlloc(l0, prov_owned, model_in_owned)
+        else
+            null;
+        defer if (manual_escaped_spec) |ms| l0.free(ms);
+        const cfg_key_name: []const u8 = if (resolved_prof) |p| p.alias else (manual_escaped_spec orelse model_in_owned);
 
-        const model_dup = try l0.dupe(u8, resolved_id);
+        var model_dup: ?[]u8 = try l0.dupe(u8, resolved_id);
+        errdefer if (model_dup) |m| l0.free(m);
+        var spec_dup: ?[]u8 = try l0.dupe(u8, cfg_key_name);
+        errdefer if (spec_dup) |sp| l0.free(sp);
         {
-            errdefer l0.free(model_dup);
             const pair = try l0.print("{s}/{s}", .{ prov_owned, cfg_key_name });
             defer l0.free(pair);
-            try self.ext.config.setKey("model", pair, .cli);
+            try self.ext.config.setModel(null, pair, model_source);
         }
-        if (self.owned_model) |old| l0.free(old);
-        self.owned_model = model_dup;
-        self.cfg.model = model_dup;
+        var ep_dup_opt: ?[]u8 = if (self.endpoint_from_ext or provider_changed)
+            try l0.dupe(u8, self.ext.config.effectiveEndpointForModelAndWire(cfg_key_name, resolved_id))
+        else
+            null;
+        errdefer if (ep_dup_opt) |ed| l0.free(ed);
 
+        if (self.owned_model) |old| l0.free(old);
+        self.owned_model = model_dup.?;
+        self.cfg.model = model_dup.?;
+        model_dup = null;
+        if (self.owned_model_spec) |old_s| l0.free(old_s);
+        self.owned_model_spec = spec_dup.?;
+        self.model_from_ext = true;
+        spec_dup = null;
+        if (self.owned_provider_id) |old_p| {
+            l0.free(old_p);
+            self.owned_provider_id = null;
+        }
+        if (ep_dup_opt) |ed| {
+            if (self.owned_endpoint) |old_e| l0.free(old_e);
+            self.owned_endpoint = ed;
+            self.cfg.endpoint_url = ed;
+            self.endpoint_from_ext = true;
+            self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+            ep_dup_opt = null;
+        }
+
+        self.context_window_from_profile = true;
         if (resolved_prof) |prof| {
             self.cfg.context_window = prof.context_window;
             self.active_max_output_tokens = prof.max_output_tokens;
+            if (self.max_tokens_output_from_profile) self.cfg.max_tokens_output = prof.max_output_tokens;
             self.active_supports_vision = prof.supports_vision;
             self.active_supports_reasoning = prof.supports_reasoning_effort;
             if (!prof.supports_reasoning_effort) {
+                if (effort) |eff| {
+                    self.effort_clamped_by_model = (eff != .off);
+                } else if (self.active_effort != .off) {
+                    self.effort_clamped_by_model = true;
+                }
                 self.active_effort = .off;
             } else if (effort) |eff| {
                 self.active_effort = eff;
-            } else if (self.active_effort == .off) {
-                self.active_effort = prof.default_effort;
+                self.effort_clamped_by_model = false;
+            } else if (self.active_effort == .off and self.effort_clamped_by_model) {
+                self.active_effort = if (self.ext.config.effort != .off) self.ext.config.effort else prof.default_effort;
+                self.effort_clamped_by_model = false;
             }
         } else {
-            if (effort) |eff| self.active_effort = eff;
+            self.cfg.context_window = ext_mod.default_context_window;
+            self.active_max_output_tokens = ext_mod.default_max_output_tokens;
+            if (self.max_tokens_output_from_profile) self.cfg.max_tokens_output = ext_mod.default_max_output_tokens;
+            self.active_supports_vision = true;
+            self.active_supports_reasoning = true;
+            if (effort) |eff| {
+                self.active_effort = eff;
+                self.effort_clamped_by_model = false;
+            } else if (self.active_effort == .off and self.effort_clamped_by_model) {
+                self.active_effort = if (self.ext.config.effort != .off) self.ext.config.effort else .high;
+                self.effort_clamped_by_model = false;
+            }
         }
 
         self.cfg.reasoning_effort = null;
@@ -3437,10 +4384,17 @@ pub const Session = struct {
             l0.free(old);
             self.owned_reasoning_effort = null;
         }
-        try self.ext.config.setKey("effort", @tagName(self.active_effort), .cli);
-        if (persist) {
-            try self.ext.config.saveGlobalConfig(self.io);
+        if (effort) |eff| {
+            try self.ext.config.setKey("effort", @tagName(eff), .cli);
         }
+        if (persist) {
+            try self.ext.config.saveSelection(self.io);
+        }
+        if (models_snap_opt) |*ms| {
+            self.ext.config.freeModelsSnapshot(ms);
+            models_snap_opt = null;
+        }
+        snap.deinit();
     }
 
     /// 切换活动模型与思考层级，并同步模型能力上限与持久化配置。
@@ -3448,23 +4402,393 @@ pub const Session = struct {
         return self.selectModelForProvider(null, model_id, effort, persist);
     }
 
+    const ConfigSetRollback = struct {
+        sel: SelectionRollbackSnapshot,
+        scalars: ext_mod.ConfigStore.ScalarSnapshot,
+        cfg_l0: std.mem.Allocator,
+        other_prov_key: []const u8,
+        other_prov: ?ext_mod.FieldProvenance,
+        has_other_prov: bool,
+        proxy_saved: bool,
+        prev_proxy: ?[]u8,
+        prev_deny_len: usize,
+        prev_allow_len: usize,
+        prov_id: ?[]u8,
+        prov_base_url: ?[]u8,
+        prov_api_key: ?[]u8,
+        prov_manual_model: ?[]u8,
+        prov_source: ext_mod.ConfigSource,
+        models_snap: ?std.StringHashMapUnmanaged(ext_mod.ModelProfile) = null,
+        compaction_enabled_from_ext: bool,
+        cfg_compaction_enabled: bool,
+        reserve_tokens_from_ext: bool,
+        cfg_reserve_tokens: u32,
+        keep_recent_tokens_from_ext: bool,
+        cfg_keep_recent_tokens: u32,
+
+        fn capture(self: *const Session, ckey: []const u8) !ConfigSetRollback {
+            const cfg = &self.ext.config;
+            const cfg_l0 = cfg.l0;
+            var sel = try SelectionRollbackSnapshot.capture(self);
+            errdefer sel.deinit();
+
+            const tracks_in_sel = std.mem.eql(u8, ckey, "provider") or
+                std.mem.eql(u8, ckey, "model") or
+                std.mem.eql(u8, ckey, "llm.endpoint") or
+                std.mem.eql(u8, ckey, "llm.api_key") or
+                std.mem.eql(u8, ckey, "effort");
+
+            const save_proxy = std.mem.eql(u8, ckey, "llm.proxy");
+            const prev_proxy: ?[]u8 = if (save_proxy)
+                (if (cfg.proxy) |pr| try cfg_l0.dupe(u8, pr) else null)
+            else
+                null;
+            errdefer if (prev_proxy) |pp| cfg_l0.free(pp);
+
+            var prov_id: ?[]u8 = null;
+            errdefer if (prov_id) |pi| cfg_l0.free(pi);
+            var prov_base_url: ?[]u8 = null;
+            errdefer if (prov_base_url) |pb| cfg_l0.free(pb);
+            var prov_api_key: ?[]u8 = null;
+            errdefer if (prov_api_key) |pk| cfg_l0.free(pk);
+            var prov_manual_model: ?[]u8 = null;
+            errdefer if (prov_manual_model) |pm| cfg_l0.free(pm);
+            var prov_source: ext_mod.ConfigSource = .builtin;
+            if (std.mem.eql(u8, ckey, "llm.endpoint") or std.mem.eql(u8, ckey, "llm.api_key")) {
+                if (cfg.providers.get(cfg.active_provider)) |p| {
+                    prov_id = try cfg_l0.dupe(u8, p.id);
+                    prov_base_url = try cfg_l0.dupe(u8, p.base_url);
+                    prov_api_key = try cfg_l0.dupe(u8, p.api_key);
+                    prov_manual_model = try cfg_l0.dupe(u8, p.manual_model);
+                    prov_source = p.source;
+                }
+            }
+            var models_snap: ?std.StringHashMapUnmanaged(ext_mod.ModelProfile) = if (std.mem.eql(u8, ckey, "llm.endpoint") or
+                (std.mem.eql(u8, ckey, "model") and cfg.explicit_endpoint_override))
+                try cfg.cloneModelsSnapshot()
+            else
+                null;
+            errdefer if (models_snap) |*ms| cfg.freeModelsSnapshot(ms);
+
+            return .{
+                .sel = sel,
+                .scalars = cfg.captureScalarSnapshot(),
+                .cfg_l0 = cfg_l0,
+                .other_prov_key = ckey,
+                .other_prov = if (!tracks_in_sel) cfg.provenance.get(ckey) else null,
+                .has_other_prov = !tracks_in_sel,
+                .proxy_saved = save_proxy,
+                .prev_proxy = prev_proxy,
+                .prev_deny_len = cfg.global_deny_tools.items.len,
+                .prev_allow_len = cfg.allow_hosts.items.len,
+                .prov_id = prov_id,
+                .prov_base_url = prov_base_url,
+                .prov_api_key = prov_api_key,
+                .prov_manual_model = prov_manual_model,
+                .prov_source = prov_source,
+                .models_snap = models_snap,
+                .compaction_enabled_from_ext = self.compaction_enabled_from_ext,
+                .cfg_compaction_enabled = self.cfg.compaction_enabled,
+                .reserve_tokens_from_ext = self.reserve_tokens_from_ext,
+                .cfg_reserve_tokens = self.cfg.reserve_tokens,
+                .keep_recent_tokens_from_ext = self.keep_recent_tokens_from_ext,
+                .cfg_keep_recent_tokens = self.cfg.keep_recent_tokens,
+            };
+        }
+
+        fn restoreAndDeinit(rb: *ConfigSetRollback, self: *Session) void {
+            const cfg = &self.ext.config;
+            const cfg_l0 = rb.cfg_l0;
+            rb.sel.restoreAndDeinit(self);
+            cfg.restoreScalarSnapshot(rb.scalars);
+
+            if (rb.has_other_prov) {
+                if (rb.other_prov) |pv| {
+                    if (cfg.provenance.getPtr(rb.other_prov_key)) |ptr| ptr.* = pv;
+                } else if (cfg.provenance.fetchRemove(rb.other_prov_key)) |removed| {
+                    cfg_l0.free(removed.key);
+                }
+            }
+            if (rb.proxy_saved) {
+                if (cfg.proxy) |cur| cfg_l0.free(cur);
+                cfg.proxy = rb.prev_proxy;
+                rb.prev_proxy = null;
+            }
+            if (cfg.global_deny_tools.items.len > rb.prev_deny_len) {
+                for (cfg.global_deny_tools.items[rb.prev_deny_len..]) |item| cfg_l0.free(item);
+                cfg.global_deny_tools.shrinkRetainingCapacity(rb.prev_deny_len);
+            }
+            if (cfg.allow_hosts.items.len > rb.prev_allow_len) {
+                for (cfg.allow_hosts.items[rb.prev_allow_len..]) |item| cfg_l0.free(item);
+                cfg.allow_hosts.shrinkRetainingCapacity(rb.prev_allow_len);
+            }
+            if (rb.prov_id) |pi| {
+                defer {
+                    cfg_l0.free(pi);
+                    rb.prov_id = null;
+                }
+                if (cfg.providers.getPtr(pi)) |pp| {
+                    cfg_l0.free(pp.base_url);
+                    pp.base_url = rb.prov_base_url.?;
+                    rb.prov_base_url = null;
+                    cfg_l0.free(pp.api_key);
+                    pp.api_key = rb.prov_api_key.?;
+                    rb.prov_api_key = null;
+                    cfg_l0.free(pp.manual_model);
+                    pp.manual_model = rb.prov_manual_model.?;
+                    rb.prov_manual_model = null;
+                    pp.source = rb.prov_source;
+                }
+            }
+            if (rb.prov_base_url) |pb| {
+                cfg_l0.free(pb);
+                rb.prov_base_url = null;
+            }
+            if (rb.prov_api_key) |pk| {
+                cfg_l0.free(pk);
+                rb.prov_api_key = null;
+            }
+            if (rb.prov_manual_model) |pm| {
+                cfg_l0.free(pm);
+                rb.prov_manual_model = null;
+            }
+            if (rb.models_snap) |*ms| {
+                cfg.restoreModelsSnapshot(ms);
+                rb.models_snap = null;
+            }
+
+            self.compaction_enabled_from_ext = rb.compaction_enabled_from_ext;
+            self.cfg.compaction_enabled = rb.cfg_compaction_enabled;
+            self.reserve_tokens_from_ext = rb.reserve_tokens_from_ext;
+            self.cfg.reserve_tokens = rb.cfg_reserve_tokens;
+            self.keep_recent_tokens_from_ext = rb.keep_recent_tokens_from_ext;
+            self.cfg.keep_recent_tokens = rb.cfg_keep_recent_tokens;
+        }
+
+        fn deinit(rb: *ConfigSetRollback, cfg: *const ext_mod.ConfigStore) void {
+            rb.sel.deinit();
+            if (rb.prev_proxy) |pp| rb.cfg_l0.free(pp);
+            if (rb.prov_id) |pi| rb.cfg_l0.free(pi);
+            if (rb.prov_base_url) |pb| rb.cfg_l0.free(pb);
+            if (rb.prov_api_key) |pk| rb.cfg_l0.free(pk);
+            if (rb.prov_manual_model) |pm| rb.cfg_l0.free(pm);
+            if (rb.models_snap) |*ms| cfg.freeModelsSnapshot(ms);
+        }
+    };
+
+    fn selectEffortOnlyLocked(self: *Session, effort: ext_mod.EffortLevel, persist: bool) !void {
+        var snap_opt: ?SelectionRollbackSnapshot = if (persist) try SelectionRollbackSnapshot.capture(self) else null;
+        errdefer if (snap_opt) |*sp| sp.restoreAndDeinit(self);
+        const next_eff: ext_mod.EffortLevel = if (!self.active_supports_reasoning) .off else effort;
+        try self.ext.config.setKey("effort", @tagName(effort), .cli);
+        self.cfg.reasoning_effort = null;
+        if (self.owned_reasoning_effort) |old| {
+            self.allocs.l0.free(old);
+            self.owned_reasoning_effort = null;
+        }
+        self.active_effort = next_eff;
+        self.effort_clamped_by_model = (!self.active_supports_reasoning and effort != .off);
+        if (snap_opt) |*sp| {
+            try self.ext.config.saveEffortOnly(self.io);
+            sp.deinit();
+            snap_opt = null;
+        }
+    }
+
+    /// 仅更新当前活动模型的思考层级（不重新解析模型别名链，也不覆写模型能力窗口）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权或保留额外引用）。
+    pub fn selectEffortOnly(self: *Session, effort: ext_mod.EffortLevel, persist: bool) !void {
+        self.lockConfig();
+        defer self.unlockConfig();
+        return self.selectEffortOnlyLocked(effort, persist);
+    }
+
     /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束），同步更新会话运行态配置。
     pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
-        if (std.mem.startsWith(u8, key, "mcp.")) {
-            if (self.parent_session != null or self.isTurnActive() or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+        const ckey = ext_mod.ConfigStore.canonicalKey(key);
+        const is_mcp_key = std.mem.startsWith(u8, ckey, "mcp.");
+        if (is_mcp_key) {
+            if (self.parent_session != null or !self.state_op_mutex.tryLock()) {
                 return error.SessionBusy;
             }
         }
-        if (!self.config_mutex.tryLock()) return error.SessionBusy;
-        defer self.config_mutex.unlock(self.io);
+        defer if (is_mcp_key) self.state_op_mutex.unlock(self.io);
 
-        if (std.mem.eql(u8, key, "provider")) {
+        self.lockConfig();
+        defer self.unlockConfig();
+
+        if (is_mcp_key) {
+            if (self.isTurnActive() or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+                return error.SessionBusy;
+            }
+        }
+
+        if (std.mem.eql(u8, ckey, "provider")) {
             try self.selectProviderLocked(value, persist);
             return;
         }
+        if (std.mem.eql(u8, ckey, "effort")) {
+            const parsed_eff = ext_mod.ConfigStore.parseEffort(value) orelse return error.InvalidConfigValue;
+            try self.selectEffortOnlyLocked(parsed_eff, persist);
+            return;
+        }
+        if (std.mem.eql(u8, ckey, "llm.endpoint") and std.mem.trim(u8, value, " \t\r\n").len == 0) {
+            return error.InvalidConfigValue;
+        }
+
+        var rb_opt: ?ConfigSetRollback = if (persist) try ConfigSetRollback.capture(self, ckey) else null;
+        errdefer if (rb_opt) |*rb| rb.restoreAndDeinit(self);
+
+        const is_provider_base_url = std.mem.eql(u8, std.mem.trim(u8, key, " \t\r\n"), "provider.base_url");
+        const prev_prov_opt: ?[]u8 = if (std.mem.eql(u8, ckey, "model")) try l0.dupe(u8, self.sessionProviderId()) else null;
+        defer if (prev_prov_opt) |pp| l0.free(pp);
+        const prev_base_url_opt: ?[]u8 = if (std.mem.eql(u8, ckey, "llm.endpoint")) try l0.dupe(u8, self.activeProviderBaseUrlLocked()) else null;
+        defer if (prev_base_url_opt) |pb| l0.free(pb);
+        const retain_env_key = std.mem.eql(u8, ckey, "llm.endpoint") and
+            (if (self.ext.config.provenance.get("llm.api_key")) |pr| pr.source == .env else false);
+        const env_key_copy: ?[]u8 = if (retain_env_key and self.ext.config.api_key.len > 0) try l0.dupe(u8, self.ext.config.api_key) else null;
+        defer if (env_key_copy) |ek| {
+            @memset(ek, 0);
+            l0.free(ek);
+        };
+
         try self.ext.config.setKey(key, value, .cli);
-        if (std.mem.startsWith(u8, key, "mcp.")) {
+
+        var invalidate_prov_cache = false;
+        var cleared_stored_provider_key = false;
+        if (std.mem.eql(u8, ckey, "model")) {
+            const act_pid = self.ext.config.active_provider;
+            if (self.ext.config.getModelProfileForProviderExact(act_pid, self.ext.config.model)) |rp| {
+                if (isManualLiteralProfileCollision(&self.ext.config, act_pid, self.ext.config.model, rp)) {
+                    const escaped_spec = try self.ext.config.wireSelectionSpecAlloc(l0, act_pid, self.ext.config.model);
+                    defer l0.free(escaped_spec);
+                    try self.ext.config.setModel(act_pid, escaped_spec, .cli);
+                }
+            }
+            const provider_changed = !std.mem.eql(u8, prev_prov_opt.?, self.ext.config.active_provider);
+            const resolved_id = self.ext.config.resolveConfiguredFirstWireModelOrSpec(self.ext.config.active_provider, self.ext.config.model);
+            const update_ep = self.endpoint_from_ext or provider_changed;
+            const update_key = provider_changed or (self.api_key_from_ext and !std.mem.eql(u8, self.cfg.api_key, self.ext.config.api_key));
+            var ep_dup_opt: ?[]u8 = null;
+            errdefer if (ep_dup_opt) |e| l0.free(e);
+            var key_dup_opt: ?[]u8 = null;
+            errdefer if (key_dup_opt) |k| {
+                @memset(k, 0);
+                l0.free(k);
+            };
+            if (update_ep) {
+                ep_dup_opt = try l0.dupe(u8, self.ext.config.effectiveEndpointForModelAndWire(self.ext.config.model, resolved_id));
+            }
+            if (update_key) {
+                key_dup_opt = try l0.dupe(u8, self.ext.config.api_key);
+            }
+            const model_dup = try l0.dupe(u8, resolved_id);
+            errdefer l0.free(model_dup);
+            const spec_dup = try l0.dupe(u8, self.ext.config.model);
+
+            if (ep_dup_opt) |e| {
+                if (self.owned_endpoint) |old| l0.free(old);
+                self.owned_endpoint = e;
+                self.cfg.endpoint_url = e;
+                self.endpoint_from_ext = true;
+                self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+                ep_dup_opt = null;
+            }
+            if (key_dup_opt) |kd| {
+                if (self.owned_api_key) |old| {
+                    @memset(old, 0);
+                    l0.free(old);
+                }
+                self.owned_api_key = kd;
+                self.cfg.api_key = kd;
+                self.api_key_from_ext = true;
+                key_dup_opt = null;
+            }
+            if (self.owned_model) |old| l0.free(old);
+            self.owned_model = model_dup;
+            self.cfg.model = model_dup;
+            if (self.owned_model_spec) |old_s| l0.free(old_s);
+            self.owned_model_spec = spec_dup;
+            self.model_from_ext = true;
+            if (self.owned_provider_id) |old_p| {
+                l0.free(old_p);
+                self.owned_provider_id = null;
+            }
+            self.context_window_from_profile = true;
+            self.syncCapabilitiesFromProfile(true);
+        } else if (std.mem.eql(u8, ckey, "llm.endpoint")) {
+            if (is_provider_base_url or persist or !self.ext.config.explicit_endpoint_override) {
+                const clear_stored = retain_env_key and !ext_mod.ConfigStore.endpointsEquivalent(self.ext.config.endpoint, prev_base_url_opt.?);
+                cleared_stored_provider_key = clear_stored;
+                try self.ext.config.upsertProvider(self.ext.config.active_provider, self.ext.config.endpoint, if (clear_stored) "" else null, null, .cli);
+                if (env_key_copy) |ek| {
+                    try self.ext.config.setKey("provider.api_key", ek, .cli);
+                    if (self.ext.config.provenance.getPtr("llm.api_key")) |pr| pr.source = .env;
+                }
+            }
+            invalidate_prov_cache = true;
+            const ep_dup = try l0.dupe(u8, self.ext.config.effectiveEndpointForModelAndWire(self.activeModelSpec(), self.cfg.model));
+            errdefer l0.free(ep_dup);
+            var key_dup_opt: ?[]u8 = if (self.api_key_from_ext and !std.mem.eql(u8, self.cfg.api_key, self.ext.config.api_key))
+                try l0.dupe(u8, self.ext.config.api_key)
+            else
+                null;
+            errdefer if (key_dup_opt) |kd| {
+                @memset(kd, 0);
+                l0.free(kd);
+            };
+            if (self.owned_endpoint) |old| l0.free(old);
+            self.owned_endpoint = ep_dup;
+            self.cfg.endpoint_url = ep_dup;
+            self.endpoint_from_ext = true;
+            self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+            if (key_dup_opt) |kd| {
+                if (self.owned_api_key) |old| {
+                    @memset(old, 0);
+                    l0.free(old);
+                }
+                self.owned_api_key = kd;
+                self.cfg.api_key = kd;
+                key_dup_opt = null;
+            }
+            self.syncCapabilitiesFromProfile(self.context_window_from_profile);
+        } else if (std.mem.eql(u8, ckey, "llm.api_key")) {
+            if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
+                if (p.base_url.len > 0) {
+                    try self.ext.config.upsertProvider(p.id, p.base_url, self.ext.config.api_key, p.auth, .cli);
+                } else {
+                    try self.ext.config.setProviderApiKey(p.id, self.ext.config.api_key, .cli);
+                }
+                invalidate_prov_cache = true;
+            }
+            const key_dup = try l0.dupe(u8, self.ext.config.api_key);
+            if (self.owned_api_key) |old| {
+                @memset(old, 0);
+                l0.free(old);
+            }
+            self.owned_api_key = key_dup;
+            self.cfg.api_key = key_dup;
+            self.api_key_from_ext = true;
+        } else if (std.mem.eql(u8, ckey, "compaction.enabled")) {
+            self.compaction_enabled_from_ext = true;
+            self.cfg.compaction_enabled = self.ext.config.compaction_enabled;
+        } else if (std.mem.eql(u8, ckey, "compaction.reserve_tokens")) {
+            self.reserve_tokens_from_ext = true;
+            self.cfg.reserve_tokens = self.ext.config.compaction_reserve_tokens;
+        } else if (std.mem.eql(u8, ckey, "compaction.keep_recent_tokens")) {
+            self.keep_recent_tokens_from_ext = true;
+            self.cfg.keep_recent_tokens = self.ext.config.compaction_keep_recent_tokens;
+        }
+
+        if (persist) {
+            if (std.mem.eql(u8, ckey, "llm.api_key") or cleared_stored_provider_key) {
+                try self.ext.config.saveGlobalConfig(self.io);
+            } else {
+                try self.ext.config.saveSelection(self.io);
+            }
+        }
+        if (is_mcp_key) {
             _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
             self.mcp_restart_required = self.ext.config.mcp_enabled and
                 self.reg.frozen and
@@ -3476,80 +4800,170 @@ pub const Session = struct {
                 updateMcpStatusSnapshotLocked(self, self.ext.config.mcp_enabled);
             }
         }
-
-        if (std.mem.eql(u8, key, "model")) {
-            if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
-                const ep_dup = try l0.dupe(u8, p.base_url);
-                errdefer l0.free(ep_dup);
-                const key_dup = try l0.dupe(u8, p.api_key);
-
-                if (self.owned_endpoint) |old| l0.free(old);
-                self.owned_endpoint = ep_dup;
-                self.cfg.endpoint_url = ep_dup;
-
-                if (self.owned_api_key) |old| l0.free(old);
-                self.owned_api_key = key_dup;
-                self.cfg.api_key = key_dup;
-            }
-            const resolved_id: []const u8 = if (self.lookupModelProfile(self.ext.config.model)) |p|
-                p.api_model_id
-            else
-                self.ext.config.model;
-            const model_dup = try l0.dupe(u8, resolved_id);
-            if (self.owned_model) |old| l0.free(old);
-            self.owned_model = model_dup;
-            self.cfg.model = model_dup;
-            self.syncCapabilitiesFromProfile(true);
-        } else if (std.mem.eql(u8, key, "effort")) {
-            self.cfg.reasoning_effort = null;
-            if (self.owned_reasoning_effort) |old| {
-                l0.free(old);
-                self.owned_reasoning_effort = null;
-            }
-            self.active_effort = if (!self.active_supports_reasoning) .off else self.ext.config.effort;
-        } else if (std.mem.eql(u8, key, "llm.endpoint") or std.mem.eql(u8, key, "provider.base_url")) {
-            try self.ext.config.upsertProvider(self.ext.config.active_provider, self.ext.config.endpoint, null, null, .cli);
+        if (invalidate_prov_cache) {
             invalidateModelRefreshCacheLocked(self, self.ext.config.active_provider);
-            const ep_dup = try l0.dupe(u8, self.ext.config.endpoint);
-            if (self.owned_endpoint) |old| l0.free(old);
-            self.owned_endpoint = ep_dup;
-            self.cfg.endpoint_url = ep_dup;
-        } else if (std.mem.eql(u8, key, "llm.api_key") or std.mem.eql(u8, key, "api_key") or std.mem.eql(u8, key, "provider.api_key")) {
-            if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
-                try self.ext.config.upsertProvider(p.id, p.base_url, self.ext.config.api_key, p.auth, .cli);
-                invalidateModelRefreshCacheLocked(self, p.id);
-            }
-            const key_dup = try l0.dupe(u8, self.ext.config.api_key);
-            if (self.owned_api_key) |old| l0.free(old);
-            self.owned_api_key = key_dup;
-            self.cfg.api_key = key_dup;
-        } else if (std.mem.eql(u8, key, "compaction.enabled")) {
-            self.cfg.compaction_enabled = self.ext.config.compaction_enabled;
-        } else if (std.mem.eql(u8, key, "compaction.reserve_tokens")) {
-            self.cfg.reserve_tokens = self.ext.config.compaction_reserve_tokens;
-        } else if (std.mem.eql(u8, key, "compaction.keep_recent_tokens")) {
-            self.cfg.keep_recent_tokens = self.ext.config.compaction_keep_recent_tokens;
         }
+        if (rb_opt) |*rb| {
+            rb.deinit(&self.ext.config);
+            rb_opt = null;
+        }
+    }
 
-        if (persist) {
-            try self.ext.config.saveGlobalConfig(self.io);
+    fn lockConfig(self: *Session) void {
+        self.config_mutex.lockUncancelable(self.io);
+        self.ext.catalog_mutex.lockUncancelable(self.io);
+    }
+
+    fn unlockConfig(self: *Session) void {
+        self.ext.catalog_mutex.unlock(self.io);
+        self.config_mutex.unlock(self.io);
+    }
+
+    fn sessionProviderId(self: *const Session) []const u8 {
+        return self.owned_provider_id orelse self.ext.config.active_provider;
+    }
+
+    fn isManualLiteralProfileCollision(
+        cfg: *const ext_mod.ConfigStore,
+        pid: []const u8,
+        model_id: []const u8,
+        rp: ext_mod.ModelProfile,
+    ) bool {
+        if (rp.configured) return false;
+        const pp = cfg.getProvider(pid) orelse return false;
+        if (pp.manual_model.len == 0 or !std.mem.eql(u8, pp.manual_model, model_id)) return false;
+        return !std.mem.eql(u8, rp.api_model_id, model_id) or !cfg.profileUsesBaseProviderEndpoint(pid, rp);
+    }
+
+    fn resolveSubagentRoutingLocked(
+        self: *const Session,
+        target_pid: []const u8,
+        spec_src: []const u8,
+        wire_src: []const u8,
+        explicit_model: bool,
+    ) error{ ProviderNotFound, ProviderDisabled }!struct {
+        endpoint_url: []const u8,
+        api_key: []const u8,
+        endpoint_from_ext: bool,
+        explicit_endpoint_override: bool,
+    } {
+        const parent_pid = self.sessionProviderId();
+        const same_prov = std.mem.eql(u8, target_pid, parent_pid);
+        const is_ext_active = std.mem.eql(u8, target_pid, self.ext.config.active_provider);
+        const same_prov_override = same_prov and (self.explicit_endpoint_override or (is_ext_active and self.ext.config.explicit_endpoint_override));
+        const prov_opt = self.ext.config.getProvider(target_pid);
+        if (prov_opt) |prov| {
+            if (!prov.enabled) return error.ProviderDisabled;
+        } else if (!same_prov) {
+            return error.ProviderNotFound;
         }
+        const key_src: []const u8 = if (same_prov)
+            self.cfg.api_key
+        else if (is_ext_active)
+            self.ext.config.api_key
+        else
+            prov_opt.?.api_key;
+        if (!explicit_model) {
+            return .{
+                .endpoint_url = self.cfg.endpoint_url,
+                .api_key = key_src,
+                .endpoint_from_ext = self.endpoint_from_ext,
+                .explicit_endpoint_override = same_prov_override,
+            };
+        }
+        if (same_prov and !self.endpoint_from_ext) {
+            return .{
+                .endpoint_url = self.cfg.endpoint_url,
+                .api_key = key_src,
+                .endpoint_from_ext = false,
+                .explicit_endpoint_override = false,
+            };
+        }
+        if (same_prov_override) {
+            return .{
+                .endpoint_url = self.cfg.endpoint_url,
+                .api_key = key_src,
+                .endpoint_from_ext = self.endpoint_from_ext,
+                .explicit_endpoint_override = true,
+            };
+        }
+        if (is_ext_active and self.ext.config.explicit_endpoint_override) {
+            return .{
+                .endpoint_url = self.ext.config.endpoint,
+                .api_key = key_src,
+                .endpoint_from_ext = true,
+                .explicit_endpoint_override = true,
+            };
+        }
+        if (self.ext.config.getModelProfileForProviderMatchingWire(target_pid, spec_src, wire_src)) |prof| {
+            if (prof.endpoint) |ep| {
+                if (ep.len > 0) {
+                    return .{
+                        .endpoint_url = ep,
+                        .api_key = key_src,
+                        .endpoint_from_ext = true,
+                        .explicit_endpoint_override = false,
+                    };
+                }
+            }
+        }
+        if (prov_opt) |prov| {
+            if (prov.base_url.len > 0) {
+                return .{
+                    .endpoint_url = prov.base_url,
+                    .api_key = key_src,
+                    .endpoint_from_ext = true,
+                    .explicit_endpoint_override = false,
+                };
+            }
+        }
+        return .{
+            .endpoint_url = if (is_ext_active) self.ext.config.endpoint else if (same_prov) self.cfg.endpoint_url else "",
+            .api_key = key_src,
+            .endpoint_from_ext = if (same_prov) self.endpoint_from_ext else true,
+            .explicit_endpoint_override = false,
+        };
+    }
+
+    fn activeModelSpec(self: *const Session) []const u8 {
+        return self.owned_model_spec orelse self.cfg.model;
     }
 
     fn lookupModelProfile(self: *const Session, id_or_alias: []const u8) ?ext_mod.ModelProfile {
-        return self.ext.config.getModelProfileForProvider(self.ext.config.active_provider, id_or_alias);
+        return self.ext.config.getModelProfileForProviderMatchingWire(self.sessionProviderId(), id_or_alias, self.cfg.model);
     }
 
     fn syncCapabilitiesFromProfile(self: *Session, update_context_window: bool) void {
-        if (self.lookupModelProfile(self.cfg.model)) |prof| {
+        if (self.lookupModelProfile(self.activeModelSpec())) |prof| {
             if (update_context_window) self.cfg.context_window = prof.context_window;
             self.active_max_output_tokens = prof.max_output_tokens;
+            if (self.max_tokens_output_from_profile) self.cfg.max_tokens_output = prof.max_output_tokens;
             self.active_supports_vision = prof.supports_vision;
             self.active_supports_reasoning = prof.supports_reasoning_effort;
             if (!prof.supports_reasoning_effort) {
+                if (self.active_effort != .off) self.effort_clamped_by_model = true;
                 self.active_effort = .off;
+            } else if (self.active_effort == .off and self.effort_clamped_by_model) {
+                self.active_effort = if (self.ext.config.effort != .off) self.ext.config.effort else prof.default_effort;
+                self.effort_clamped_by_model = false;
+            }
+        } else {
+            if (update_context_window) self.cfg.context_window = ext_mod.default_context_window;
+            self.active_max_output_tokens = ext_mod.default_max_output_tokens;
+            if (self.max_tokens_output_from_profile) self.cfg.max_tokens_output = ext_mod.default_max_output_tokens;
+            self.active_supports_vision = true;
+            self.active_supports_reasoning = true;
+            if (self.active_effort == .off and self.effort_clamped_by_model) {
+                self.active_effort = if (self.ext.config.effort != .off) self.ext.config.effort else .high;
+                self.effort_clamped_by_model = false;
             }
         }
+    }
+
+    fn syncCompactionConfigFromExtLocked(self: *Session) void {
+        if (self.compaction_enabled_from_ext) self.cfg.compaction_enabled = self.ext.config.compaction_enabled;
+        if (self.reserve_tokens_from_ext) self.cfg.reserve_tokens = self.ext.config.compaction_reserve_tokens;
+        if (self.keep_recent_tokens_from_ext) self.cfg.keep_recent_tokens = self.ext.config.compaction_keep_recent_tokens;
     }
 
     /// 向 L1 尾部追加动态运行态注记（如 `<skills_delta>` / `<skill>` / `<plan_mode>`），严禁修改 L0。
@@ -3658,33 +5072,34 @@ pub const Session = struct {
         };
     }
 
-    /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
-    pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+    /// Report returned by `Session.reloadExtensions`. `delta` is `owned_transfer`.
+    pub const SessionReloadReport = struct {
+        /// owned_transfer: concatenated `<skills_delta/>` and `<mcp_delta/>` L1 notes (empty if neither).
+        delta: []u8,
+        /// True when any plugin, hook, command, agent, skill, or MCP configuration changed.
+        changed: bool,
+    };
+
+    /// 重扫技能、插件、规则钩子、`.plugin` 默认配置与受信任 `mcp.json`；
+    /// 同一只读锁内完成全部新状态预演后再原子提交，向 L1 尾部仅追加变更的 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权或保留额外引用）；返回值 `.delta` 为 `owned_transfer`（由 `alloc` 分配）。
+    pub fn reloadExtensions(self: *Session, alloc: std.mem.Allocator) !SessionReloadReport {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
-        if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+        if (self.parent_session != null or self.isTurnActive() or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
             return error.SessionBusy;
         }
         if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
-        self.mcp_mutex.unlock(self.io);
+        defer self.mcp_mutex.unlock(self.io);
 
-        const skills_delta = try self.ext.reloadSkillsDelta(self.io, alloc);
-        defer alloc.free(skills_delta);
-        if (skills_delta.len > 0) {
-            try self.appendL1TailNote(skills_delta);
-        }
+        return reloadExtensionsLocked(self, alloc);
+    }
 
-        const mcp_delta = try reloadSessionMcpDelta(self, alloc);
-        defer alloc.free(mcp_delta);
-        if (mcp_delta.len > 0) {
-            try self.appendL1TailNote(mcp_delta);
-        }
-
-        if (skills_delta.len > 0 and mcp_delta.len > 0) {
-            return alloc.print("{s}\n{s}", .{ skills_delta, mcp_delta });
-        }
-        if (mcp_delta.len > 0) return alloc.dupe(u8, mcp_delta);
-        return alloc.dupe(u8, skills_delta);
+    /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权或保留额外引用）；返回 `owned_transfer` 切片（由 `alloc` 分配）。
+    pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        const rep = try self.reloadExtensions(alloc);
+        return rep.delta;
     }
 
     /// 返回当前 MCP 运行状态与受信任服务列表 JSON（零子进程启动；owned_transfer）。
@@ -4743,6 +6158,141 @@ pub const Session = struct {
         defer self.state_op_mutex.unlock(self.io);
         try self.requireIdleForSwitch();
 
+        const lock_mcp = (self.parent_session == null);
+        if (lock_mcp) {
+            if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
+        }
+        defer if (lock_mcp) self.mcp_mutex.unlock(self.io);
+
+        self.lockConfig();
+        defer self.unlockConfig();
+
+        var staged_ext_opt: ?ext_mod.StagedExtReload = if (self.parent_session == null)
+            try self.ext.stageReloadBounded(self.io, l0, 500)
+        else
+            null;
+        defer if (staged_ext_opt) |*se| se.deinit(self.ext.l0, l0);
+
+        const next_mcp_enabled = if (staged_ext_opt) |*se| se.effectiveMcpEnabled(self.ext) else self.ext.config.mcp_enabled;
+        var staged_mcp: ?*ext_mod.McpManager = null;
+        errdefer if (staged_mcp) |m| {
+            m.deinit();
+            l0.destroy(m);
+        };
+        var staged_mcp_err: []const u8 = "";
+
+        if (staged_ext_opt) |*se| {
+            if (next_mcp_enabled) {
+                if (self.ext.global_dir.len == 0) {
+                    staged_mcp_err = "UntrustedConfigRoot";
+                } else if (self.ext.loadMcpRegistryFromStaged(self.io, se)) |reg_val| {
+                    var reg = reg_val;
+                    const mgr_ptr = l0.create(ext_mod.McpManager) catch |err| {
+                        reg.deinit();
+                        return err;
+                    };
+                    mgr_ptr.* = ext_mod.McpManager.init(l0, self.io, reg, self.ext.hostEnv(), .{}) catch |err| {
+                        l0.destroy(mgr_ptr);
+                        return err;
+                    };
+                    staged_mcp = mgr_ptr;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        staged_mcp_err = @errorName(err);
+                    },
+                }
+            }
+        }
+
+        var eff_cfg_for_new = self.cfg;
+        var staged_model_dup: ?[]u8 = null;
+        errdefer if (staged_model_dup) |md| l0.free(md);
+        var staged_spec_dup: ?[]u8 = null;
+        errdefer if (staged_spec_dup) |sd| l0.free(sd);
+        var staged_ext_cfg_model_dup: ?[]u8 = null;
+        errdefer if (staged_ext_cfg_model_dup) |em| self.ext.config.l0.free(em);
+        var staged_endpoint_dup: ?[]u8 = null;
+        errdefer if (staged_endpoint_dup) |ed| l0.free(ed);
+        if (self.model_from_ext) {
+            const target_prov_src: ext_mod.ConfigSource = if (staged_ext_opt) |*se|
+                se.effectiveModelProvenance(self.ext)
+            else if (self.ext.config.provenance.get("model")) |pr|
+                pr.source
+            else
+                .builtin;
+            const active_pid = self.ext.config.active_provider;
+            const raw_target_spec: ?[]const u8 = if (staged_ext_opt) |*se|
+                (se.effectiveModel(self.ext) orelse self.ext.config.model)
+            else
+                self.ext.config.model;
+            const builtin_is_configured = if (raw_target_spec) |rts|
+                (if (self.ext.config.getModelProfileForProviderExact(active_pid, rts)) |bp| bp.configured else false)
+            else
+                false;
+            const manual_fallback: ?[]const u8 = if (target_prov_src == .builtin and !builtin_is_configured) blk_mf: {
+                const ap = self.ext.config.getProvider(active_pid) orelse break :blk_mf null;
+                if (ap.enabled and ap.manual_model.len > 0 and !self.ext.config.hasDiscoveredModelsForProvider(active_pid)) {
+                    break :blk_mf ap.manual_model;
+                }
+                break :blk_mf null;
+            } else null;
+            if (manual_fallback) |manual_raw| {
+                const manual_spec = try self.ext.config.wireSelectionSpecAlloc(l0, active_pid, manual_raw);
+                defer l0.free(manual_spec);
+                staged_ext_cfg_model_dup = try self.ext.config.l0.dupe(u8, manual_spec);
+                if (!std.mem.eql(u8, manual_spec, self.activeModelSpec()) or !std.mem.eql(u8, manual_raw, self.cfg.model)) {
+                    const resolved_id = self.ext.config.resolveConfiguredFirstWireModelOrSpec(active_pid, manual_spec);
+                    const mdup = try l0.dupe(u8, resolved_id);
+                    errdefer l0.free(mdup);
+                    const sdup = try l0.dupe(u8, manual_spec);
+                    staged_model_dup = mdup;
+                    staged_spec_dup = sdup;
+                    eff_cfg_for_new.model = mdup;
+                }
+            } else {
+                if (raw_target_spec) |raw_next_spec| {
+                    if (!std.mem.eql(u8, raw_next_spec, self.activeModelSpec())) {
+                        const resolved_id = self.ext.config.resolveConfiguredFirstWireModelOrSpec(active_pid, raw_next_spec);
+                        const mdup = try l0.dupe(u8, resolved_id);
+                        errdefer l0.free(mdup);
+                        const sdup = try l0.dupe(u8, raw_next_spec);
+                        staged_model_dup = mdup;
+                        staged_spec_dup = sdup;
+                        eff_cfg_for_new.model = mdup;
+                    }
+                }
+            }
+        }
+        if (self.endpoint_from_ext) {
+            const next_spec = staged_spec_dup orelse self.activeModelSpec();
+            const eff_ep = self.ext.config.effectiveEndpointForModelAndWire(next_spec, eff_cfg_for_new.model);
+            const edup = try l0.dupe(u8, eff_ep);
+            staged_endpoint_dup = edup;
+            eff_cfg_for_new.endpoint_url = edup;
+        }
+        const rebuilt_l0 = buildFrozenSystemPromptWithStaged(
+            l0,
+            self.io,
+            eff_cfg_for_new,
+            self.ext,
+            if (staged_ext_opt) |*se| se else null,
+            self.reg,
+            self.l0_tools_json,
+        ) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
+        var staged_l0_prompt: ?[]u8 = rebuilt_l0.prompt;
+        errdefer if (staged_l0_prompt) |sp| l0.free(sp);
+        if (self.shared) |sr| {
+            _ = try sr.prefixes.getOrPut(self.io, rebuilt_l0.prompt, self.l0_tools_json, rebuilt_l0.breakdown);
+        }
+        const prompt_changed = !std.mem.eql(u8, self.l0_system_prompt, rebuilt_l0.prompt);
+        if (prompt_changed) {
+            try self.retired_l0_prompts.ensureUnusedCapacity(l0, 1);
+        }
+
         var acquired: ?AcquiredNewWal = null;
         errdefer if (acquired) |*a| {
             a.wal.deinit(self.io);
@@ -4751,7 +6301,7 @@ pub const Session = struct {
         };
 
         if (self.sessions_dir_owned.len > 0) {
-            try std.Io.Dir.cwd().createDirPath(self.io, self.sessions_dir_owned);
+            _ = try std.Io.Dir.createDirPathStatus(.cwd(), self.io, self.sessions_dir_owned, .fromMode(0o700));
             var attempt: usize = 0;
             while (attempt < 32) : (attempt += 1) {
                 const seq_num = self.next_session_seq;
@@ -4765,6 +6315,52 @@ pub const Session = struct {
             }
             if (acquired == null) return error.PathAlreadyExists;
         }
+
+        // Infallible commit phase: publish staged extension reload, prompt, model/caps/compaction, WAL, and MCP together.
+        if (staged_ext_opt) |*se| {
+            self.ext.commitStagedReload(self.io, l0, se);
+        }
+        if (staged_ext_cfg_model_dup) |em| {
+            if (self.ext.config.model.len > 0) self.ext.config.l0.free(self.ext.config.model);
+            self.ext.config.model = em;
+            staged_ext_cfg_model_dup = null;
+        }
+        if (prompt_changed) {
+            self.retired_l0_prompts.appendAssumeCapacity(self.l0_system_prompt);
+            self.l0_system_prompt = staged_l0_prompt.?;
+            staged_l0_prompt = null;
+        } else {
+            l0.free(staged_l0_prompt.?);
+            staged_l0_prompt = null;
+        }
+        self.l0_prefix_sha256 = rebuilt_l0.breakdown.sha256;
+        self.l0_breakdown = rebuilt_l0.breakdown;
+        if (staged_model_dup) |md| {
+            if (self.owned_model) |old| l0.free(old);
+            self.owned_model = md;
+            self.cfg.model = md;
+            staged_model_dup = null;
+        }
+        if (staged_spec_dup) |sd| {
+            if (self.owned_model_spec) |old_s| l0.free(old_s);
+            self.owned_model_spec = sd;
+            staged_spec_dup = null;
+        }
+        if (staged_endpoint_dup) |ed| {
+            if (self.owned_endpoint) |old_e| l0.free(old_e);
+            self.owned_endpoint = ed;
+            self.cfg.endpoint_url = ed;
+            staged_endpoint_dup = null;
+        }
+        if (self.owned_provider_id == null) {
+            self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+        }
+        self.syncCompactionConfigFromExtLocked();
+        if (self.cfg.reasoning_effort == null) {
+            self.active_effort = self.ext.config.effort;
+            self.effort_clamped_by_model = false;
+        }
+        self.syncCapabilitiesFromProfile(self.context_window_from_profile);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
         const old_path = self.active_wal_path;
@@ -4807,7 +6403,29 @@ pub const Session = struct {
             self.last_cache_n = 0;
             self.session_total_tokens = 0;
         }
-        resetPerSessionRuntimeState(self);
+        resetPerSessionRuntimeStateNoMcp(self);
+        if (self.parent_session == null) {
+            _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
+            if (self.mcp) |old_mgr| {
+                old_mgr.deinit();
+                l0.destroy(old_mgr);
+                self.mcp = null;
+            }
+            self.mcp = staged_mcp;
+            staged_mcp = null;
+            setMcpLoadErrorLocked(self, staged_mcp_err);
+            self.mcp_restart_required = next_mcp_enabled and
+                self.reg.frozen and
+                !self.reg.minimal and
+                self.reg.profile != .minimal and
+                !self.reg.contains("mcp_search");
+            updateMcpStatusSnapshotLocked(self, next_mcp_enabled);
+        } else {
+            self.mcp_mutex.lockUncancelable(self.io);
+            defer self.mcp_mutex.unlock(self.io);
+            if (self.mcp) |m| m.onSessionReset();
+            updateMcpStatusSnapshotLocked(self, self.ext.config.mcp_enabled);
+        }
     }
 
     const max_export_transcript_bytes: usize = 4 * 1024 * 1024;
@@ -5724,8 +7342,8 @@ fn stageWalHydrationFromRecordsWithBlobs(
     defer l0.free(active_idxs);
 
     const default_keep_recent = blk: {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         break :blk self.cfg.keep_recent_tokens;
     };
 
@@ -6138,6 +7756,14 @@ fn resetDelegationStateForRootSwitch(self: *Session) void {
 }
 
 fn resetPerSessionRuntimeState(self: *Session) void {
+    resetPerSessionRuntimeStateNoMcp(self);
+    self.mcp_mutex.lockUncancelable(self.io);
+    if (self.mcp) |m| m.onSessionReset();
+    updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
+    self.mcp_mutex.unlock(self.io);
+}
+
+fn resetPerSessionRuntimeStateNoMcp(self: *Session) void {
     resetDelegationStateForRootSwitch(self);
     const l0 = self.allocs.l0;
     {
@@ -6165,10 +7791,6 @@ fn resetPerSessionRuntimeState(self: *Session) void {
     var sat_it = self.session_allowed_tools.iterator();
     while (sat_it.next()) |e| l0.free(e.key_ptr.*);
     self.session_allowed_tools.clearRetainingCapacity();
-    self.mcp_mutex.lockUncancelable(self.io);
-    if (self.mcp) |m| m.onSessionReset();
-    updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
-    self.mcp_mutex.unlock(self.io);
     self.jobs.clearSessionTracking();
 }
 
@@ -7078,11 +8700,78 @@ fn createInternalWithPreopenedWal(
         null;
     errdefer if (role_prompt_copy) |rpc| l0.free(rpc);
 
+    const owned_proj_ctx: ?[]u8 = if (cfg.project_context) |pc| try l0.dupe(u8, pc) else null;
+    errdefer if (owned_proj_ctx) |pc| l0.free(pc);
+
+    const owned_mem_idx: ?[]u8 = if (cfg.memory_index) |mi| try l0.dupe(u8, mi) else null;
+    errdefer if (owned_mem_idx) |mi| l0.free(mi);
+
     const resolved_cwd = try resolveInitialSessionWorkspace(io, l0, cfg.cwd, ext.cwd);
     errdefer l0.free(resolved_cwd);
 
+    const init_ext_snap = blk: {
+        ext.catalog_mutex.lockUncancelable(io);
+        defer ext.catalog_mutex.unlock(io);
+
+        const owned_initial_provider: ?[]u8 = if (cfg.provider_id) |pid|
+            if (pid.len > 0) try l0.dupe(u8, pid) else null
+        else
+            null;
+        errdefer if (owned_initial_provider) |p| l0.free(p);
+        const eff_initial_provider = owned_initial_provider orelse ext.config.active_provider;
+
+        const raw_initial_spec = cfg.model_spec orelse cfg.model;
+        const model_from_ext = (cfg.lineage == null and std.mem.eql(u8, raw_initial_spec, ext.config.model));
+        const endpoint_from_ext = cfg.endpoint_from_ext_override orelse (cfg.lineage == null and std.mem.eql(u8, cfg.endpoint_url, ext.config.effectiveEndpoint()));
+        const api_key_from_ext = (cfg.lineage == null and std.mem.eql(u8, cfg.api_key, ext.config.api_key));
+        const explicit_endpoint_override = cfg.explicit_endpoint_override_snap orelse (std.mem.eql(u8, eff_initial_provider, ext.config.active_provider) and ext.config.explicit_endpoint_override);
+        const initial_api_model: []const u8 = if (cfg.lineage == null)
+            ext.config.resolveConfiguredFirstWireModelOrSpec(eff_initial_provider, raw_initial_spec)
+        else
+            cfg.model;
+        const owned_initial_model = try l0.dupe(u8, initial_api_model);
+        errdefer l0.free(owned_initial_model);
+        const owned_initial_spec = try l0.dupe(u8, raw_initial_spec);
+        errdefer l0.free(owned_initial_spec);
+        break :blk .{
+            .owned_initial_provider = owned_initial_provider,
+            .owned_initial_model = owned_initial_model,
+            .owned_initial_spec = owned_initial_spec,
+            .model_from_ext = model_from_ext,
+            .endpoint_from_ext = endpoint_from_ext,
+            .api_key_from_ext = api_key_from_ext,
+            .explicit_endpoint_override = explicit_endpoint_override,
+            .compaction_enabled_from_ext = (cfg.compaction_enabled == ext.config.compaction_enabled),
+            .reserve_tokens_from_ext = (cfg.reserve_tokens == ext.config.compaction_reserve_tokens),
+            .keep_recent_tokens_from_ext = (cfg.keep_recent_tokens == ext.config.compaction_keep_recent_tokens),
+        };
+    };
+    const owned_initial_provider = init_ext_snap.owned_initial_provider;
+    errdefer if (owned_initial_provider) |p| l0.free(p);
+    const owned_initial_model = init_ext_snap.owned_initial_model;
+    errdefer l0.free(owned_initial_model);
+    const owned_initial_spec = init_ext_snap.owned_initial_spec;
+    errdefer l0.free(owned_initial_spec);
+    const owned_initial_endpoint = try l0.dupe(u8, cfg.endpoint_url);
+    errdefer l0.free(owned_initial_endpoint);
+    const owned_initial_api_key = try l0.dupe(u8, cfg.api_key);
+    errdefer {
+        @memset(owned_initial_api_key, 0);
+        l0.free(owned_initial_api_key);
+    }
+
     var eff_cfg_for_prompt = cfg;
+    eff_cfg_for_prompt.endpoint_url = owned_initial_endpoint;
+    eff_cfg_for_prompt.api_key = owned_initial_api_key;
+    eff_cfg_for_prompt.model = owned_initial_model;
+    eff_cfg_for_prompt.model_spec = null;
+    eff_cfg_for_prompt.provider_id = null;
+    eff_cfg_for_prompt.endpoint_from_ext_override = null;
+    eff_cfg_for_prompt.explicit_endpoint_override_snap = null;
+    eff_cfg_for_prompt.context_window_from_profile_override = null;
     eff_cfg_for_prompt.role_system_prompt = role_prompt_copy;
+    eff_cfg_for_prompt.project_context = owned_proj_ctx;
+    eff_cfg_for_prompt.memory_index = owned_mem_idx;
     eff_cfg_for_prompt.cwd = resolved_cwd;
     const owned_root_sid: []u8 = if (cfg.lineage == null and cfg.root_session_id.len > 0)
         try l0.dupe(u8, cfg.root_session_id)
@@ -7167,6 +8856,22 @@ fn createInternalWithPreopenedWal(
         .l0_tools_json = tools_json,
         .l0_prefix_sha256 = built.breakdown.sha256,
         .l0_breakdown = built.breakdown,
+        .owned_endpoint = owned_initial_endpoint,
+        .owned_api_key = owned_initial_api_key,
+        .owned_provider_id = owned_initial_provider,
+        .owned_model = owned_initial_model,
+        .owned_model_spec = owned_initial_spec,
+        .owned_project_context = owned_proj_ctx,
+        .owned_memory_index = owned_mem_idx,
+        .model_from_ext = init_ext_snap.model_from_ext,
+        .endpoint_from_ext = init_ext_snap.endpoint_from_ext,
+        .api_key_from_ext = init_ext_snap.api_key_from_ext,
+        .explicit_endpoint_override = init_ext_snap.explicit_endpoint_override,
+        .max_tokens_output_from_profile = cfg.max_tokens_output_from_profile,
+        .context_window_from_profile = cfg.context_window_from_profile_override orelse (cfg.context_window == ext_mod.default_context_window),
+        .compaction_enabled_from_ext = init_ext_snap.compaction_enabled_from_ext,
+        .reserve_tokens_from_ext = init_ext_snap.reserve_tokens_from_ext,
+        .keep_recent_tokens_from_ext = init_ext_snap.keep_recent_tokens_from_ext,
     };
     errdefer {
         s.jobs.deinit();
@@ -7178,23 +8883,28 @@ fn createInternalWithPreopenedWal(
     s.jobs.host_env = cfg.host_env;
     s.cancel_scope.attachCompatFlag(io, &s.interrupted);
     s.cancel_scope.attachWakeHook(io, sessionCancelWakeCb, s);
-    if (s.cfg.reasoning_effort) |re_str| {
-        if (std.mem.eql(u8, re_str, "off")) {
-            s.active_effort = .off;
-        } else if (std.mem.eql(u8, re_str, "low")) {
-            s.active_effort = .low;
-        } else if (std.mem.eql(u8, re_str, "medium")) {
-            s.active_effort = .medium;
-        } else if (std.mem.eql(u8, re_str, "high")) {
-            s.active_effort = .high;
-        } else if (std.mem.eql(u8, re_str, "xhigh")) {
-            s.active_effort = .xhigh;
+    const mcp_on = blk: {
+        ext.catalog_mutex.lockUncancelable(io);
+        defer ext.catalog_mutex.unlock(io);
+        if (s.cfg.reasoning_effort) |re_str| {
+            if (std.mem.eql(u8, re_str, "off")) {
+                s.active_effort = .off;
+            } else if (std.mem.eql(u8, re_str, "low")) {
+                s.active_effort = .low;
+            } else if (std.mem.eql(u8, re_str, "medium")) {
+                s.active_effort = .medium;
+            } else if (std.mem.eql(u8, re_str, "high")) {
+                s.active_effort = .high;
+            } else if (std.mem.eql(u8, re_str, "xhigh")) {
+                s.active_effort = .xhigh;
+            }
+        } else {
+            s.active_effort = ext.config.effort;
         }
-    } else {
-        s.active_effort = ext.config.effort;
-    }
-    s.syncCapabilitiesFromProfile(cfg.context_window == ext_mod.default_context_window);
-    if (ext.config.mcp_enabled) {
+        s.syncCapabilitiesFromProfile(s.context_window_from_profile);
+        break :blk ext.config.mcp_enabled;
+    };
+    if (mcp_on) {
         s.mcp_mutex.lockUncancelable(io);
         loadSessionMcpLocked(s);
         updateMcpStatusSnapshotLocked(s, true);
@@ -7246,13 +8956,24 @@ fn capMemoryIndex(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn loadProjectContextFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
+fn loadProjectContextFallbackWithStaged(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ext: *const ext_mod.ExtManager,
+    staged_opt: ?*const ext_mod.StagedExtReload,
+) ![]u8 {
     var scratch: std.heap.ArenaAllocator = .init(alloc);
     defer scratch.deinit();
-    const res = ext.loadProjectContextAlloc(io, scratch.allocator()) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return alloc.dupe(u8, "");
-    };
+    const res = if (staged_opt) |se|
+        se.loadStagedProjectContextAlloc(ext, io, scratch.allocator()) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return alloc.dupe(u8, "");
+        }
+    else
+        ext.loadProjectContextAlloc(io, scratch.allocator()) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return alloc.dupe(u8, "");
+        };
     return alloc.dupe(u8, res);
 }
 
@@ -7276,6 +8997,18 @@ fn buildFrozenSystemPrompt(
     io: std.Io,
     cfg: Config,
     ext: *const ext_mod.ExtManager,
+    reg: *const tools.Registry,
+    tools_json: []const u8,
+) !BuiltL0Prompt {
+    return buildFrozenSystemPromptWithStaged(l0, io, cfg, ext, null, reg, tools_json);
+}
+
+fn buildFrozenSystemPromptWithStaged(
+    l0: std.mem.Allocator,
+    io: std.Io,
+    cfg: Config,
+    ext: *const ext_mod.ExtManager,
+    staged_opt: ?*const ext_mod.StagedExtReload,
     reg: *const tools.Registry,
     tools_json: []const u8,
 ) !BuiltL0Prompt {
@@ -7319,7 +9052,7 @@ fn buildFrozenSystemPrompt(
         const proj_ctx: []u8 = if (cfg.project_context) |pc|
             try l0.dupe(u8, std.mem.trim(u8, pc, " \t\r\n"))
         else
-            try loadProjectContextFallback(io, l0, ext);
+            try loadProjectContextFallbackWithStaged(io, l0, ext, staged_opt);
         defer l0.free(proj_ctx);
 
         if (proj_ctx.len > 0) {
@@ -7332,8 +9065,9 @@ fn buildFrozenSystemPrompt(
     }
 
     var skills_index_bytes: usize = 0;
-    if (ext.skills.items.len > 0) {
-        const sorted_skills = try l0.dupe(ext_mod.SkillEntry, ext.skills.items);
+    const active_skills: []const ext_mod.SkillEntry = if (staged_opt) |se| se.stagedSkills() else ext.skills.items;
+    if (active_skills.len > 0) {
+        const sorted_skills = try l0.dupe(ext_mod.SkillEntry, active_skills);
         defer l0.free(sorted_skills);
         std.mem.sort(ext_mod.SkillEntry, sorted_skills, {}, struct {
             fn lt(_: void, a: ext_mod.SkillEntry, b: ext_mod.SkillEntry) bool {
@@ -8228,8 +9962,8 @@ const SafetyPolicySnapshot = struct {
 };
 
 fn getSafetyPolicySnapshot(self: *Session) SafetyPolicySnapshot {
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     var perm = self.ext.config.permission_mode;
     if (self.cfg.effective_permission_mode) |ep| perm = minPermMode(perm, ep);
     if (self.cfg.launch_permission_ceiling) |lc| perm = minPermMode(perm, lc);
@@ -9026,13 +10760,17 @@ fn clampUtf8Bytes(s: []const u8, max_bytes: usize) []const u8 {
     return s[0..i];
 }
 
-fn makeTurnAcceptedPayload(self: *const Session, alloc: std.mem.Allocator, prompt: []const u8, images: *const ImageSet) ![]u8 {
+fn makeTurnAcceptedPayload(self: *Session, alloc: std.mem.Allocator, prompt: []const u8, images: *const ImageSet) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
     try w.writer.writeAll("{\"prompt\":");
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(prompt, 8192), .{}, &w.writer);
     try w.writer.writeAll(",\"model\":");
-    try std.json.Stringify.encodeJsonString(self.ext.config.model, .{}, &w.writer);
+    {
+        self.lockConfig();
+        defer self.unlockConfig();
+        try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
+    }
     if (images.count > 0) {
         try w.writer.writeAll(",\"images\":[");
         for (images.items[0..images.count], 0..) |image, i| {
@@ -9582,8 +11320,8 @@ fn readVerifiedImage(self: *Session, alloc: std.mem.Allocator, ref: ImageRef) ![
 fn clipboardRef(self: *Session, path: []const u8) !?ImageRef {
     if (path.len != 30 or !std.mem.startsWith(u8, path, "paste-") or !std.mem.endsWith(u8, path, ".png")) return null;
     for (path[6..26]) |c| if (!std.ascii.isHex(c)) return null;
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     for (self.clipboard[0..@min(self.clipboard_count, self.clipboard.len)]) |*entry| {
         if (std.mem.eql(u8, &entry.name, path)) return entry.image;
     }
@@ -9651,9 +11389,9 @@ fn prepareReferences(self: *Session, arena: std.mem.Allocator, prompt: []const u
                 }
             }
             if (mimeForName(cand)) |mime| {
-                self.config_mutex.lockUncancelable(self.io);
+                self.lockConfig();
                 const supported = self.active_supports_vision;
-                self.config_mutex.unlock(self.io);
+                self.unlockConfig();
                 if (!supported) return error.ImageModelUnsupported;
                 const image = try clipboardRef(self, cand) orelse blk: {
                     const bytes = try loadImage(self, self.allocs.l0, cand);
@@ -11483,8 +13221,8 @@ fn executeTurnWithInput(
     _ = ref_arena.reset(.free_all);
 
     const init_cfg = blk: {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
+        self.lockConfig();
+        defer self.unlockConfig();
         break :blk .{
             .max_steps_per_turn = self.cfg.max_steps_per_turn,
             .max_budget_tokens = self.cfg.max_budget_tokens,
@@ -11560,8 +13298,8 @@ fn executeTurnLoop(
 
         // 两阶段上下文治理：正常 <80% 零开销零改动
         const compaction_enabled = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
+            self.lockConfig();
+            defer self.unlockConfig();
             break :blk self.cfg.compaction_enabled;
         };
         if (compaction_enabled and self.history.items.len > 0) {
@@ -11805,8 +13543,8 @@ const RuntimeConfigSnapshot = struct {
 };
 
 fn snapshotRuntimeConfig(self: *Session, alloc: std.mem.Allocator) !RuntimeConfigSnapshot {
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     const ep = try alloc.dupe(u8, self.cfg.endpoint_url);
     const ak = if (self.cfg.api_key.len > 0) try alloc.dupe(u8, self.cfg.api_key) else @as([]const u8, "");
     const md = try alloc.dupe(u8, self.cfg.model);
@@ -11837,8 +13575,8 @@ fn invalidateModelRefreshCacheLocked(self: *Session, pid: []const u8) void {
 }
 
 fn getPermissionMode(self: *Session) ext_mod.PermissionMode {
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     var perm = self.ext.config.permission_mode;
     if (self.cfg.effective_permission_mode) |ep| perm = minPermMode(perm, ep);
     if (self.cfg.launch_permission_ceiling) |lc| perm = minPermMode(perm, lc);
@@ -11846,14 +13584,14 @@ fn getPermissionMode(self: *Session) ext_mod.PermissionMode {
 }
 
 fn isInteractiveMode(self: *Session) bool {
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     return self.cfg.interactive_mode;
 }
 
 fn getMaxBudgetTokens(self: *Session) u64 {
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     return self.cfg.max_budget_tokens;
 }
 
@@ -12096,7 +13834,10 @@ fn prepareTailNote(l0: std.mem.Allocator, segments: *mem_mod.SegmentStore, turn_
         .content = content,
         .est_tokens = estimateTokens(text),
     };
-    try appendSerializedHistoryEntry(segments, l0, &note);
+    appendSerializedHistoryEntry(segments, l0, &note) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     return note;
 }
 
@@ -13155,7 +14896,7 @@ fn resolveSubagentConfigImpl(
     }
 
     const extra = extra_pending_spawns orelse 0;
-    {
+    const mb_snap = blk: {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
         var active_count: u32 = 0;
@@ -13164,20 +14905,28 @@ fn resolveSubagentConfigImpl(
         }
         if (active_count + extra >= self.cfg.max_active_children) return error.SubagentQuotaExceeded;
         if (self.total_spawns + extra >= self.cfg.max_total_spawns) return error.SubagentQuotaExceeded;
-    }
+        break :blk .{
+            .spawn_seq = self.total_spawns + 1 + extra,
+            .parent_tid = if (self.active_turn_id > 0) self.active_turn_id else (self.next_turn_id -| 1),
+        };
+    };
 
     const role_name: []const u8 = if (opts.role) |r|
         (if (r.len > 0) r else "explore")
     else
         "explore";
 
-    const role_def = self.ext.findAgentDef(role_name) orelse return error.UnknownAgentRole;
+    var rand_bytes: [4]u8 = undefined;
+    self.io.random(&rand_bytes);
+    const rand_val = std.mem.readInt(u32, &rand_bytes, .big);
+    const child_id = try alloc.print("sub_{d}_{x:0>8}", .{ mb_snap.spawn_seq, rand_val });
+    errdefer alloc.free(child_id);
 
-    const parent_perm = getPermissionMode(self);
-    const parent_sb = getSafetyPolicySnapshot(self).sandbox;
-    const role_perm = role_def.permission_mode orelse parent_perm;
-    const ceiling_perm = opts.launch_permission_ceiling orelse parent_perm;
-    const eff_perm = minPermMode(parent_perm, minPermMode(role_perm, ceiling_perm));
+    const parent_id_dup = try alloc.dupe(u8, self.sessionId());
+    errdefer alloc.free(parent_id_dup);
+    const root_id_src = if (self.lineage) |lin| lin.root_session_id else self.sessionId();
+    const root_id_dup = try alloc.dupe(u8, root_id_src);
+    errdefer alloc.free(root_id_dup);
 
     const parent_cwd = self.effectiveCwd();
     const has_isolated_cwd = if (opts.isolated_cwd) |ic|
@@ -13186,54 +14935,7 @@ fn resolveSubagentConfigImpl(
         false;
     const eff_isolation: ext_mod.AgentIsolation = if (has_isolated_cwd) .worktree else .shared_readonly;
     const is_shared_ws = (eff_isolation == .shared_readonly);
-    const eff_sb: ext_mod.SandboxMode = if (is_shared_ws) .read_only else parent_sb;
-
-    // Effective tools = parent ∩ role ∩ requested - denies; shared-workspace children default read-only
-    var eff_tools_list: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (eff_tools_list.items) |t| alloc.free(t);
-        eff_tools_list.deinit(alloc);
-    }
     const next_depth: u16 = cur_depth + 1;
-    for (self.reg.defs.items) |pdef| {
-        const tname = pdef.name;
-        if (is_shared_ws and isMutatingOrCommandTool(tname)) continue;
-        if (next_depth >= max_depth and tools.isSubagentMetaToolName(tname)) continue;
-        if (role_def.tools.len > 0 and !containsSliceStr(role_def.tools, tname)) continue;
-        if (opts.requested_tools.len > 0 and !containsSliceStr(opts.requested_tools, tname)) continue;
-        if (containsSliceStr(role_def.disallowed_tools, tname)) continue;
-        try eff_tools_list.ensureUnusedCapacity(alloc, 1);
-        eff_tools_list.appendAssumeCapacity(try alloc.dupe(u8, tname));
-    }
-    std.mem.sort([]u8, eff_tools_list.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
-    const eff_tools = try eff_tools_list.toOwnedSlice(alloc);
-    errdefer {
-        for (eff_tools) |t| alloc.free(t);
-        alloc.free(eff_tools);
-    }
-
-    var rand_bytes: [4]u8 = undefined;
-    self.io.random(&rand_bytes);
-    const rand_val = std.mem.readInt(u32, &rand_bytes, .big);
-    const spawn_seq: u32 = blk: {
-        self.mailbox_mutex.lockUncancelable(self.io);
-        defer self.mailbox_mutex.unlock(self.io);
-        break :blk self.total_spawns + 1 + extra;
-    };
-    const child_id = try alloc.print("sub_{d}_{x:0>8}", .{ spawn_seq, rand_val });
-    errdefer alloc.free(child_id);
-
-    const parent_id_dup = try alloc.dupe(u8, self.sessionId());
-    errdefer alloc.free(parent_id_dup);
-    const root_id_src = if (self.lineage) |lin| lin.root_session_id else self.sessionId();
-    const root_id_dup = try alloc.dupe(u8, root_id_src);
-    errdefer alloc.free(root_id_dup);
-    const role_dup = try alloc.dupe(u8, role_def.name);
-    errdefer alloc.free(role_dup);
 
     const raw_cwd = if (has_isolated_cwd) opts.isolated_cwd.? else parent_cwd;
     const cwd_dup = try alloc.dupe(u8, raw_cwd);
@@ -13245,41 +14947,162 @@ fn resolveSubagentConfigImpl(
         &.{};
     errdefer if (wt_dup.len > 0) alloc.free(wt_dup);
 
-    const eff_steps: u32 = @max(@as(u32, 1), @min(
-        opts.max_steps orelse self.cfg.subagent_default_max_steps,
-        role_def.max_steps orelse self.cfg.subagent_default_max_steps,
-    ));
-    const default_tok = self.cfg.subagent_default_budget_tokens;
-    const eff_budget: u64 = @min(
-        opts.max_budget_tokens orelse default_tok,
-        role_def.max_budget_tokens orelse default_tok,
-    );
-
-    const cfg_snap = blk: {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
-        const m_dup = try alloc.dupe(u8, opts.model orelse role_def.model orelse self.cfg.model);
-        errdefer alloc.free(m_dup);
-        const e_src = opts.effort orelse role_def.effort orelse self.cfg.reasoning_effort;
-        const e_dup: ?[]u8 = if (e_src) |es| try alloc.dupe(u8, es) else null;
-        break :blk .{ .model = m_dup, .effort = e_dup };
-    };
-    const model_dup = cfg_snap.model;
-    errdefer alloc.free(model_dup);
-
-    const effort_dup = cfg_snap.effort;
-    errdefer if (effort_dup) |ef| alloc.free(ef);
-
-    const rsp_dup = if (role_def.system_prompt.len > 0) try alloc.dupe(u8, role_def.system_prompt) else @as([]u8, &.{});
-    errdefer if (rsp_dup.len > 0) alloc.free(rsp_dup);
-
     const host_op_id = generateHostOpIdHex(self.io);
     const parent_gen = self.getBranchGeneration();
-    const parent_tid: u64 = blk: {
-        self.mailbox_mutex.lockUncancelable(self.io);
-        defer self.mailbox_mutex.unlock(self.io);
-        break :blk if (self.active_turn_id > 0) self.active_turn_id else (self.next_turn_id -| 1);
+
+    const sub_snap = blk: {
+        self.lockConfig();
+        defer self.unlockConfig();
+
+        const role_def = self.ext.findAgentDef(role_name) orelse return error.UnknownAgentRole;
+
+        var parent_perm = self.ext.config.permission_mode;
+        if (self.cfg.effective_permission_mode) |ep| parent_perm = minPermMode(parent_perm, ep);
+        if (self.cfg.launch_permission_ceiling) |lc| parent_perm = minPermMode(parent_perm, lc);
+        var parent_sb = self.ext.config.sandbox;
+        if (self.cfg.effective_sandbox_mode) |es| parent_sb = minSandboxMode(parent_sb, es);
+
+        const role_perm = role_def.permission_mode orelse parent_perm;
+        const ceiling_perm = opts.launch_permission_ceiling orelse parent_perm;
+        const eff_perm = minPermMode(parent_perm, minPermMode(role_perm, ceiling_perm));
+        const eff_sb: ext_mod.SandboxMode = if (is_shared_ws) .read_only else parent_sb;
+
+        // Effective tools = parent ∩ role ∩ requested - denies; shared-workspace children default read-only
+        var eff_tools_list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (eff_tools_list.items) |t| alloc.free(t);
+            eff_tools_list.deinit(alloc);
+        }
+        for (self.reg.defs.items) |pdef| {
+            const tname = pdef.name;
+            if (is_shared_ws and isMutatingOrCommandTool(tname)) continue;
+            if (next_depth >= max_depth and tools.isSubagentMetaToolName(tname)) continue;
+            if (role_def.tools.len > 0 and !containsSliceStr(role_def.tools, tname)) continue;
+            if (opts.requested_tools.len > 0 and !containsSliceStr(opts.requested_tools, tname)) continue;
+            if (containsSliceStr(role_def.disallowed_tools, tname)) continue;
+            try eff_tools_list.ensureUnusedCapacity(alloc, 1);
+            eff_tools_list.appendAssumeCapacity(try alloc.dupe(u8, tname));
+        }
+        std.mem.sort([]u8, eff_tools_list.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        const eff_tools = try eff_tools_list.toOwnedSlice(alloc);
+        errdefer {
+            for (eff_tools) |t| alloc.free(t);
+            alloc.free(eff_tools);
+        }
+
+        const role_dup = try alloc.dupe(u8, role_def.name);
+        errdefer alloc.free(role_dup);
+        const rsp_dup = if (role_def.system_prompt.len > 0) try alloc.dupe(u8, role_def.system_prompt) else @as([]u8, &.{});
+        errdefer if (rsp_dup.len > 0) alloc.free(rsp_dup);
+
+        const eff_steps: u32 = @max(@as(u32, 1), @min(
+            opts.max_steps orelse self.cfg.subagent_default_max_steps,
+            role_def.max_steps orelse self.cfg.subagent_default_max_steps,
+        ));
+        const default_tok = self.cfg.subagent_default_budget_tokens;
+        const eff_budget: u64 = @min(
+            opts.max_budget_tokens orelse default_tok,
+            role_def.max_budget_tokens orelse default_tok,
+        );
+
+        const explicit_m = if (opts.model orelse role_def.model) |em| blk_em: {
+            const tr = std.mem.trim(u8, em, " \t\r\n");
+            break :blk_em if (tr.len > 0) tr else null;
+        } else null;
+        const target_pid: []const u8 = if (explicit_m) |trimmed_em| blk_pid: {
+            const pair = self.ext.config.resolveProviderModel(trimmed_em);
+            break :blk_pid if (pair.provider_explicit) pair.provider else self.sessionProviderId();
+        } else self.sessionProviderId();
+        const spec_src: []const u8 = if (explicit_m) |trimmed_em| blk_em: {
+            const pair = self.ext.config.resolveProviderModel(trimmed_em);
+            const keep_unstripped_exact = pair.provider_explicit and
+                !Session.hasExactKnownModelForProvider(&self.ext.config, pair.provider, pair.model) and
+                Session.hasExactKnownModelForProvider(&self.ext.config, pair.provider, trimmed_em);
+            break :blk_em if (pair.provider_explicit and !keep_unstripped_exact) pair.model else trimmed_em;
+        } else self.activeModelSpec();
+        const wire_src: []const u8 = if (explicit_m != null)
+            self.ext.config.resolveConfiguredFirstWireModelOrSpec(target_pid, spec_src)
+        else
+            self.cfg.model;
+        const route = try self.resolveSubagentRoutingLocked(target_pid, spec_src, wire_src, explicit_m != null);
+        const pid_dup: []u8 = if (target_pid.len > 0) try alloc.dupe(u8, target_pid) else &.{};
+        errdefer if (pid_dup.len > 0) alloc.free(pid_dup);
+        const m_dup = try alloc.dupe(u8, wire_src);
+        errdefer alloc.free(m_dup);
+        const s_dup: []u8 = if (spec_src.len > 0) try alloc.dupe(u8, spec_src) else &.{};
+        errdefer if (s_dup.len > 0) alloc.free(s_dup);
+        const ep_dup: []u8 = if (route.endpoint_url.len > 0) try alloc.dupe(u8, route.endpoint_url) else &.{};
+        errdefer if (ep_dup.len > 0) alloc.free(ep_dup);
+        const key_dup: []u8 = if (route.api_key.len > 0) try alloc.dupe(u8, route.api_key) else &.{};
+        errdefer if (key_dup.len > 0) {
+            @memset(key_dup, 0);
+            alloc.free(key_dup);
+        };
+        const e_src = opts.effort orelse role_def.effort orelse self.cfg.reasoning_effort;
+        const e_dup: ?[]u8 = if (e_src) |es| try alloc.dupe(u8, es) else null;
+        const target_prof = self.ext.config.getModelProfileForProviderMatchingWire(target_pid, spec_src, wire_src);
+        const eff_max_out: u32 = if (self.max_tokens_output_from_profile)
+            (if (target_prof) |tp| tp.max_output_tokens else self.cfg.max_tokens_output)
+        else if (target_prof) |tp|
+            @min(self.cfg.max_tokens_output, tp.max_output_tokens)
+        else
+            self.cfg.max_tokens_output;
+        break :blk .{
+            .role_dup = role_dup,
+            .rsp_dup = rsp_dup,
+            .eff_perm = eff_perm,
+            .eff_sb = eff_sb,
+            .eff_tools = eff_tools,
+            .eff_steps = eff_steps,
+            .eff_budget = eff_budget,
+            .provider_id = pid_dup,
+            .model = m_dup,
+            .model_spec = s_dup,
+            .endpoint_url = ep_dup,
+            .api_key = key_dup,
+            .endpoint_from_ext = route.endpoint_from_ext,
+            .explicit_endpoint_override = route.explicit_endpoint_override,
+            .explicit_model = (explicit_m != null),
+            .context_window = self.cfg.context_window,
+            .context_window_from_profile = if (explicit_m != null) true else self.context_window_from_profile,
+            .max_tokens_output = eff_max_out,
+            .max_tokens_output_from_profile = self.max_tokens_output_from_profile,
+            .effort = e_dup,
+        };
     };
+    const role_dup = sub_snap.role_dup;
+    errdefer alloc.free(role_dup);
+    const rsp_dup = sub_snap.rsp_dup;
+    errdefer if (rsp_dup.len > 0) alloc.free(rsp_dup);
+    const eff_perm = sub_snap.eff_perm;
+    const eff_sb = sub_snap.eff_sb;
+    const eff_tools = sub_snap.eff_tools;
+    errdefer {
+        for (eff_tools) |t| alloc.free(t);
+        alloc.free(eff_tools);
+    }
+    const eff_steps = sub_snap.eff_steps;
+    const eff_budget = sub_snap.eff_budget;
+    const prov_dup = sub_snap.provider_id;
+    errdefer if (prov_dup.len > 0) alloc.free(prov_dup);
+    const model_dup = sub_snap.model;
+    errdefer alloc.free(model_dup);
+    const spec_dup = sub_snap.model_spec;
+    errdefer if (spec_dup.len > 0) alloc.free(spec_dup);
+    const ep_dup = sub_snap.endpoint_url;
+    errdefer if (ep_dup.len > 0) alloc.free(ep_dup);
+    const key_dup = sub_snap.api_key;
+    errdefer if (key_dup.len > 0) {
+        @memset(key_dup, 0);
+        alloc.free(key_dup);
+    };
+    const effort_dup = sub_snap.effort;
+    errdefer if (effort_dup) |ef| alloc.free(ef);
+    const parent_tid = mb_snap.parent_tid;
 
     // Canonical config snapshot (NEVER includes api_key!)
     const SnapshotWriter = struct {
@@ -13378,6 +15201,17 @@ fn resolveSubagentConfigImpl(
         .max_steps = eff_steps,
         .max_budget_tokens = eff_budget,
         .model = model_dup,
+        .model_spec = spec_dup,
+        .provider_id = prov_dup,
+        .endpoint_url = ep_dup,
+        .api_key = key_dup,
+        .endpoint_from_ext = sub_snap.endpoint_from_ext,
+        .explicit_endpoint_override = sub_snap.explicit_endpoint_override,
+        .explicit_model = sub_snap.explicit_model,
+        .context_window = sub_snap.context_window,
+        .context_window_from_profile = sub_snap.context_window_from_profile,
+        .max_tokens_output = sub_snap.max_tokens_output,
+        .max_tokens_output_from_profile = sub_snap.max_tokens_output_from_profile,
         .effort = effort_dup,
         .role_system_prompt = rsp_dup,
         .policy_sha256 = policy_sha,
@@ -13546,22 +15380,36 @@ fn spawnChildWithOptionalP2(
     };
 
     const parent_cfg_snap = blk: {
-        self.config_mutex.lockUncancelable(self.io);
-        defer self.config_mutex.unlock(self.io);
-        const ep_dup: ?[]u8 = if (self.cfg.endpoint_url.len > 0) try l0.dupe(u8, self.cfg.endpoint_url) else null;
+        self.lockConfig();
+        defer self.unlockConfig();
+        if (sub_cfg.provider_id.len > 0) {
+            if (self.ext.config.getProvider(sub_cfg.provider_id)) |prov| {
+                if (!prov.enabled) return error.ProviderDisabled;
+            } else if (sub_cfg.endpoint_from_ext) {
+                return error.ProviderNotFound;
+            }
+        }
+        const ep_dup: ?[]u8 = if (sub_cfg.endpoint_url.len > 0) try l0.dupe(u8, sub_cfg.endpoint_url) else null;
         errdefer if (ep_dup) |e| l0.free(e);
-        const key_dup: ?[]u8 = if (self.cfg.api_key.len > 0) try l0.dupe(u8, self.cfg.api_key) else null;
-        errdefer if (key_dup) |k| l0.free(k);
+        const key_dup: ?[]u8 = if (sub_cfg.api_key.len > 0) try l0.dupe(u8, sub_cfg.api_key) else null;
+        errdefer if (key_dup) |k| {
+            @memset(k, 0);
+            l0.free(k);
+        };
         const sh_dup: ?[]u8 = if (self.cfg.shell.len > 0) try l0.dupe(u8, self.cfg.shell) else null;
         errdefer if (sh_dup) |s| l0.free(s);
         break :blk .{
             .endpoint_url = ep_dup,
+            .endpoint_from_ext = sub_cfg.endpoint_from_ext,
+            .explicit_endpoint_override = sub_cfg.explicit_endpoint_override,
             .api_key = key_dup,
             .shell = sh_dup,
-            .context_window = self.cfg.context_window,
+            .context_window = sub_cfg.context_window,
+            .context_window_from_profile = sub_cfg.context_window_from_profile,
             .reserve_tokens = self.cfg.reserve_tokens,
             .keep_recent_tokens = self.cfg.keep_recent_tokens,
-            .max_tokens_output = self.cfg.max_tokens_output,
+            .max_tokens_output = sub_cfg.max_tokens_output,
+            .max_tokens_output_from_profile = sub_cfg.max_tokens_output_from_profile,
             .compaction_enabled = self.cfg.compaction_enabled,
             .interactive_mode = self.cfg.interactive_mode,
             .enable_thinking = self.cfg.enable_thinking,
@@ -13572,13 +15420,12 @@ fn spawnChildWithOptionalP2(
     var owns_parent_snap_strings = true;
     errdefer if (owns_parent_snap_strings) {
         if (parent_cfg_snap.endpoint_url) |e| l0.free(e);
-        if (parent_cfg_snap.api_key) |k| l0.free(k);
+        if (parent_cfg_snap.api_key) |k| {
+            @memset(k, 0);
+            l0.free(k);
+        }
         if (parent_cfg_snap.shell) |s| l0.free(s);
     };
-
-    const child_model_dup = try l0.dupe(u8, sub_cfg.model);
-    var owns_child_model = true;
-    errdefer if (owns_child_model) l0.free(child_model_dup);
 
     const child_effort_dup: ?[]u8 = if (sub_cfg.effort) |ef|
         if (ef.len > 0) try l0.dupe(u8, ef) else null
@@ -13592,7 +15439,13 @@ fn spawnChildWithOptionalP2(
     const child_cfg: Config = .{
         .endpoint_url = parent_cfg_snap.endpoint_url orelse "",
         .api_key = parent_cfg_snap.api_key orelse "",
-        .model = child_model_dup,
+        .model = sub_cfg.model,
+        .model_spec = if (sub_cfg.model_spec.len > 0) sub_cfg.model_spec else null,
+        .provider_id = if (sub_cfg.provider_id.len > 0) sub_cfg.provider_id else null,
+        .endpoint_from_ext_override = parent_cfg_snap.endpoint_from_ext,
+        .explicit_endpoint_override_snap = parent_cfg_snap.explicit_endpoint_override,
+        .context_window_from_profile_override = parent_cfg_snap.context_window_from_profile,
+        .max_tokens_output_from_profile = parent_cfg_snap.max_tokens_output_from_profile,
         .wal_path = child_wal_path,
         .sessions_dir = "",
         .blob_dir = activeBlobs(self).root_dir,
@@ -13626,12 +15479,13 @@ fn spawnChildWithOptionalP2(
     errdefer if (!child_registered) child.deinit();
     child.owned_reg = child_reg;
     owns_child_reg = false;
-    child.owned_endpoint = parent_cfg_snap.endpoint_url;
-    child.owned_api_key = parent_cfg_snap.api_key;
+    if (parent_cfg_snap.endpoint_url) |ep| l0.free(ep);
+    if (parent_cfg_snap.api_key) |k| {
+        @memset(k, 0);
+        l0.free(k);
+    }
     child.owned_shell = parent_cfg_snap.shell;
     owns_parent_snap_strings = false;
-    child.owned_model = child_model_dup;
-    owns_child_model = false;
     child.owned_reasoning_effort = child_effort_dup;
     owns_child_effort = false;
     child.cfg.wal_path = child.active_wal_path;
@@ -15424,8 +17278,8 @@ fn isPureReadOnlyCall(alloc: std.mem.Allocator, tool_name: []const u8, args_json
 }
 
 fn getMcpEnabled(self: *Session) bool {
-    self.config_mutex.lockUncancelable(self.io);
-    defer self.config_mutex.unlock(self.io);
+    self.lockConfig();
+    defer self.unlockConfig();
     return self.ext.config.mcp_enabled;
 }
 
@@ -15440,35 +17294,75 @@ fn setMcpLoadErrorLocked(self: *Session, err_name: []const u8) void {
     }
 }
 
-fn loadSessionMcpLocked(self: *Session) void {
+fn loadSessionMcpBoundedLocked(
+    self: *Session,
+    timeout_ms_opt: ?u64,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) error{ McpCanceled, McpTimeout }!void {
     const l0 = self.allocs.l0;
-    if (self.mcp) |old| {
-        old.deinit();
-        l0.destroy(old);
-        self.mcp = null;
-    }
-    setMcpLoadErrorLocked(self, "");
-
     if (self.ext.global_dir.len == 0) {
+        if (self.mcp) |old| {
+            old.deinit();
+            l0.destroy(old);
+            self.mcp = null;
+        }
         setMcpLoadErrorLocked(self, "UntrustedConfigRoot");
         return;
     }
 
-    var reg = ext_mod.McpRegistry.loadFromTrustedDir(l0, self.io, self.ext.global_dir, self.ext.hostEnv()) catch |err| {
-        setMcpLoadErrorLocked(self, @errorName(err));
-        return;
+    var reg = self.ext.loadMcpRegistryBounded(self.io, timeout_ms_opt, cancel_flag) catch |err| switch (err) {
+        error.McpCanceled => return error.McpCanceled,
+        error.McpTimeout => return error.McpTimeout,
+        else => {
+            if (self.mcp) |old| {
+                old.deinit();
+                l0.destroy(old);
+                self.mcp = null;
+            }
+            setMcpLoadErrorLocked(self, @errorName(err));
+            return;
+        },
     };
     const mgr_ptr = l0.create(ext_mod.McpManager) catch |err| {
         reg.deinit();
+        if (self.mcp) |old| {
+            old.deinit();
+            l0.destroy(old);
+            self.mcp = null;
+        }
         setMcpLoadErrorLocked(self, @errorName(err));
         return;
     };
     mgr_ptr.* = ext_mod.McpManager.init(l0, self.io, reg, self.ext.hostEnv(), .{}) catch |err| {
         l0.destroy(mgr_ptr);
+        if (self.mcp) |old| {
+            old.deinit();
+            l0.destroy(old);
+            self.mcp = null;
+        }
         setMcpLoadErrorLocked(self, @errorName(err));
         return;
     };
+    if (self.mcp) |old| {
+        old.deinit();
+        l0.destroy(old);
+    }
+    setMcpLoadErrorLocked(self, "");
     self.mcp = mgr_ptr;
+}
+
+fn loadSessionMcpLocked(self: *Session) void {
+    loadSessionMcpBoundedLocked(self, 2_000, null) catch {};
+}
+
+fn ensureSessionMcpLoadedBoundedLocked(
+    self: *Session,
+    timeout_ms: u64,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) error{ McpCanceled, McpTimeout }!void {
+    if (self.mcp != null) return;
+    if (self.mcp_load_error.len > 0) return;
+    try loadSessionMcpBoundedLocked(self, timeout_ms, cancel_flag);
 }
 
 fn ensureSessionMcpLoadedLocked(self: *Session) void {
@@ -15523,6 +17417,10 @@ fn computeMcpServerFingerprint(alloc: std.mem.Allocator, cfg: *const ext_mod.Mcp
     var t_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &t_buf, cfg.timeout_ms, .little);
     h.update(&t_buf);
+    h.update(cfg.source_plugin orelse "");
+    h.update(&.{0});
+    h.update(cfg.source_plugin_revision orelse "");
+    h.update(&.{0});
     h.update(&.{@intFromBool(cfg.enabled)});
     var digest: [32]u8 = undefined;
     h.final(&digest);
@@ -15540,58 +17438,11 @@ fn findFingerprintById(list: []const McpServerFingerprint, id: []const u8) ?McpS
     return null;
 }
 
-fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-    if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
-        return error.SessionBusy;
-    }
-    const enabled = getMcpEnabled(self);
-
-    var old_fps: std.ArrayList(McpServerFingerprint) = .empty;
-    defer {
-        for (old_fps.items) |*fp| fp.deinit(alloc);
-        old_fps.deinit(alloc);
-    }
-    var new_fps: std.ArrayList(McpServerFingerprint) = .empty;
-    defer {
-        for (new_fps.items) |*fp| fp.deinit(alloc);
-        new_fps.deinit(alloc);
-    }
-
-    if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
-    defer self.mcp_mutex.unlock(self.io);
-    if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
-        return error.SessionBusy;
-    }
-    _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
-
-    if (self.mcp) |old_mgr| {
-        for (old_mgr.registry.servers.items) |*s| {
-            try old_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
-        }
-    }
-
-    if (!enabled) {
-        if (self.mcp) |old_mgr| {
-            old_mgr.deinit();
-            self.allocs.l0.destroy(old_mgr);
-            self.mcp = null;
-        }
-        setMcpLoadErrorLocked(self, "");
-    } else {
-        loadSessionMcpLocked(self);
-        if (self.mcp) |new_mgr| {
-            for (new_mgr.registry.servers.items) |*s| {
-                try new_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
-            }
-        }
-    }
-    self.mcp_restart_required = enabled and
-        self.reg.frozen and
-        !self.reg.minimal and
-        self.reg.profile != .minimal and
-        !self.reg.contains("mcp_search");
-    updateMcpStatusSnapshotLocked(self, enabled);
-
+fn formatMcpDeltaFromFingerprints(
+    alloc: std.mem.Allocator,
+    old_fps: []const McpServerFingerprint,
+    new_fps: []const McpServerFingerprint,
+) ![]u8 {
     var added: std.ArrayList([]const u8) = .empty;
     defer added.deinit(alloc);
     var removed: std.ArrayList([]const u8) = .empty;
@@ -15599,8 +17450,8 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
     var changed: std.ArrayList([]const u8) = .empty;
     defer changed.deinit(alloc);
 
-    for (new_fps.items) |nfp| {
-        if (findFingerprintById(old_fps.items, nfp.id)) |ofp| {
+    for (new_fps) |nfp| {
+        if (findFingerprintById(old_fps, nfp.id)) |ofp| {
             if (!std.mem.eql(u8, &ofp.digest, &nfp.digest)) {
                 try changed.append(alloc, nfp.id);
             }
@@ -15608,8 +17459,8 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
             try added.append(alloc, nfp.id);
         }
     }
-    for (old_fps.items) |ofp| {
-        if (findFingerprintById(new_fps.items, ofp.id) == null) {
+    for (old_fps) |ofp| {
+        if (findFingerprintById(new_fps, ofp.id) == null) {
             try removed.append(alloc, ofp.id);
         }
     }
@@ -15629,30 +17480,211 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
 
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
-    try w.writer.writeAll("<mcp_delta added=\"");
-    for (added.items, 0..) |id, idx| {
-        if (idx > 0) try w.writer.writeByte(',');
-        try writeXmlAttrEscapedLocal(&w.writer, id);
-    }
-    try w.writer.writeAll("\" removed=\"");
-    for (removed.items, 0..) |id, idx| {
-        if (idx > 0) try w.writer.writeByte(',');
-        try writeXmlAttrEscapedLocal(&w.writer, id);
-    }
-    if (changed.items.len > 0) {
-        try w.writer.writeAll("\" changed=\"");
-        for (changed.items, 0..) |id, idx| {
-            if (idx > 0) try w.writer.writeByte(',');
-            try writeXmlAttrEscapedLocal(&w.writer, id);
-        }
-    }
-    try w.writer.writeAll("\"/>");
+    writeMcpDeltaBody(&w.writer, added.items, removed.items, changed.items) catch return error.OutOfMemory;
     return w.toOwnedSlice();
 }
 
+fn writeMcpDeltaBody(
+    w: *std.Io.Writer,
+    added: []const []const u8,
+    removed: []const []const u8,
+    changed: []const []const u8,
+) error{WriteFailed}!void {
+    try w.writeAll("<mcp_delta added=\"");
+    for (added, 0..) |id, idx| {
+        if (idx > 0) try w.writeByte(',');
+        try writeXmlAttrEscapedLocal(w, id);
+    }
+    try w.writeAll("\" removed=\"");
+    for (removed, 0..) |id, idx| {
+        if (idx > 0) try w.writeByte(',');
+        try writeXmlAttrEscapedLocal(w, id);
+    }
+    if (changed.len > 0) {
+        try w.writeAll("\" changed=\"");
+        for (changed, 0..) |id, idx| {
+            if (idx > 0) try w.writeByte(',');
+            try writeXmlAttrEscapedLocal(w, id);
+        }
+    }
+    try w.writeAll("\"/>");
+}
+
+/// Caller must hold `self.state_op_mutex` and `self.mcp_mutex`.
+/// Stages BOTH extension reload and MCP registry reload under ONE consistent shared plugin lock
+/// before committing either or appending to L1 history.
+fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.SessionReloadReport {
+    const l0 = self.allocs.l0;
+
+    self.lockConfig();
+    defer self.unlockConfig();
+
+    var staged_ext = try self.ext.stageReloadBounded(self.io, alloc, 1_000);
+    defer staged_ext.deinit(self.ext.l0, alloc);
+
+    const next_mcp_enabled = staged_ext.effectiveMcpEnabled(self.ext);
+
+    var old_fps: std.ArrayList(McpServerFingerprint) = .empty;
+    defer {
+        for (old_fps.items) |*fp| fp.deinit(alloc);
+        old_fps.deinit(alloc);
+    }
+    if (self.mcp) |old_mgr| {
+        for (old_mgr.registry.servers.items) |*s| {
+            try old_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
+        }
+    }
+
+    var staged_mcp: ?*ext_mod.McpManager = null;
+    errdefer if (staged_mcp) |m| {
+        m.deinit();
+        l0.destroy(m);
+    };
+    var staged_mcp_err: []const u8 = "";
+    const prev_mcp_loaded = (self.mcp != null);
+    const prev_mcp_err = self.mcp_load_error;
+
+    var new_fps: std.ArrayList(McpServerFingerprint) = .empty;
+    defer {
+        for (new_fps.items) |*fp| fp.deinit(alloc);
+        new_fps.deinit(alloc);
+    }
+
+    if (next_mcp_enabled) {
+        if (self.ext.global_dir.len == 0) {
+            staged_mcp_err = "UntrustedConfigRoot";
+        } else if (self.ext.loadMcpRegistryFromStaged(self.io, &staged_ext)) |reg_val| {
+            var reg = reg_val;
+            const mgr_ptr = l0.create(ext_mod.McpManager) catch |err| {
+                reg.deinit();
+                return err;
+            };
+            mgr_ptr.* = ext_mod.McpManager.init(l0, self.io, reg, self.ext.hostEnv(), .{}) catch |err| {
+                l0.destroy(mgr_ptr);
+                return err;
+            };
+            staged_mcp = mgr_ptr;
+            for (mgr_ptr.registry.servers.items) |*s| {
+                try new_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                staged_mcp_err = @errorName(err);
+            },
+        }
+    }
+
+    const mcp_delta = try formatMcpDeltaFromFingerprints(alloc, old_fps.items, new_fps.items);
+    defer alloc.free(mcp_delta);
+
+    const skills_delta = staged_ext.skills_delta;
+    const out_delta = if (skills_delta.len > 0 and mcp_delta.len > 0)
+        try alloc.print("{s}\n{s}", .{ skills_delta, mcp_delta })
+    else if (mcp_delta.len > 0)
+        try alloc.dupe(u8, mcp_delta)
+    else
+        try alloc.dupe(u8, skills_delta);
+    errdefer alloc.free(out_delta);
+
+    const next_mcp_loaded = (staged_mcp != null);
+    const mcp_state_changed = (prev_mcp_loaded != next_mcp_loaded) or !std.mem.eql(u8, prev_mcp_err, staged_mcp_err);
+    const any_changed = staged_ext.changed or (mcp_delta.len > 0) or mcp_state_changed;
+    const owned_skills_note = if (skills_delta.len > 0) try alloc.dupe(u8, skills_delta) else null;
+    defer if (owned_skills_note) |sn| alloc.free(sn);
+
+    // Stage serialized L1 note entries & segment bytes BEFORE mutating extension/MCP runtime state
+    if (owned_skills_note != null or mcp_delta.len > 0) {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        const extra_notes: usize = @as(usize, @intFromBool(owned_skills_note != null)) + @as(usize, @intFromBool(mcp_delta.len > 0));
+        try self.history.ensureTotalCapacity(l0, self.history.items.len + extra_notes);
+
+        const saved_segs_len = self.segments.segs.items.len;
+        const saved_last_len: usize = if (saved_segs_len > 0) self.segments.segs.items[saved_segs_len - 1].len else 0;
+        const saved_total = self.segments.total_bytes;
+        var note1_opt: ?HistoryEntry = null;
+        var note2_opt: ?HistoryEntry = null;
+        errdefer {
+            if (note2_opt) |*n2| freeHistoryEntry(l0, n2);
+            if (note1_opt) |*n1| freeHistoryEntry(l0, n1);
+            for (self.segments.segs.items[saved_segs_len..]) |seg| l0.free(seg.buf);
+            self.segments.segs.shrinkRetainingCapacity(saved_segs_len);
+            if (saved_segs_len > 0) self.segments.segs.items[saved_segs_len - 1].len = saved_last_len;
+            self.segments.total_bytes = saved_total;
+        }
+        if (owned_skills_note) |sn| {
+            note1_opt = try prepareTailNote(l0, &self.segments, self.next_turn_id, sn);
+        }
+        if (mcp_delta.len > 0) {
+            note2_opt = try prepareTailNote(l0, &self.segments, self.next_turn_id, mcp_delta);
+        }
+        if (note1_opt) |n1| self.history.appendAssumeCapacity(n1);
+        if (note2_opt) |n2| self.history.appendAssumeCapacity(n2);
+    }
+
+    self.ext.commitStagedReload(self.io, alloc, &staged_ext);
+    self.syncCompactionConfigFromExtLocked();
+    if (self.owned_provider_id == null) {
+        self.explicit_endpoint_override = self.ext.config.explicit_endpoint_override;
+    }
+    _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
+    if (self.mcp) |old_mgr| {
+        old_mgr.deinit();
+        l0.destroy(old_mgr);
+        self.mcp = null;
+    }
+    self.mcp = staged_mcp;
+    staged_mcp = null;
+    setMcpLoadErrorLocked(self, staged_mcp_err);
+    self.mcp_restart_required = next_mcp_enabled and
+        self.reg.frozen and
+        !self.reg.minimal and
+        self.reg.profile != .minimal and
+        !self.reg.contains("mcp_search");
+    updateMcpStatusSnapshotLocked(self, next_mcp_enabled);
+
+    return .{
+        .delta = out_delta,
+        .changed = any_changed,
+    };
+}
+
 fn formatSessionMcpStatusJsonLocked(self: *Session, alloc: std.mem.Allocator, enabled: bool) ![]u8 {
+    return formatSessionMcpStatusJsonOptsLocked(self, alloc, enabled, true, 200);
+}
+
+fn formatSessionMcpStatusJsonOptsLocked(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    enabled: bool,
+    allow_lazy_load: bool,
+    lock_timeout_ms: u64,
+) ![]u8 {
+    var transient_err: []const u8 = "";
     if (enabled and self.mcp == null and self.mcp_load_error.len == 0) {
-        loadSessionMcpLocked(self);
+        if (allow_lazy_load and !self.interrupted.load(.acquire)) {
+            loadSessionMcpBoundedLocked(self, lock_timeout_ms, &self.interrupted) catch |lerr| {
+                transient_err = @errorName(lerr);
+            };
+        } else if (self.interrupted.load(.acquire)) {
+            transient_err = "McpCanceled";
+        }
+    }
+
+    var counts_opt: ?[]?usize = null;
+    defer if (counts_opt) |c| alloc.free(c);
+    var counts_unavailable = false;
+    if (enabled) {
+        if (self.mcp) |m| {
+            counts_opt = m.cachedToolCountsSnapshotAlloc(self.io, alloc, lock_timeout_ms, &self.interrupted) catch |err| switch (err) {
+                error.McpCanceled, error.McpTimeout => blk: {
+                    counts_unavailable = true;
+                    break :blk null;
+                },
+                else => return err,
+            };
+        }
     }
 
     var w: std.Io.Writer.Allocating = .init(alloc);
@@ -15661,19 +17693,27 @@ fn formatSessionMcpStatusJsonLocked(self: *Session, alloc: std.mem.Allocator, en
     const loaded = (self.mcp != null);
     const live_count: usize = if (self.mcp) |m| m.liveServerCount() else 0;
     const total_spawns: u64 = if (self.mcp) |m| m.totalSpawns() else 0;
+    const err_view = if (transient_err.len > 0) transient_err else self.mcp_load_error;
     const tools_available = enabled and self.reg.isAllowedAtRuntime("mcp_search") != null;
 
     try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"restart_required\":{},\"tools_available\":{},\"load_error\":", .{ enabled, loaded, self.mcp_restart_required, tools_available });
-    try std.json.Stringify.encodeJsonString(self.mcp_load_error, .{}, &w.writer);
-    try w.writer.print(",\"live_servers\":{d},\"total_spawns\":{d},\"servers\":[", .{ live_count, total_spawns });
+    try std.json.Stringify.encodeJsonString(err_view, .{}, &w.writer);
+    try w.writer.print(",\"live_servers\":{d},\"total_spawns\":{d}", .{ live_count, total_spawns });
+    if (counts_unavailable) {
+        try w.writer.writeAll(",\"counts_unavailable\":true");
+    }
+    try w.writer.writeAll(",\"servers\":[");
 
     if (self.mcp) |m| {
         for (m.registry.servers.items, 0..) |*srv, idx| {
             if (idx > 0) try w.writer.writeByte(',');
             const st = m.serverState(srv.id);
-            const cached_opt = if (srv.enabled) m.getCachedManifest(self.io, srv.id) else null;
-            const cached_tools: usize = if (cached_opt) |cm| cm.tools.len else 0;
-            const needs_disc = srv.enabled and (cached_opt == null);
+            const cached_count_opt: ?usize = if (srv.enabled)
+                (if (counts_opt) |c| c[idx] else null)
+            else
+                null;
+            const cached_tools: usize = cached_count_opt orelse 0;
+            const needs_disc = srv.enabled and (cached_count_opt == null);
             try w.writer.writeAll("{\"id\":");
             try std.json.Stringify.encodeJsonString(srv.id, .{}, &w.writer);
             try w.writer.print(",\"enabled\":{},\"state\":\"{s}\",\"protocol\":\"{s}\",\"cached_tools\":{d},\"needs_discovery\":{}}}", .{
@@ -15692,7 +17732,7 @@ fn formatSessionMcpStatusJsonLocked(self: *Session, alloc: std.mem.Allocator, en
 /// Caller must hold `self.mcp_mutex`. Lock order: `mcp_mutex` -> `mcp_status_mutex`.
 fn updateMcpStatusSnapshotLocked(self: *Session, enabled: bool) void {
     const l0 = self.allocs.l0;
-    const fresh = formatSessionMcpStatusJsonLocked(self, l0, enabled) catch return;
+    const fresh = formatSessionMcpStatusJsonOptsLocked(self, l0, enabled, false, 0) catch return;
     self.mcp_status_mutex.lockUncancelable(self.io);
     const old = self.mcp_status_snapshot_json;
     self.mcp_status_snapshot_json = fresh;
@@ -15783,9 +17823,36 @@ fn parseMcpCallArgsAlloc(alloc: std.mem.Allocator, args_json: []const u8) !?Pars
 }
 
 fn hasTrustedMcpAllowRule(self: *Session, alloc: std.mem.Allocator, args_json: []const u8) bool {
-    if (self.ext.hasTrustedAllowRule(.pre_tool, .{ .tool_name = "mcp_call", .args_json = args_json })) return true;
     var parsed = (parseMcpCallArgsAlloc(alloc, args_json) catch return false) orelse return false;
     defer parsed.deinit(alloc);
+
+    const has_reg = (self.mcp != null);
+    const effective_owner: ?[]const u8 = if (self.mcp) |mgr| blk: {
+        if (mgr.registry.findServer(parsed.server)) |srv| break :blk srv.source_plugin;
+        break :blk null;
+    } else null;
+    const effective_rev: ?[]const u8 = if (self.mcp) |mgr| blk: {
+        if (mgr.registry.findServer(parsed.server)) |srv| break :blk srv.source_plugin_revision;
+        break :blk null;
+    } else null;
+
+    const srv_timeout_ms: u64 = if (self.mcp) |mgr| blk: {
+        if (mgr.registry.findServer(parsed.server)) |srv| break :blk srv.timeout_ms;
+        break :blk 2_000;
+    } else 2_000;
+
+    if (effective_owner) |sp| {
+        const rev_ok = self.ext.isPluginRevisionCurrentBounded(self.io, sp, effective_rev, srv_timeout_ms, &self.interrupted) catch return false;
+        if (!rev_ok) {
+            return false;
+        }
+    }
+
+    if (has_reg) {
+        if (self.ext.hasTrustedAllowRuleForMcp(.pre_tool, .{ .tool_name = "mcp_call", .args_json = args_json }, effective_owner, effective_rev)) return true;
+    } else {
+        if (self.ext.hasTrustedAllowRule(.pre_tool, .{ .tool_name = "mcp_call", .args_json = args_json })) return true;
+    }
 
     const targets = [_]?[]u8{
         alloc.print("mcp:{s}", .{parsed.server}) catch null,
@@ -15795,9 +17862,11 @@ fn hasTrustedMcpAllowRule(self: *Session, alloc: std.mem.Allocator, args_json: [
     defer for (targets) |t| if (t) |s| alloc.free(s);
     for (targets) |t_opt| {
         const target = t_opt orelse continue;
-        if (self.ext.hasTrustedAllowRule(.pre_tool, .{ .tool_name = target, .args_json = parsed.arguments_json })) {
-            return true;
-        }
+        const allowed = if (has_reg)
+            self.ext.hasTrustedAllowRuleForMcp(.pre_tool, .{ .tool_name = target, .args_json = parsed.arguments_json }, effective_owner, effective_rev)
+        else
+            self.ext.hasTrustedAllowRule(.pre_tool, .{ .tool_name = target, .args_json = parsed.arguments_json });
+        if (allowed) return true;
     }
     return false;
 }
@@ -15867,7 +17936,10 @@ fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_jso
         self.mcp_mutex.lockUncancelable(self.io);
         defer self.mcp_mutex.unlock(self.io);
 
-        ensureSessionMcpLoadedLocked(self);
+        ensureSessionMcpLoadedBoundedLocked(self, 2_000, &self.interrupted) catch |lerr| switch (lerr) {
+            error.McpCanceled => return try alloc.print("[MCP_CANCELED] MCP call to '{s}' canceled while waiting for plugin lock.", .{parsed.server}),
+            error.McpTimeout => return try alloc.print("[MCP_LOCK_TIMEOUT] Timed out waiting for plugin lock while loading MCP registry for '{s}'.", .{parsed.server}),
+        };
         const mgr = self.mcp orelse {
             const reason = if (self.mcp_load_error.len > 0) self.mcp_load_error else "UntrustedConfigRoot";
             return try alloc.print("[MCP_UNAVAILABLE] Trusted MCP registry unavailable ({s}).", .{reason});
@@ -15879,8 +17951,33 @@ fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_jso
         if (!srv_cfg.enabled) {
             return try alloc.print("[MCP_SERVER_DISABLED] MCP server '{s}' is disabled in trusted mcp.json.", .{parsed.server});
         }
+        if (srv_cfg.source_plugin) |sp| {
+            const rev_ok = self.ext.isPluginRevisionCurrentBounded(
+                self.io,
+                sp,
+                srv_cfg.source_plugin_revision,
+                srv_cfg.timeout_ms,
+                &self.interrupted,
+            ) catch |lerr| switch (lerr) {
+                error.McpCanceled => return try alloc.print("[MCP_CANCELED] MCP call to '{s}' canceled while waiting for plugin lock.", .{parsed.server}),
+                error.McpTimeout => return try alloc.print("[MCP_LOCK_TIMEOUT] Timed out waiting for plugin '{s}' lock before dispatching '{s}'.", .{ sp, parsed.server }),
+            };
+            if (!rev_ok) {
+                mgr.invalidateServer(self.io, parsed.server);
+                updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
+                return try alloc.print("[MCP_PLUGIN_STALE] Plugin '{s}' changed or was disabled on disk since MCP registrations were loaded. Run /reload to refresh.", .{sp});
+            }
+        }
 
-        const cached = mgr.getCachedManifest(self.io, parsed.server);
+        const cached = mgr.getCachedManifestBounded(
+            self.io,
+            parsed.server,
+            srv_cfg.timeout_ms,
+            &self.interrupted,
+        ) catch |lerr| switch (lerr) {
+            error.McpCanceled => return try alloc.print("[MCP_CANCELED] MCP call to '{s}' canceled while waiting for plugin lock.", .{parsed.server}),
+            error.McpTimeout => return try alloc.print("[MCP_LOCK_TIMEOUT] Timed out waiting for plugin lock while validating cached manifest for '{s}'.", .{parsed.server}),
+        };
         const val = ext_mod.validateToolSchemaMatch(parsed.schema_hash, cached, parsed.tool);
         switch (val) {
             .matched => {},
@@ -16038,7 +18135,16 @@ fn executeMcpSearchTool(
         self.mcp_mutex.unlock(self.io);
     }
 
-    ensureSessionMcpLoadedLocked(self);
+    ensureSessionMcpLoadedBoundedLocked(self, 2_000, &self.interrupted) catch |lerr| switch (lerr) {
+        error.McpCanceled, error.McpTimeout => {
+            const msg = try l2.print("[{s}] MCP registry load {s} while waiting for plugin lock.", .{
+                if (lerr == error.McpCanceled) "MCP_CANCELED" else "MCP_LOCK_TIMEOUT",
+                if (lerr == error.McpCanceled) "canceled" else "timed out",
+            });
+            out.append(msg);
+            return .{ .status = .completed, .is_error = true };
+        },
+    };
     const mgr = self.mcp orelse {
         const reason = if (self.mcp_load_error.len > 0) self.mcp_load_error else "UntrustedConfigRoot";
         const msg = try l2.print("[MCP_UNAVAILABLE] Trusted MCP registry unavailable ({s}).", .{reason});
@@ -16083,7 +18189,17 @@ fn executeMcpSearchTool(
         }
     }
 
-    var report = try mgr.searchCachedToolsFiltered(self.io, l2, query, server_filter, 20);
+    var report = mgr.searchCachedToolsFilteredCancelable(self.io, l2, query, server_filter, 20, &self.interrupted) catch |err| switch (err) {
+        error.McpCanceled, error.McpTimeout => {
+            const msg = try l2.print("[{s}] Cached MCP search {s} while waiting for plugin lock.", .{
+                if (err == error.McpCanceled) "MCP_CANCELED" else "MCP_LOCK_TIMEOUT",
+                if (err == error.McpCanceled) "canceled" else "timed out",
+            });
+            out.append(msg);
+            return .{ .status = .completed, .is_error = true };
+        },
+        else => return err,
+    };
     defer report.deinit(l2);
 
     var w: std.Io.Writer.Allocating = .init(l2);
@@ -28519,4 +30635,1416 @@ test "trace emits managed root registered session_id on createRootSession and la
     try std.testing.expectEqual(@as(usize, 1), explicit_l0_count);
     try std.testing.expectEqual(@as(usize, 1), late_wal_count);
     try std.testing.expectEqual(@as(usize, 1), late_l0_count);
+}
+
+test "setConfigKey waits on config_mutex contention instead of spurious SessionBusy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer sess.deinit();
+
+    const Ctx = struct {
+        sess: *Session,
+        entered: std.atomic.Value(bool) = .init(false),
+        err_out: ?anyerror = null,
+
+        fn worker(ctx: *@This()) void {
+            ctx.entered.store(true, .release);
+            ctx.sess.setConfigKey("tui.cursor_blink", "false", false) catch |err| {
+                ctx.err_out = err;
+            };
+        }
+    };
+    var ctx: Ctx = .{ .sess = sess };
+
+    sess.config_mutex.lockUncancelable(io);
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, Ctx.worker, .{&ctx});
+    while (!ctx.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+    sess.config_mutex.unlock(io);
+    group.await(io) catch {};
+
+    try std.testing.expectEqual(@as(?anyerror, null), ctx.err_out);
+    try std.testing.expect(!sess.ext.config.tui_cursor_blink);
+}
+
+test "lazy Session MCP loading honors cancellation and bounded lock wait without latching load_error" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_lazy_mcp" });
+    defer gpa.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_lazy_mcp");
+    defer gpa.free(gdir);
+    const pdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_lazy_mcp/plugins");
+    defer gpa.free(pdir);
+
+    const lock_p = try std.fs.path.join(gpa, &.{ pdir, ".lock" });
+    defer gpa.free(lock_p);
+    var lk_file = try std.Io.Dir.createFileAbsolute(io, lock_p, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+    defer lk_file.close(io);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext_m = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext_m.deinit();
+    var reg_m = try tools.Registry.init(gpa, false);
+    defer reg_m.deinit();
+    const sess = try Session.create(&allocs, io, .{ .cwd = ws }, &ext_m, &reg_m);
+    defer sess.deinit();
+
+    // Hold exclusive plugin lock and enable MCP lazily
+    const ex_op: i32 = @intCast(std.posix.LOCK.EX | std.posix.LOCK.NB);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.flock(lk_file.handle, ex_op)));
+    defer _ = std.posix.system.flock(lk_file.handle, @as(i32, @intCast(std.posix.LOCK.UN)));
+
+    try sess.ext.config.setKey("mcp.enabled", "true", .global);
+
+    // Cancel flag aborts bounded lazy load promptly without latching mcp_load_error
+    sess.interrupted.store(true, .release);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var dctx: ExternalDispatchCtx = .{
+        .session = sess,
+        .l2 = arena.allocator(),
+    };
+    var b_out = mem_mod.BoundedOutput.init();
+    const r_cancel = try executeMcpSearchTool(&dctx, "{}", &b_out);
+    try std.testing.expect(r_cancel.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, b_out.head_buf[0..b_out.head_len], "[MCP_CANCELED]") != null);
+    try std.testing.expectEqual(@as(usize, 0), sess.mcp_load_error.len);
+
+    // Bounded timeout aborts within <=100ms cleanly and remains retryable
+    sess.interrupted.store(false, .release);
+    {
+        sess.mcp_mutex.lockUncancelable(io);
+        defer sess.mcp_mutex.unlock(io);
+        try std.testing.expectError(error.McpTimeout, ensureSessionMcpLoadedBoundedLocked(sess, 25, &sess.interrupted));
+    }
+    try std.testing.expectEqual(@as(usize, 0), sess.mcp_load_error.len);
+
+    // Releasing the exclusive lock allows lazy loading to succeed immediately
+    _ = std.posix.system.flock(lk_file.handle, @as(i32, @intCast(std.posix.LOCK.UN)));
+    {
+        sess.mcp_mutex.lockUncancelable(io);
+        defer sess.mcp_mutex.unlock(io);
+        try ensureSessionMcpLoadedBoundedLocked(sess, 500, &sess.interrupted);
+        try std.testing.expect(sess.mcp != null);
+    }
+}
+
+test "makeTurnAcceptedPayload records active session model even when ext.config.model changes after reload" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{ .global_dir = "" });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{ .model = "frozen-active-model" }, &ext, &reg);
+    defer sess.deinit();
+
+    try ext.config.setKey("model", "qwen-27b", .cli);
+    try std.testing.expectEqualStrings("qwen-27b", ext.config.model);
+    try std.testing.expectEqualStrings("frozen-active-model", sess.cfg.model);
+
+    const empty_imgs: ImageSet = .{};
+    const payload = try makeTurnAcceptedPayload(sess, gpa, "hello", &empty_imgs);
+    defer gpa.free(payload);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "\"model\":\"frozen-active-model\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "qwen-27b") == null);
+}
+
+test "native plugin pass 25: spawnChildFromConfig preserves inherited model_spec and non-reasoning/non-vision capabilities" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    for ([_][]const u8{ gdir, sdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "{\"provider\":\"p\",\"model\":\"fast\",\"providers\":{\"p\":{\"base_url\":\"http://127.0.0.1:1/v1\"}},\"models\":{\"p/fast\":{\"api_model_id\":\"wire-only\",\"supports_vision\":false,\"supports_reasoning\":false}}}\n",
+        );
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "parent.wal" });
+    defer gpa.free(wal_p);
+
+    const parent = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    defer parent.deinit();
+
+    var sub_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "check inherited caps",
+        .role = "explore",
+        .mode = .background,
+    });
+    defer sub_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("wire-only", sub_cfg.model);
+    try std.testing.expectEqualStrings("fast", sub_cfg.model_spec);
+
+    var spawned = try spawnChildFromConfig(parent, gpa, &sub_cfg, "check inherited caps", "c_p25", .background);
+    defer spawned.deinit(gpa);
+
+    const mgr = try ensureChildManager(parent);
+    mgr.mutex.lockUncancelable(io);
+    const child_sess: ?*Session = for (mgr.entries.items) |ent| {
+        if (std.mem.eql(u8, ent.session_id, spawned.child_session_id)) break ent.session;
+    } else null;
+    try std.testing.expect(child_sess != null);
+    try std.testing.expectEqualStrings("wire-only", child_sess.?.cfg.model);
+    try std.testing.expectEqualStrings("fast", child_sess.?.owned_model_spec.?);
+    try std.testing.expect(!child_sess.?.active_supports_vision);
+    try std.testing.expect(!child_sess.?.active_supports_reasoning);
+    try std.testing.expectEqual(ext_mod.EffortLevel.off, child_sess.?.active_effort);
+    mgr.mutex.unlock(io);
+
+    _ = parent.cancelChildSession(spawned.child_session_id);
+    const wait_ids = [_][]const u8{spawned.child_session_id};
+    if (try parent.waitAny(gpa, &wait_ids, null)) |*c| {
+        var cm = c.*;
+        cm.deinit(gpa);
+    }
+}
+
+test "native plugin pass 26: subagent custom endpoint routing, host override preservation, exact one/nested, and null child cfg.model_spec" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    for ([_][]const u8{ gdir, sdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "parent-m",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19201/v1" },
+            \\    "alt": { "base_url": "http://127.0.0.1:19202/v1" }
+            \\  },
+            \\  "models": {
+            \\    "one/parent-m": { "api_model_id": "parent-wire" },
+            \\    "one/cust": { "api_model_id": "cust-wire", "endpoint": "http://127.0.0.1:19203/v1" },
+            \\    "one/one/nested": { "api_model_id": "nested-wire", "endpoint": "http://127.0.0.1:19204/v1" },
+            \\    "alt/alt-m": { "api_model_id": "alt-wire" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "parent26.wal" });
+    defer gpa.free(wal_p);
+    const parent = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    defer parent.deinit();
+
+    // 1. Custom profile endpoint routing + child.cfg.model_spec == null
+    var cust_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "custom ep",
+        .role = "explore",
+        .model = "cust",
+        .mode = .background,
+    });
+    defer cust_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("cust-wire", cust_cfg.model);
+    try std.testing.expectEqualStrings("cust", cust_cfg.model_spec);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19203/v1", cust_cfg.endpoint_url);
+
+    var spawned = try spawnChildFromConfig(parent, gpa, &cust_cfg, "custom ep", "c_p26", .background);
+    defer spawned.deinit(gpa);
+    {
+        const mgr = try ensureChildManager(parent);
+        mgr.mutex.lockUncancelable(io);
+        defer mgr.mutex.unlock(io);
+        const child_sess: ?*Session = for (mgr.entries.items) |ent| {
+            if (std.mem.eql(u8, ent.session_id, spawned.child_session_id)) break ent.session;
+        } else null;
+        try std.testing.expect(child_sess != null);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19203/v1", child_sess.?.cfg.endpoint_url);
+        try std.testing.expectEqualStrings("cust-wire", child_sess.?.cfg.model);
+        try std.testing.expectEqualStrings("cust", child_sess.?.owned_model_spec.?);
+        try std.testing.expectEqual(@as(?[]const u8, null), child_sess.?.cfg.model_spec);
+    }
+    _ = parent.cancelChildSession(spawned.child_session_id);
+    const wait_ids = [_][]const u8{spawned.child_session_id};
+    if (try parent.waitAny(gpa, &wait_ids, null)) |*c| {
+        var cm = c.*;
+        cm.deinit(gpa);
+    }
+
+    // 2. Target provider base_url routing
+    var alt_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "alt ep",
+        .role = "explore",
+        .model = "alt/alt-m",
+        .mode = .background,
+    });
+    defer alt_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("alt-wire", alt_cfg.model);
+    try std.testing.expectEqualStrings("alt-m", alt_cfg.model_spec);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19202/v1", alt_cfg.endpoint_url);
+
+    // 3. Exact `one/nested` slash model ID preserved instead of stripping `one/`
+    var nested_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "nested slash id",
+        .role = "explore",
+        .model = "one/nested",
+        .mode = .background,
+    });
+    defer nested_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("nested-wire", nested_cfg.model);
+    try std.testing.expectEqualStrings("one/nested", nested_cfg.model_spec);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19204/v1", nested_cfg.endpoint_url);
+
+    // 4a. Host override preservation via explicit_endpoint_override
+    ext.config.explicit_endpoint_override = true;
+    defer ext.config.explicit_endpoint_override = false;
+    var ov_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "explicit override",
+        .role = "explore",
+        .model = "cust",
+        .mode = .background,
+    });
+    defer ov_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings(parent.cfg.endpoint_url, ov_cfg.endpoint_url);
+
+    // 4b. Host override preservation when !parent.endpoint_from_ext
+    ext.config.explicit_endpoint_override = false;
+    const host_wal_p = try std.fs.path.join(gpa, &.{ sdir, "host26.wal" });
+    defer gpa.free(host_wal_p);
+    const host_parent = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = host_wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = "http://127.0.0.1:19999/override",
+        .model = ext.config.model,
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    defer host_parent.deinit();
+    try std.testing.expect(!host_parent.endpoint_from_ext);
+    var host_sub = try host_parent.resolveSubagentConfig(gpa, .{
+        .objective = "host override",
+        .role = "explore",
+        .model = "cust",
+        .mode = .background,
+    });
+    defer host_sub.deinit(gpa);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19999/override", host_sub.endpoint_url);
+}
+
+test "native plugin pass 27: cross-provider subagent credentials, target provider capabilities, nested child routing, and disabled provider rejection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    for ([_][]const u8{ gdir, sdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "parent-m",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19201/v1", "api_key": "sk-one" },
+            \\    "alt": { "base_url": "http://127.0.0.1:19202/v1", "api_key": "sk-alt" },
+            \\    "disabledp": { "base_url": "http://127.0.0.1:19209/v1", "api_key": "sk-dis", "enabled": false }
+            \\  },
+            \\  "models": {
+            \\    "one/parent-m": { "api_model_id": "parent-wire", "context_window": 64000, "max_output_tokens": 4096, "supports_vision": true, "supports_reasoning": true },
+            \\    "one/cust": { "api_model_id": "cust-wire", "endpoint": "http://127.0.0.1:19203/v1" },
+            \\    "alt/alt-m": { "api_model_id": "alt-wire", "context_window": 24000, "max_output_tokens": 1500, "supports_vision": false, "supports_reasoning": false },
+            \\    "alt/alt-cust": { "api_model_id": "alt-cust-wire", "endpoint": "http://127.0.0.1:19205/v1" },
+            \\    "disabledp/dm": { "api_model_id": "dm-wire" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "parent27.wal" });
+    defer gpa.free(wal_p);
+    const parent = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .api_key = ext.config.api_key,
+        .model = ext.config.model,
+        .max_child_depth = 3,
+    }, &ext, &reg);
+    defer parent.deinit();
+
+    // 1. Disabled provider must be rejected with error.ProviderDisabled
+    try std.testing.expectError(error.ProviderDisabled, parent.resolveSubagentConfig(gpa, .{
+        .objective = "disabled",
+        .role = "explore",
+        .model = "disabledp/dm",
+        .mode = .background,
+    }));
+
+    // 2. Cross-provider child `alt/alt-m` gets alt's api_key (without leaking secrets into snapshot),
+    //    alt/alt-m capabilities, endpoint_from_ext == true, and nested grandchild custom endpoints.
+    var sub_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "cross provider",
+        .role = "explore",
+        .model = "alt/alt-m",
+        .mode = .background,
+    });
+    defer sub_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("alt", sub_cfg.provider_id);
+    try std.testing.expect(std.mem.indexOf(u8, sub_cfg.config_snapshot_json, "sk-one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sub_cfg.config_snapshot_json, "sk-alt") == null);
+
+    var spawned = try spawnChildFromConfig(parent, gpa, &sub_cfg, "cross provider", "c_p27", .background);
+    defer spawned.deinit(gpa);
+
+    var child_ref: ?*Session = null;
+    {
+        const mgr = try ensureChildManager(parent);
+        mgr.mutex.lockUncancelable(io);
+        defer mgr.mutex.unlock(io);
+        child_ref = for (mgr.entries.items) |ent| {
+            if (std.mem.eql(u8, ent.session_id, spawned.child_session_id)) break ent.session;
+        } else null;
+        try std.testing.expect(child_ref != null);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19202/v1", child_ref.?.cfg.endpoint_url);
+        try std.testing.expectEqualStrings("sk-alt", child_ref.?.cfg.api_key);
+        try std.testing.expectEqualStrings("alt", child_ref.?.sessionProviderId());
+        try std.testing.expect(child_ref.?.endpoint_from_ext);
+        try std.testing.expectEqual(@as(u32, 24000), child_ref.?.cfg.context_window);
+        try std.testing.expectEqual(@as(u32, 1500), child_ref.?.cfg.max_tokens_output);
+        try std.testing.expectEqual(@as(u32, 1500), child_ref.?.active_max_output_tokens);
+        try std.testing.expect(!child_ref.?.active_supports_vision);
+        try std.testing.expect(!child_ref.?.active_supports_reasoning);
+        try std.testing.expectEqual(ext_mod.EffortLevel.off, child_ref.?.active_effort);
+    }
+
+    // Nested depth-2 grandchild resolution on `alt` child routes both same-provider custom & cross-provider custom.
+    var gc_alt = try child_ref.?.resolveSubagentConfig(gpa, .{
+        .objective = "grandchild alt custom",
+        .role = "explore",
+        .model = "alt-cust",
+        .mode = .background,
+    });
+    defer gc_alt.deinit(gpa);
+    try std.testing.expectEqualStrings("alt", gc_alt.provider_id);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19205/v1", gc_alt.endpoint_url);
+
+    var gc_one = try child_ref.?.resolveSubagentConfig(gpa, .{
+        .objective = "grandchild one custom",
+        .role = "explore",
+        .model = "one/cust",
+        .mode = .background,
+    });
+    defer gc_one.deinit(gpa);
+    try std.testing.expectEqualStrings("one", gc_one.provider_id);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19203/v1", gc_one.endpoint_url);
+
+    _ = parent.cancelChildSession(spawned.child_session_id);
+    const wait_ids = [_][]const u8{spawned.child_session_id};
+    if (try parent.waitAny(gpa, &wait_ids, null)) |*c| {
+        var cm = c.*;
+        cm.deinit(gpa);
+    }
+}
+
+test "native plugin pass 28: inherited subagent route preserved across parent provider switch and synchronized with root catalog refresh" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    for ([_][]const u8{ gdir, sdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "parent-m",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19201/v1", "api_key": "sk-one" },
+            \\    "alt": { "base_url": "http://127.0.0.1:19202/v1", "api_key": "sk-alt" }
+            \\  },
+            \\  "models": {
+            \\    "one/parent-m": { "api_model_id": "parent-wire" },
+            \\    "alt/alt-m": { "api_model_id": "alt-wire" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "parent28.wal" });
+    defer gpa.free(wal_p);
+    const parent = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .api_key = ext.config.api_key,
+        .model = ext.config.model,
+        .max_child_depth = 3,
+    }, &ext, &reg);
+    defer parent.deinit();
+
+    // 1. Resolve inherited subagent on provider "one", switch parent to "alt", then spawn:
+    //    child MUST retain "one"'s model, endpoint, and api_key.
+    var sub_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "inherited snapshot",
+        .role = "explore",
+        .mode = .background,
+    });
+    defer sub_cfg.deinit(gpa);
+    try std.testing.expectEqualStrings("sk-one", sub_cfg.api_key);
+    try std.testing.expect(std.mem.indexOf(u8, sub_cfg.config_snapshot_json, "sk-one") == null);
+
+    try parent.selectProvider("alt", false);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19202/v1", parent.cfg.endpoint_url);
+    try std.testing.expectEqualStrings("sk-alt", parent.cfg.api_key);
+
+    var spawned = try spawnChildFromConfig(parent, gpa, &sub_cfg, "inherited snapshot", "c_p28", .background);
+    defer spawned.deinit(gpa);
+
+    var child_ref: ?*Session = null;
+    {
+        const mgr = try ensureChildManager(parent);
+        mgr.mutex.lockUncancelable(io);
+        defer mgr.mutex.unlock(io);
+        child_ref = for (mgr.entries.items) |ent| {
+            if (std.mem.eql(u8, ent.session_id, spawned.child_session_id)) break ent.session;
+        } else null;
+        try std.testing.expect(child_ref != null);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19201/v1", child_ref.?.cfg.endpoint_url);
+        try std.testing.expectEqualStrings("sk-one", child_ref.?.cfg.api_key);
+        try std.testing.expectEqualStrings("parent-wire", child_ref.?.cfg.model);
+        try std.testing.expectEqualStrings("one", child_ref.?.sessionProviderId());
+        try std.testing.expectEqual(&parent.ext.catalog_mutex, &child_ref.?.ext.catalog_mutex);
+    }
+
+    // 2. Concurrent root catalog mutation under parent.lockConfig vs nested child resolveSubagentConfig
+    const RefreshWorker = struct {
+        parent_s: *Session,
+
+        fn run(self_w: *@This()) void {
+            var i: usize = 0;
+            while (i < 64) : (i += 1) {
+                self_w.parent_s.lockConfig();
+                self_w.parent_s.ext.config.clearDiscoveredModelsForProvider("alt");
+                self_w.parent_s.ext.config.upsertDiscoveredModelForProvider("alt", "alt-dyn", 32000, 2048, true, true) catch {};
+                self_w.parent_s.ext.config.markConfiguredProfilesDiscoveredForProvider("alt");
+                self_w.parent_s.unlockConfig();
+            }
+        }
+    };
+    var worker: RefreshWorker = .{ .parent_s = parent };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, RefreshWorker.run, .{&worker});
+    {
+        var j: usize = 0;
+        while (j < 64) : (j += 1) {
+            var gc = try child_ref.?.resolveSubagentConfig(gpa, .{
+                .objective = "concurrent lookup",
+                .role = "explore",
+                .model = "alt/alt-dyn",
+                .mode = .background,
+            });
+            gc.deinit(gpa);
+        }
+    }
+    try group.await(io);
+
+    _ = parent.cancelChildSession(spawned.child_session_id);
+    const wait_ids = [_][]const u8{spawned.child_session_id};
+    if (try parent.waitAny(gpa, &wait_ids, null)) |*c| {
+        var cm = c.*;
+        cm.deinit(gpa);
+    }
+}
+
+test "native plugin pass 29: retired dumpSystemPrompt lifetime, explicit subagent max_tokens_output limit, selectEffortOnly requested effort, and reloadExtensions MCP status delta" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins/ctxp29");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    const pdir = try std.fs.path.join(gpa, &.{ gdir, "plugins", "ctxp29" });
+    defer gpa.free(pdir);
+    for ([_][]const u8{ gdir, sdir, plugins_d, pdir }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "nor",
+            \\  "mcp": { "enabled": true },
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19201/v1" }
+            \\  },
+            \\  "models": {
+            \\    "one/nor": { "api_model_id": "nor-wire", "supports_reasoning": false },
+            \\    "one/rs": { "api_model_id": "rs-wire", "supports_reasoning": true },
+            \\    "one/big-out": { "api_model_id": "big-wire", "max_output_tokens": 65536 },
+            \\    "one/small-out": { "api_model_id": "small-wire", "max_output_tokens": 1500 }
+            \\  }
+            \\}
+            \\
+        );
+    }
+    const mcp_p = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"mcpServers\":{}}\n");
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p29_main.wal" });
+    defer gpa.free(wal_p);
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .max_tokens_output = 4096,
+        .max_tokens_output_from_profile = false,
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. dumpSystemPrompt() immutable_shared slice stays intact after startNewSessionWal replaces l0_system_prompt.
+    const prompt_before = sess.dumpSystemPrompt();
+    const prompt_copy = try gpa.dupe(u8, prompt_before);
+    defer gpa.free(prompt_copy);
+    const ctx_file = try std.fs.path.join(gpa, &.{ pdir, "CTX.md" });
+    defer gpa.free(ctx_file);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, ctx_file, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "CTX_PASS29_MARKER\n");
+    }
+    const man_p = try std.fs.path.join(gpa, &.{ pdir, "zbit-plugin.json" });
+    defer gpa.free(man_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"name\":\"ctxp29\",\"version\":\"1.0.0\",\"context\":[\"CTX.md\"]}\n");
+    }
+    try sess.startNewSessionWal();
+    try std.testing.expect(std.mem.indexOf(u8, sess.dumpSystemPrompt(), "CTX_PASS29_MARKER") != null);
+    try std.testing.expect(!std.mem.eql(u8, prompt_copy, sess.dumpSystemPrompt()));
+    try std.testing.expectEqualStrings(prompt_copy, prompt_before);
+
+    // 2. Explicit host max_tokens_output (4096) is preserved for 65536-token subagent and capped for 1500-token subagent.
+    var big_sub = try sess.resolveSubagentConfig(gpa, .{
+        .objective = "big out",
+        .role = "explore",
+        .model = "big-out",
+        .mode = .background,
+    });
+    defer big_sub.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 4096), big_sub.max_tokens_output);
+    try std.testing.expect(!big_sub.max_tokens_output_from_profile);
+
+    var spawned_big = try spawnChildFromConfig(sess, gpa, &big_sub, "big out", "c_p29_big", .background);
+    defer spawned_big.deinit(gpa);
+    {
+        const mgr = try ensureChildManager(sess);
+        mgr.mutex.lockUncancelable(io);
+        defer mgr.mutex.unlock(io);
+        const child_big: ?*Session = for (mgr.entries.items) |ent| {
+            if (std.mem.eql(u8, ent.session_id, spawned_big.child_session_id)) break ent.session;
+        } else null;
+        try std.testing.expect(child_big != null);
+        try std.testing.expectEqual(@as(u32, 4096), child_big.?.cfg.max_tokens_output);
+    }
+    _ = sess.cancelChildSession(spawned_big.child_session_id);
+    const wait_big = [_][]const u8{spawned_big.child_session_id};
+    if (try sess.waitAny(gpa, &wait_big, null)) |*c| {
+        var cm = c.*;
+        cm.deinit(gpa);
+    }
+
+    var small_sub = try sess.resolveSubagentConfig(gpa, .{
+        .objective = "small out",
+        .role = "explore",
+        .model = "small-out",
+        .mode = .background,
+    });
+    defer small_sub.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 1500), small_sub.max_tokens_output);
+
+    // 3. selectEffortOnly(.low, true) on non-reasoning model clamps active_effort while persisting "low".
+    try sess.selectEffortOnly(.low, true);
+    try std.testing.expectEqual(ext_mod.EffortLevel.off, sess.active_effort);
+    try std.testing.expectEqual(ext_mod.EffortLevel.low, sess.ext.config.effort);
+    try std.testing.expect(sess.effort_clamped_by_model);
+    try sess.selectModelForProvider("one", "rs", null, false);
+    try std.testing.expectEqual(ext_mod.EffortLevel.low, sess.active_effort);
+    try std.testing.expect(!sess.effort_clamped_by_model);
+    {
+        var ext_re = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+        defer ext_re.deinit();
+        try std.testing.expectEqual(ext_mod.EffortLevel.low, ext_re.config.effort);
+    }
+
+    // 4. reloadExtensions reports changed:true across empty <-> invalid mcp.json transitions.
+    try std.testing.expect(sess.mcp != null);
+    try std.testing.expectEqual(@as(usize, 0), sess.mcp_load_error.len);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{bad");
+    }
+    const rep_bad = try sess.reloadExtensions(gpa);
+    defer gpa.free(rep_bad.delta);
+    try std.testing.expect(rep_bad.changed);
+    try std.testing.expect(sess.mcp == null);
+    try std.testing.expect(sess.mcp_load_error.len > 0);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"mcpServers\":{}}\n");
+    }
+    const rep_fix = try sess.reloadExtensions(gpa);
+    defer gpa.free(rep_fix.delta);
+    try std.testing.expect(rep_fix.changed);
+    try std.testing.expect(sess.mcp != null);
+    try std.testing.expectEqual(@as(usize, 0), sess.mcp_load_error.len);
+    const rep_noop = try sess.reloadExtensions(gpa);
+    defer gpa.free(rep_noop.delta);
+    try std.testing.expect(!rep_noop.changed);
+}
+
+test "native plugin pass 31: embedded host endpoint updates on cross-provider config/set model while same-provider change preserves host endpoint" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "init-m",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19210/v1" },
+            \\    "two": { "base_url": "http://127.0.0.1:18888/v1" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p31.wal" });
+    defer gpa.free(wal_p);
+
+    // Embedded host session: explicit endpoint_url -> endpoint_from_ext == false
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = "http://127.0.0.1:19999/v1",
+        .model = "init-m",
+        .api_key = "sk-host",
+    }, &ext, &reg);
+    defer sess.deinit();
+    try std.testing.expect(!sess.endpoint_from_ext);
+
+    try sess.setConfigKey("model", "same-m", false);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19999/v1", sess.cfg.endpoint_url);
+    try std.testing.expect(!sess.endpoint_from_ext);
+
+    try sess.setConfigKey("model", "two/foo", false);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18888/v1", sess.cfg.endpoint_url);
+    try std.testing.expect(sess.endpoint_from_ext);
+    try std.testing.expectEqualStrings("foo", sess.cfg.model);
+}
+
+test "native plugin pass 32: same-provider config/set model preserves env API key and nested grandchild preserves inherited ZBIT_ENDPOINT override after root switches provider" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "init-m",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19210/v1", "api_key": "sk-stored-old" },
+            \\    "two": { "base_url": "http://127.0.0.1:18888/v1", "api_key": "sk-two" }
+            \\  },
+            \\  "models": {
+            \\    "one/prof-model": { "api_model_id": "prof-wire", "endpoint": "http://127.0.0.1:19777/v1" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    const env_pairs = [_]ext_mod.EnvPair{
+        .{ .key = "ZBIT_ENDPOINT", .value = "http://127.0.0.1:19991/v1" },
+        .{ .key = "ZBIT_API_KEY", .value = "sk-env-live" },
+    };
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir, .env_pairs = &env_pairs });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p32_root.wal" });
+    defer gpa.free(wal_p);
+    const c_wal_p = try std.fs.path.join(gpa, &.{ sdir, "p32_child.wal" });
+    defer gpa.free(c_wal_p);
+
+    const root = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .max_child_depth = 2,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer root.deinit();
+    try std.testing.expect(root.explicit_endpoint_override);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19991/v1", root.cfg.endpoint_url);
+    try std.testing.expectEqualStrings("sk-env-live", root.cfg.api_key);
+
+    // 1. Same-provider config/set model preserves env ZBIT_API_KEY and ZBIT_ENDPOINT.
+    try root.setConfigKey("model", "other-m", false);
+    try std.testing.expectEqualStrings("sk-env-live", root.cfg.api_key);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19991/v1", root.cfg.endpoint_url);
+
+    // 2. Inherited child snapshots explicit_endpoint_override even if root later switches to provider `two`.
+    var sub1 = try root.resolveSubagentConfig(gpa, .{ .objective = "c1" });
+    defer sub1.deinit(gpa);
+    try std.testing.expect(sub1.explicit_endpoint_override);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19991/v1", sub1.endpoint_url);
+    try std.testing.expectEqualStrings("sk-env-live", sub1.api_key);
+
+    const child = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = c_wal_p,
+        .sessions_dir = "",
+        .max_child_depth = 2,
+        .endpoint_url = sub1.endpoint_url,
+        .api_key = sub1.api_key,
+        .model = sub1.model,
+        .model_spec = sub1.model_spec,
+        .provider_id = sub1.provider_id,
+        .endpoint_from_ext_override = sub1.endpoint_from_ext,
+        .explicit_endpoint_override_snap = sub1.explicit_endpoint_override,
+        .lineage = sub1.lineage,
+    }, &ext, &reg);
+    defer child.deinit();
+
+    try root.selectProvider("two", false);
+    try std.testing.expect(!root.explicit_endpoint_override);
+
+    var sub2 = try child.resolveSubagentConfig(gpa, .{ .objective = "gc", .model = "one/prof-model" });
+    defer sub2.deinit(gpa);
+    try std.testing.expect(sub2.explicit_endpoint_override);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19991/v1", sub2.endpoint_url);
+    try std.testing.expectEqualStrings("sk-env-live", sub2.api_key);
+}
+
+test "native plugin pass 33: getProviderJson base_url separation, profile-only listModelsJson, and setConfigKey rollback" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    // 1. Profile-only listModelsJson excludes unroutable builtin models when `default` has empty base_url.
+    {
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io,
+                \\{
+                \\  "model": "prof",
+                \\  "models": {
+                \\    "prof": { "api_model_id": "prof-wire", "endpoint": "http://127.0.0.1:19311/v1" }
+                \\  }
+                \\}
+                \\
+            );
+        }
+        var ext_prof = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+        defer ext_prof.deinit();
+        var reg_prof = try Registry.init(gpa, false);
+        defer reg_prof.deinit();
+        const allocs_prof = mem_mod.Allocators.init(gpa);
+        const wal_prof = try std.fs.path.join(gpa, &.{ sdir, "p33_prof.wal" });
+        defer gpa.free(wal_prof);
+        const sess_prof = try Session.create(&allocs_prof, io, .{
+            .cwd = gdir,
+            .wal_path = wal_prof,
+            .sessions_dir = sdir,
+            .endpoint_url = ext_prof.config.effectiveEndpoint(),
+            .model = ext_prof.config.model,
+            .api_key = ext_prof.config.api_key,
+        }, &ext_prof, &reg_prof);
+        defer sess_prof.deinit();
+
+        const mjson = try sess_prof.listModelsJson(gpa);
+        defer gpa.free(mjson);
+        try std.testing.expect(std.mem.indexOf(u8, mjson, "\"qualified_id\":\"default/prof\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mjson, "\"qualified_id\":\"default/qwen-35b\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, mjson, "\"qualified_id\":\"default/qwen-flash\"") == null);
+    }
+
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "qwen-35b",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19310/v1", "api_key": "sk-one" }
+            \\  },
+            \\  "models": {
+            \\    "one/custom": { "api_model_id": "cust-wire", "endpoint": "http://127.0.0.1:19312/v1" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p33.wal" });
+    defer gpa.free(wal_p);
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 2. Selecting custom-endpoint model on provider `one` preserves `base_url` in getProviderJson & providerSecretLocked.
+    try sess.selectModelForProvider("one", "custom", null, false);
+    try std.testing.expectEqualStrings("http://127.0.0.1:19312/v1", sess.cfg.endpoint_url);
+    const pjson = try sess.getProviderJson(gpa);
+    defer gpa.free(pjson);
+    try std.testing.expect(std.mem.indexOf(u8, pjson, "\"base_url\":\"http://127.0.0.1:19310/v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pjson, "\"effective_endpoint\":\"http://127.0.0.1:19312/v1\"") != null);
+    sess.lockConfig();
+    const reused_secret = try sess.providerSecretLocked("one", "http://127.0.0.1:19310/v1", null);
+    sess.unlockConfig();
+    try std.testing.expectEqualStrings("sk-one", reused_secret);
+
+    // 3. Failed setConfigKey(..., true) rolls back runtime + ConfigStore state when config.json is malformed.
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{corrupt");
+    }
+    const orig_effort = sess.active_effort;
+    const orig_theme = sess.ext.config.tui_theme;
+    const orig_theme_prov = sess.ext.config.provenance.get("tui.theme");
+    const orig_model = try gpa.dupe(u8, sess.cfg.model);
+    defer gpa.free(orig_model);
+
+    try std.testing.expectError(error.InvalidConfigJson, sess.setConfigKey("effort", "low", true));
+    try std.testing.expectEqual(orig_effort, sess.active_effort);
+    try std.testing.expectEqual(orig_effort, sess.ext.config.effort);
+
+    try std.testing.expectError(error.InvalidConfigJson, sess.setConfigKey("tui.theme", "light", true));
+    try std.testing.expectEqual(orig_theme, sess.ext.config.tui_theme);
+    try std.testing.expectEqualDeep(orig_theme_prov, sess.ext.config.provenance.get("tui.theme"));
+
+    try std.testing.expectError(error.InvalidConfigJson, sess.setConfigKey("model", "qwen-flash", true));
+    try std.testing.expectEqualStrings(orig_model, sess.cfg.model);
+    try std.testing.expectEqualStrings("one", sess.ext.config.active_provider);
+
+    const disk_after = try std.Io.Dir.cwd().readFileAlloc(io, cfg_p, gpa, .limited(4096));
+    defer gpa.free(disk_after);
+    try std.testing.expectEqualStrings("{corrupt", disk_after);
+}
+
+test "native plugin pass 34: unverified model/select saveSelection with credentials dir and ConfigStore.setKey endpoint cache clear" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    try tmp.dir.createDirPath(io, "credentials.json");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "init-m",
+            \\  "providers": {
+            \\    "one": { "base_url": "http://127.0.0.1:19410/v1" },
+            \\    "two": { "base_url": "http://127.0.0.1:19411/v1" }
+            \\  }
+            \\}
+            \\
+        );
+    }
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p34.wal" });
+    defer gpa.free(wal_p);
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = gdir,
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .model = ext.config.model,
+        .api_key = ext.config.api_key,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // Unverified selection persist uses saveSelection even if credentials.json is a directory.
+    try sess.selectModelForProvider("two", "alt-m", .low, true);
+    try std.testing.expectEqualStrings("alt-m", sess.cfg.model);
+    try std.testing.expectEqualStrings("two", sess.ext.config.active_provider);
+
+    const saved_raw = try std.Io.Dir.cwd().readFileAlloc(io, cfg_p, gpa, .limited(4096));
+    defer gpa.free(saved_raw);
+    try std.testing.expect(std.mem.indexOf(u8, saved_raw, "\"provider\":\"two\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_raw, "\"model\":\"alt-m\"") != null);
+}
+
+test "native plugin pass 36: FailingAllocator llm.proxy rollback, owned_api_key across model+base_url, ZBIT_ENDPOINT+api_key, and synced L0 getContextStats" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(gdir);
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "plugins");
+    const sdir = try std.fs.path.join(gpa, &.{ gdir, "sessions" });
+    defer gpa.free(sdir);
+    const plugins_d = try std.fs.path.join(gpa, &.{ gdir, "plugins" });
+    defer gpa.free(plugins_d);
+    for ([_][]const u8{ gdir, sdir, plugins_d }) |dpath| {
+        var d = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    const cred_p = try std.fs.path.join(gpa, &.{ gdir, "credentials.json" });
+    defer gpa.free(cred_p);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{
+            \\  "provider": "one",
+            \\  "model": "qwen-35b",
+            \\  "providers": { "one": { "base_url": "http://127.0.0.1:19420/v1" } },
+            \\  "llm": { "proxy": "http://127.0.0.1:3128" }
+            \\}
+            \\
+        );
+    }
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cred_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"providers\":{\"one\":{\"api_key\":\"sk-stored\"}}}\n");
+    }
+
+    // 1. FailingAllocator sweep over Session.setConfigKey("llm.proxy", ..., true) never double-frees.
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        var allocs = mem_mod.Allocators.init(gpa);
+        const wal_p = try std.fs.path.join(gpa, &.{ sdir, "p36a.wal" });
+        defer gpa.free(wal_p);
+        const sess = try Session.create(&allocs, io, .{
+            .cwd = gdir,
+            .wal_path = wal_p,
+            .sessions_dir = sdir,
+            .endpoint_url = ext.config.effectiveEndpoint(),
+            .model = ext.config.model,
+            .api_key = ext.config.api_key,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var proxy_saw_oom = false;
+        var proxy_ok = false;
+        for (0..128) |fi| {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fi });
+            const fa_a = fa.allocator();
+            const prev_allocs = sess.allocs;
+            const fa_allocs = mem_mod.Allocators.init(fa_a);
+            sess.allocs = &fa_allocs;
+            sess.ext.config.l0 = fa_a;
+            defer {
+                sess.allocs = prev_allocs;
+                sess.ext.config.l0 = gpa;
+            }
+            if (sess.setConfigKey("llm.proxy", "http://127.0.0.1:9090", true)) |_| {
+                try std.testing.expectEqualStrings("http://127.0.0.1:9090", sess.ext.config.proxy.?);
+                proxy_ok = true;
+                break;
+            } else |err| {
+                try std.testing.expect(fa.has_induced_failure);
+                try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+                try std.testing.expectEqualStrings("http://127.0.0.1:3128", sess.ext.config.proxy.?);
+                proxy_saw_oom = true;
+            }
+        }
+        try std.testing.expect(proxy_saw_oom and proxy_ok);
+    }
+
+    // 2. Same-provider config/set model + provider.base_url keeps Session.cfg.api_key valid (stored + env),
+    //    and ZBIT_ENDPOINT + setConfigKey("llm.api_key") preserves explicit endpoint override.
+    {
+        var ext_s = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+        defer ext_s.deinit();
+        var reg_s = try Registry.init(gpa, false);
+        defer reg_s.deinit();
+        const allocs_s = mem_mod.Allocators.init(gpa);
+        const wal_s = try std.fs.path.join(gpa, &.{ sdir, "p36b.wal" });
+        defer gpa.free(wal_s);
+        const sess_s = try Session.create(&allocs_s, io, .{
+            .cwd = gdir,
+            .wal_path = wal_s,
+            .sessions_dir = sdir,
+            .endpoint_url = ext_s.config.effectiveEndpoint(),
+            .model = ext_s.config.model,
+            .api_key = ext_s.config.api_key,
+        }, &ext_s, &reg_s);
+        defer sess_s.deinit();
+
+        try sess_s.setConfigKey("model", "qwen-flash", false);
+        try sess_s.setConfigKey("provider.base_url", "http://127.0.0.1:19421/v1", true);
+        try std.testing.expectEqualStrings("sk-stored", sess_s.cfg.api_key);
+
+        // Under ZBIT_ENDPOINT override, updating llm.api_key preserves the override endpoint!
+        try sess_s.ext.config.applyEnvPairs(&.{
+            .{ .key = "ZBIT_ENDPOINT", .value = "http://127.0.0.1:19499/override" },
+        });
+        try sess_s.setConfigKey("llm.endpoint", "http://127.0.0.1:19499/override", false);
+        try std.testing.expect(sess_s.ext.config.explicit_endpoint_override);
+        try sess_s.setConfigKey("llm.api_key", "sk-rotated", false);
+        try std.testing.expect(sess_s.ext.config.explicit_endpoint_override);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19499/override", sess_s.ext.config.endpoint);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19499/override", sess_s.cfg.endpoint_url);
+        try std.testing.expectEqualStrings("sk-rotated", sess_s.cfg.api_key);
+    }
+
+    // 2b. Fresh session with ZBIT_API_KEY (.env): provider.base_url change preserves cfg.api_key without persisting env secret.
+    {
+        var ext_e = try ext_mod.ExtManager.load(gpa, io, gdir, .{
+            .global_dir = gdir,
+            .env_pairs = &.{.{ .key = "ZBIT_API_KEY", .value = "sk-env" }},
+        });
+        defer ext_e.deinit();
+        var reg_e = try Registry.init(gpa, false);
+        defer reg_e.deinit();
+        const allocs_e = mem_mod.Allocators.init(gpa);
+        const wal_e = try std.fs.path.join(gpa, &.{ sdir, "p36e.wal" });
+        defer gpa.free(wal_e);
+        const sess_e = try Session.create(&allocs_e, io, .{
+            .cwd = gdir,
+            .wal_path = wal_e,
+            .sessions_dir = sdir,
+            .endpoint_url = ext_e.config.effectiveEndpoint(),
+            .model = ext_e.config.model,
+            .api_key = ext_e.config.api_key,
+        }, &ext_e, &reg_e);
+        defer sess_e.deinit();
+
+        try sess_e.setConfigKey("model", "qwen-flash", false);
+        try sess_e.setConfigKey("provider.base_url", "http://127.0.0.1:19422/v1", true);
+        try std.testing.expectEqualStrings("sk-env", sess_e.cfg.api_key);
+        try std.testing.expectEqualStrings("sk-env", sess_e.ext.config.api_key);
+        const cred_after = try std.Io.Dir.cwd().readFileAlloc(io, cred_p, gpa, .limited(4096));
+        defer gpa.free(cred_after);
+        try std.testing.expect(std.mem.indexOf(u8, cred_after, "sk-env") == null);
+        try std.testing.expect(std.mem.indexOf(u8, cred_after, "sk-stored") == null);
+    }
+
+    // 2c. Fresh ZBIT_ENDPOINT session: setConfigKey("llm.api_key") preserves .env endpoint override directly.
+    {
+        var ext_ov = try ext_mod.ExtManager.load(gpa, io, gdir, .{
+            .global_dir = gdir,
+            .env_pairs = &.{.{ .key = "ZBIT_ENDPOINT", .value = "http://127.0.0.1:19499/env-override" }},
+        });
+        defer ext_ov.deinit();
+        var reg_ov = try Registry.init(gpa, false);
+        defer reg_ov.deinit();
+        const allocs_ov = mem_mod.Allocators.init(gpa);
+        const wal_ov = try std.fs.path.join(gpa, &.{ sdir, "p36ov.wal" });
+        defer gpa.free(wal_ov);
+        const sess_ov = try Session.create(&allocs_ov, io, .{
+            .cwd = gdir,
+            .wal_path = wal_ov,
+            .sessions_dir = sdir,
+            .endpoint_url = ext_ov.config.effectiveEndpoint(),
+            .model = ext_ov.config.model,
+            .api_key = ext_ov.config.api_key,
+        }, &ext_ov, &reg_ov);
+        defer sess_ov.deinit();
+
+        try std.testing.expect(sess_ov.ext.config.explicit_endpoint_override);
+        try sess_ov.setConfigKey("llm.api_key", "sk-rotated", false);
+        try std.testing.expect(sess_ov.ext.config.explicit_endpoint_override);
+        try std.testing.expectEqual(ext_mod.ConfigSource.env, sess_ov.ext.config.provenance.get("llm.endpoint").?.source);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19499/env-override", sess_ov.ext.config.endpoint);
+        try std.testing.expectEqualStrings("http://127.0.0.1:19499/env-override", sess_ov.cfg.endpoint_url);
+    }
+
+    // 3. getContextStats returns consistent L0 byte/token/sha telemetry across startNewSessionWal L0 rebuild.
+    {
+        var ext_c = try ext_mod.ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir });
+        defer ext_c.deinit();
+        var reg_c = try Registry.init(gpa, false);
+        defer reg_c.deinit();
+        const allocs_c = mem_mod.Allocators.init(gpa);
+        const wal_c = try std.fs.path.join(gpa, &.{ sdir, "p36c.wal" });
+        defer gpa.free(wal_c);
+        const sess_c = try Session.create(&allocs_c, io, .{
+            .cwd = gdir,
+            .wal_path = wal_c,
+            .sessions_dir = sdir,
+            .endpoint_url = ext_c.config.effectiveEndpoint(),
+            .model = ext_c.config.model,
+            .api_key = ext_c.config.api_key,
+        }, &ext_c, &reg_c);
+        defer sess_c.deinit();
+
+        const cs1 = sess_c.getContextStats();
+        const agents_p = try std.fs.path.join(gpa, &.{ gdir, "AGENTS.md" });
+        defer gpa.free(agents_p);
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, agents_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, "# Pass 36 L0 Telemetry Context\nEnsure getContextStats reads updated L0 fields atomically.\n");
+        }
+        try sess_c.startNewSessionWal();
+        const cs2 = sess_c.getContextStats();
+        try std.testing.expect(!std.mem.eql(u8, &cs1.l0_prefix_sha256, &cs2.l0_prefix_sha256));
+        try std.testing.expect(cs2.l0_total_bytes > cs1.l0_total_bytes);
+        try std.testing.expectEqual(sess_c.l0_breakdown.total_bytes, cs2.l0_total_bytes);
+        try std.testing.expectEqualSlices(u8, &sess_c.l0_prefix_sha256, &cs2.l0_prefix_sha256);
+    }
 }

@@ -5082,7 +5082,7 @@ test "D-6: OOM fault injection across Session.spawn, git worktree provisioning, 
         mc.deinit(gpa);
     }
     probe_sp.deinit(fa.allocator());
-    const baseline_entries = mgr.entryCount();
+    var expected_entries = mgr.entryCount();
 
     // 2. Inject OOM at every relative allocation point across Session.spawn (worktree + child + registerSession + startEntryRunner)
     var saw_spawn_oom = false;
@@ -5101,6 +5101,8 @@ test "D-6: OOM fault injection across Session.spawn, git worktree provisioning, 
                 mc.deinit(gpa);
             }
             msp.deinit(fa.allocator());
+            expected_entries += 1;
+            try std.testing.expectEqual(expected_entries, mgr.entryCount());
         } else |err| {
             fa.fail_index.store(std.math.maxInt(usize), .release);
             try std.testing.expect(err == error.OutOfMemory or err == error.WorktreePrepareFailed);
@@ -5108,7 +5110,7 @@ test "D-6: OOM fault injection across Session.spawn, git worktree provisioning, 
             max_spawn_oom_rel = fi;
             // Live runner's worktree MUST still exist; zero leaked SessionManager entries!
             try std.Io.Dir.cwd().access(io, live_wt_path, .{});
-            try std.testing.expectEqual(baseline_entries, mgr.entryCount());
+            try std.testing.expectEqual(expected_entries, mgr.entryCount());
         }
     }
     try std.testing.expect(saw_spawn_oom and max_spawn_oom_rel > 0);
