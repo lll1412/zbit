@@ -4303,23 +4303,25 @@ pub fn collectSlashArgOptions(
                 tf.options[@min(oi, tf.options.len -| 1)]
             else
                 @tagName(state.panel.currentTheme());
-            const themes = [_]struct { name: []const u8, desc: []const u8 }{
-                .{ .name = "system", .desc = state.language().text("Follow terminal background via OSC 11 (default)", "跟随终端背景") },
-                .{ .name = "dark", .desc = state.language().text("Warm Obsidian (#141312) · terracotta & slate", "暖黑与陶橙") },
-                .{ .name = "light", .desc = state.language().text("Alabaster Ink (#F5F2EB) · warm paper & cobalt", "暖白与钴蓝") },
-                .{ .name = "tokyonight", .desc = state.language().text("Tokyo Night Storm (#1A1B26) indigo & cyan", "靛蓝与青色") },
-                .{ .name = "catppuccin", .desc = state.language().text("Catppuccin Mocha (#1E1E2E) mauve & sky", "淡紫与天蓝") },
-                .{ .name = "gruvbox", .desc = state.language().text("Gruvbox Dark (#1D2021) warm retro contrast", "复古暖色") },
-                .{ .name = "nord", .desc = state.language().text("Nord Polar Night (#2E3440) frost & aurora", "极夜与冰蓝") },
-            };
-            for (themes) |th| {
-                const label = if (state.focus_layout) comp.optionLabel(state.language(), .theme, th.name) else th.name;
-                if (!containsAsciiIgnoreCase(th.name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
+            const lang = state.language();
+            for (tf.options) |name| {
+                const mode = ThemeMode.fromStr(name) orelse continue;
+                const label = mode.label(lang);
+                if (!containsAsciiIgnoreCase(name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
                 try out.append(alloc, .{
-                    .value = th.name,
-                    .label = label,
-                    .detail = th.desc,
-                    .is_active = std.mem.eql(u8, th.name, cur),
+                    .value = name,
+                    .label = if (state.focus_layout) label else name,
+                    .detail = switch (mode) {
+                        .system => lang.text("Follow terminal background via OSC 11 (default)", "跟随终端背景"),
+                        .dark => lang.text("Warm Obsidian (#141312) · terracotta & slate", "暖黑与陶橙"),
+                        .light => lang.text("Alabaster Ink (#F5F2EB) · warm paper & cobalt", "暖白与钴蓝"),
+                        .tokyonight => lang.text("Tokyo Night Storm (#1A1B26) indigo & cyan", "靛蓝与青色"),
+                        .catppuccin => lang.text("Catppuccin Mocha (#1E1E2E) mauve & sky", "淡紫与天蓝"),
+                        .atom_one_light => lang.text("Cool white (#FAFAFA) · blue & magenta", "冷白与蓝紫"),
+                        .atom_one_dark => lang.text("Blue grey (#282C34) · blue & violet", "蓝灰与紫罗兰"),
+                        .no_color => unreachable,
+                    },
+                    .is_active = std.mem.eql(u8, name, cur),
                 });
             }
         },

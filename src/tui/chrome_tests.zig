@@ -143,8 +143,8 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
     try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xF5F2EB), theme.themeTokens(.light).bg_canvas);
 }
 
-test "all 7 themes clear 4.5:1 contrast for text, muted, link, and Nord code tokens" {
-    const explicit_modes = [_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord };
+test "all 7 themes clear 4.5:1 contrast for text, muted, link, and code tokens" {
+    const explicit_modes = [_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark };
     for (explicit_modes) |m| {
         const t = theme.themeTokens(m);
         const text_bgs = [_][3]u8{ t.bg_canvas.rgb, t.bg_surface.rgb, t.bg_card.rgb };
@@ -160,11 +160,6 @@ test "all 7 themes clear 4.5:1 contrast for text, muted, link, and Nord code tok
             try std.testing.expect(theme.contrastRatio(fg, t.bg_card.rgb) >= theme.min_contrast);
         }
     }
-    // Explicit Nord check + 7th theme (system on mid-luminance #707070)
-    const nord = theme.themeTokens(.nord);
-    try std.testing.expect(theme.contrastRatio(nord.code_keyword.rgb, nord.bg_card.rgb) >= theme.min_contrast);
-    try std.testing.expect(theme.contrastRatio(nord.code_number.rgb, nord.bg_card.rgb) >= theme.min_contrast);
-
     const mid_bg = [3]u8{ 0x70, 0x70, 0x70 };
     const sys_mid = theme.systemTokens(theme.isLightBackground(mid_bg), mid_bg);
     try std.testing.expect(theme.contrastRatio(sys_mid.fg_primary.rgb, mid_bg) >= theme.min_contrast);
@@ -1571,7 +1566,7 @@ test "focus settings: timeline belongs to Config, read-only pages scroll, empty 
 }
 
 test "focus themes: code preview stays on the right in both pickers" {
-    for ([_]u16{ 80, 120, 152 }) |cols| {
+    for ([_]u16{ 60, 80, 120, 152 }) |cols| {
         var h = try Harness.init(std.testing.allocator, std.testing.io, cols, 24);
         defer h.deinit();
         h.state.focus_layout = true;
@@ -1579,22 +1574,27 @@ test "focus themes: code preview stays on the right in both pickers" {
         try h.state.composer.appendSlice(h.alloc, "/theme ");
         h.state.cursor = h.state.composer.items.len;
         try h.render();
-        const code = try locate(&h, "fn retry");
-        try std.testing.expect(code.col > (try locate(&h, "Nord")).col);
-        try std.testing.expect(code.row < (try locate(&h, "Nord")).row);
+        const sample_fn: []const u8 = if (cols == 60) "fn delay" else "fn retry";
+        const code = try locate(&h, sample_fn);
+        try std.testing.expect(try h.screenHas("Atom One Light"));
+        try std.testing.expect(!try h.screenHas("■■■"));
+        try std.testing.expect(code.col > (try locate(&h, "Atom One Dark")).col);
+        try std.testing.expect(code.row < (try locate(&h, "Atom One Dark")).row);
         try std.testing.expect(try h.screenHas("+ const delay_ms"));
         try press(&h, .{ .codepoint = vaxis.Key.down });
         try h.render();
-        try std.testing.expectEqual(code, try locate(&h, "fn retry"));
+        try std.testing.expectEqual(code, try locate(&h, sample_fn));
         try press(&h, .{ .codepoint = vaxis.Key.escape });
         h.state.clearComposerDraft(h.alloc);
         h.state.panel.openTab(.config);
         h.state.panel.selectConfig(.theme);
         try press(&h, .{ .codepoint = vaxis.Key.enter });
         try h.render();
-        const modal_code = try locate(&h, "fn retry");
-        try std.testing.expect(modal_code.col > (try locate(&h, "Nord")).col);
-        try std.testing.expect(modal_code.row < (try locate(&h, "Nord")).row);
+        const modal_code = try locate(&h, sample_fn);
+        try std.testing.expect(try h.screenHas("Atom One Light"));
+        try std.testing.expect(!try h.screenHas("■■■"));
+        try std.testing.expect(modal_code.col > (try locate(&h, "Atom One Dark")).col);
+        try std.testing.expect(modal_code.row < (try locate(&h, "Atom One Dark")).row);
         try std.testing.expect(try h.screenHas("- const delay_ms"));
     }
 }
@@ -1683,7 +1683,7 @@ test "workbench: scope and confirm remain anchored and conflict prevents file wr
     try std.testing.expect(!h.state.rewind_confirm and h.state.rewind_step == .pick_mode);
 }
 
-test "appearance: theme alone determines the canvas, swatches and native cursor" {
+test "appearance: theme alone determines the canvas and native cursor" {
     var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
     defer h.deinit();
     h.state.focus_layout = true;
@@ -1699,7 +1699,7 @@ test "appearance: theme alone determines the canvas, swatches and native cursor"
     h.state.refreshSystemTokensCache();
     try std.testing.expect(h.state.usesTerminalBackground());
     try std.testing.expectEqual(theme.ThemeMode.system, h.state.tokens().mode);
-    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord }) |mode| {
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark }) |mode| {
         h.state.theme_mode = mode;
         const t = h.state.tokens();
         try std.testing.expect(!h.state.usesTerminalBackground());
@@ -1723,7 +1723,7 @@ test "appearance: theme alone determines the canvas, swatches and native cursor"
     try std.testing.expect(h.state.applied_cursor_color == null);
     try std.testing.expectEqual(1, std.mem.count(u8, h.out.written(), "\x1b]112\x1b\\"));
     h.state.no_color = true;
-    h.state.theme_mode = .nord;
+    h.state.theme_mode = .atom_one_dark;
     h.out.clearRetainingCapacity();
     try h.render();
     try std.testing.expectEqual(theme.ThemeMode.no_color, h.state.tokens().mode);
@@ -1849,7 +1849,7 @@ test "workbench: a dock never paints over the last metrics row, even after a tin
     h.state.panel.openTab(.config);
     for ([_][2]u16{ .{ 120, 32 }, .{ 16, 4 }, .{ 80, 24 }, .{ 152, 36 } }) |size| {
         try h.vx.resize(gpa, &h.out.writer, .{ .rows = size[1], .cols = size[0], .x_pixel = 0, .y_pixel = 0 });
-        for ([_]theme.ThemeMode{ .dark, .light, .nord }) |mode| {
+        for ([_]theme.ThemeMode{ .dark, .light, .atom_one_dark }) |mode| {
             h.state.theme_mode = mode;
             try h.render();
             if (size[0] < theme.Layout.min_width) {
@@ -1975,7 +1975,7 @@ test "workbench language redraws cached turns and keeps original messages and us
 
 test "workbench modals separate the panel from the canvas without relying on terminal dim" {
     const gpa = std.testing.allocator;
-    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .nord, .catppuccin, .gruvbox }) |mode| {
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark }) |mode| {
         var h = try Harness.init(gpa, std.testing.io, 120, 32);
         defer h.deinit();
         h.state.focus_layout = true;
@@ -2005,6 +2005,7 @@ test "workbench modals separate the panel from the canvas without relying on ter
         try std.testing.expectEqual(prompt, try locate(&h, "first-prompt"));
         const muted = h.vx.screen.readCell(prompt.col, prompt.row).?.style;
         try std.testing.expect(!muted.dim and !muted.bold and !muted.fg.eql(t.fg_primary));
+        try std.testing.expectEqual(t.fg_backdrop, muted.fg);
         try std.testing.expectEqual(t.bg_backdrop, muted.bg);
         try std.testing.expectEqual(t.bg_backdrop, h.vx.screen.readCell(0, input_row).?.style.bg);
         try std.testing.expect(!t.bg_backdrop.eql(t.bg_overlay));
@@ -2328,11 +2329,11 @@ test "settings click targets follow their visible rows, preview does not commit 
         try clickAt(&h, colors.col, colors.row);
         try h.render();
         try std.testing.expect(h.state.cfg_picker != null);
-        const nord = try locate(&h, "Nord");
-        try clickAt(&h, nord.col, nord.row);
+        const last_theme = try locate(&h, "Atom One Dark");
+        try clickAt(&h, last_theme.col, last_theme.row);
         try h.render();
         const selected = h.state.cfg_picker.?.vp.selected;
-        try std.testing.expectEqualStrings("nord", h.state.panel.field(.theme).options[selected]);
+        try std.testing.expectEqualStrings("atom_one_dark", h.state.panel.field(.theme).options[selected]);
         const code = try locate(&h, "fn retry");
         try clickAt(&h, code.col, code.row);
         try std.testing.expectEqual(selected, h.state.cfg_picker.?.vp.selected);
@@ -3321,11 +3322,41 @@ fn contrastOf(gpa: std.mem.Allocator, rep: *ContrastReport, name: []const u8, t:
     }
 }
 
+// Resolve the xterm cube and grey ramp after the renderer quantizes both sides
+// of each pair. ANSI slots 0–15 are user-defined and cannot be checked here.
+fn xtermRgb(color: vaxis.Color) [3]u8 {
+    const i = theme.indexedColor(color).index;
+    std.debug.assert(i >= 16);
+    if (i >= 232) return @splat(8 + 10 * (i - 232));
+    const cube = [_]u8{ 0, 95, 135, 175, 215, 255 };
+    const n = i - 16;
+    return .{ cube[n / 36], cube[(n / 6) % 6], cube[n % 6] };
+}
+
+test "Atom One palettes preserve contrast and distinct surfaces in xterm-256" {
+    const gpa = std.testing.allocator;
+    var rep: ContrastReport = .{};
+    defer rep.detail.deinit(gpa);
+    for ([_]theme.ThemeMode{ .atom_one_light, .atom_one_dark }) |m| {
+        var t = theme.namedWorkbenchTokens(m);
+        inline for (@typeInfo(theme.ThemeTokens).@"struct".field_names) |name| {
+            const field = &@field(t, name);
+            if (@TypeOf(field.*) == vaxis.Color and field.* == .rgb) field.* = .{ .rgb = xtermRgb(field.*) };
+        }
+        try std.testing.expect(!t.bg_canvas.eql(t.bg_input));
+        try std.testing.expect(!t.bg_overlay.eql(t.bg_backdrop));
+        try std.testing.expect(!t.bg_overlay.eql(t.selection_bg));
+        try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
+    }
+    if (rep.below_aa > 0) std.debug.print("{s}", .{rep.detail.items});
+    try std.testing.expectEqual(0, rep.below_aa);
+}
+
 test "UX metrics: contrast of workbench text tokens on canvas, input, selection and overlay surfaces" {
     const gpa = std.testing.allocator;
     var rep: ContrastReport = .{};
     defer rep.detail.deinit(gpa);
-    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord }) |m| {
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark }) |m| {
         const t = theme.namedWorkbenchTokens(m);
         try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
     }

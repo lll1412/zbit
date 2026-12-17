@@ -924,7 +924,7 @@ TUI 通过 `serve.zig` 与会话交互。工作台将设置、审批等需要独
 
 #### 5. TUI 设计系统与渲染细节
 
-- **配色**。`system` 跟随终端，另有 `dark`、`light`、`tokyonight`、`catppuccin`、`gruvbox`、`nord`。代码、差异、状态和错误使用主题语义色。`NO_COLOR` 控制无色模式。
+- **配色**。`system` 跟随终端，另有 `dark`、`light`、`tokyonight`、`catppuccin`、Atom One Light（`atom_one_light`）、Atom One Dark（`atom_one_dark`）。代码、差异、状态和错误使用主题语义色。`NO_COLOR` 控制无色模式。
 - **CJK 宽度与流式完整内联/表格 Markdown**：所有中文/Unicode 截断经 `uucode` 字形簇 + EastAsianWidth 计算；支持代码块语言高亮、嵌套行内格式（如斜体中嵌套行内代码 ``*这是 `test`*``）与 Markdown 表格内部行内元素正确渲染，结合 `VisualRowCache` 实现长对话高速重绘。
 
 ---
@@ -1423,7 +1423,7 @@ zig build -Doptimize=ReleaseFast       # 生产构建
 在 ADR-9（§10.11）全部功能与协议基线之上，进一步引入 Cold Cyber（深海蓝黑 + 电光紫/青）视觉体系与宽屏结构化布局：
 
 1. **7 套主题与实时预览（`src/tui/theme.zig` + `src/ext.zig` + `src/tui/{state,input,render}.zig`）**：
-   - `TuiTheme` / `ThemeMode` 扩展为 7 套主题：`system`（默认，OSC 11 探测终端背景并派生对比度 ≥4.5:1 调色板）、`dark`（Cyber Midnight `#0B0E14`）、`light`（Cyber Alabaster `#F4F6FB`）、`tokyonight`、`catppuccin`、`gruvbox`、`nord`，并保留 `no_color`（`NO_COLOR=1`）；
+   - 主题从终端默认配色扩展为 7 项，当前列表见 [TUI 设计系统与渲染细节](#5-tui-设计系统与渲染细节)。
    - 新增语义色槽：`bg_card_header`、`accent_alt`、`border_focus`、软底色（`bg_ok_soft`/`bg_warn_soft`/`bg_err_soft`/`bg_accent_soft`）、diff 底色与词级高亮（`bg_diff_add`/`bg_diff_del`/`bg_diff_add_word`/`bg_diff_del_word`）、思考档位色（`effort_off/low/med/high/xhigh`）以及 `gradientRgb` / `effortColor` / `permColor` / `permSoftBg` 辅助函数；
    - `Ctrl+P` 配置面板按 Enter 打开主题选择器，按 `↑↓` 实时更新 `state.theme_mode` 预览，`Esc`/`Ctrl+P` 取消回退原主题，`Enter` 确认后通过 `config/set` 持久化。
 2. **欢迎屏与宽屏可折叠右侧边栏（`src/tui/chrome.zig` + `src/tui/sidebar.zig` + `src/tui/chrome_data.zig`）**：

@@ -1797,7 +1797,7 @@ fn handleKeyPressInner(
         var arg_arena: std.heap.ArenaAllocator = .init(l0);
         defer arg_arena.deinit();
         const opts = try collectSlashArgOptions(arg_arena.allocator(), state, arg_ctx);
-        const max_arg_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+        const max_arg_vis: usize = if (arg_ctx.cmd_id == .theme) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
         state.slash_arg_vp.total_items = opts.len;
         state.slash_arg_vp.ensureVisible(max_arg_vis);
 
@@ -2971,7 +2971,7 @@ fn selectCurrentSlashArgOption(l0: std.mem.Allocator, state: *TuiAppState) void 
     var arena: std.heap.ArenaAllocator = .init(l0);
     defer arena.deinit();
     const opts = collectSlashArgOptions(arena.allocator(), state, arg_ctx) catch return;
-    const max_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+    const max_vis: usize = if (arg_ctx.cmd_id == .theme) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
     state.slash_arg_vp.total_items = opts.len;
     for (opts, 0..) |opt, idx| {
         if (opt.is_active) {
@@ -3004,7 +3004,7 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
         state.revertSlashArgPreviews();
         return;
     }
-    const max_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+    const max_vis: usize = if (arg_ctx.cmd_id == .theme) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
     state.slash_arg_vp.total_items = opts.len;
     state.slash_arg_vp.ensureVisible(max_vis);
     const val = opts[state.slash_arg_vp.selected].value;
@@ -3488,10 +3488,10 @@ pub fn executeSlashCommand(
                 std.mem.eql(u8, tf.options[@min(committed_prev_opt, tf.options.len - 1)], "system");
             if (arg.len == 0) {
                 tf.selected_opt = (tf.selected_opt + 1) % tf.options.len;
-            } else if (themeOptionIndex(tf.options, arg)) |oi| {
+            } else if (findPanelOptionIdx(tf.options, arg)) |oi| {
                 tf.selected_opt = oi;
             } else {
-                state.setNotice("invalid theme (system|dark|light|tokyonight|catppuccin|gruvbox|nord)");
+                state.setNotice("Unknown theme. Use /theme");
                 return;
             }
             state.theme_preview_orig_opt = null;
@@ -3762,13 +3762,6 @@ fn leaveInspection(state: *TuiAppState) void {
         state.scroll_anchor = null;
     }
     state.follow_before_inspect = false;
-}
-
-fn themeOptionIndex(options: []const []const u8, name: []const u8) ?usize {
-    for (options, 0..) |o, i| {
-        if (std.mem.eql(u8, o, name)) return i;
-    }
-    return null;
 }
 
 /// Approval preview keys: `t` unified/split, `f` fullscreen; in fullscreen Up/Down/Left/Right/PgUp/PgDn/Home/End/h/j/k/l scroll,

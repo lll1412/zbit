@@ -409,8 +409,8 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
 
     try std.testing.expect(vaxis.Color.eql(themeTokens(.tokyonight).bg_canvas, vaxis.Color.rgbFromUint(0x1A1B26)));
     try std.testing.expect(vaxis.Color.eql(themeTokens(.catppuccin).bg_canvas, vaxis.Color.rgbFromUint(0x1E1E2E)));
-    try std.testing.expect(vaxis.Color.eql(themeTokens(.gruvbox).bg_canvas, vaxis.Color.rgbFromUint(0x1D2021)));
-    try std.testing.expect(vaxis.Color.eql(themeTokens(.nord).bg_canvas, vaxis.Color.rgbFromUint(0x2E3440)));
+    try std.testing.expect(vaxis.Color.eql(themeTokens(.atom_one_light).bg_canvas, vaxis.Color.rgbFromUint(0xFAFAFA)));
+    try std.testing.expect(vaxis.Color.eql(themeTokens(.atom_one_dark).bg_canvas, vaxis.Color.rgbFromUint(0x282C34)));
 
     // Helpers: gradientRgb, effortColor, permColor, permSoftBg, activeTabStyle
     try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.fg_primary, dark.fg_muted, 0, 5), dark.fg_primary));
@@ -473,10 +473,10 @@ test "21 built-in slash commands, /compact [focus], RunningQueue 3-state, and Co
     var panel = DataPanelState.init();
     panel.openTab(.config);
     try std.testing.expect(panel.rendersSelectionCursor());
-    // Select tui.theme and cycle all 7 themes: system -> dark -> light -> tokyonight -> catppuccin -> gruvbox -> nord -> system
+    // Select tui.theme and cycle all 7 themes: system -> dark -> light -> tokyonight -> catppuccin -> atom_one_light -> atom_one_dark -> system
     panel.config_vp.selected = ConfigFieldId.theme.idx();
     try std.testing.expectEqual(ThemeMode.system, panel.currentTheme());
-    const expected_cycle = [_]ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord, .system };
+    const expected_cycle = [_]ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark, .system };
     for (expected_cycle) |want_theme| {
         try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
         try std.testing.expectEqual(want_theme, panel.currentTheme());
@@ -687,8 +687,8 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
     for ([_]struct { raw: []const u8, mode: ThemeMode }{
         .{ .raw = "tokyonight", .mode = .tokyonight },
         .{ .raw = "catppuccin", .mode = .catppuccin },
-        .{ .raw = "gruvbox", .mode = .gruvbox },
-        .{ .raw = "nord", .mode = .nord },
+        .{ .raw = "atom_one_light", .mode = .atom_one_light },
+        .{ .raw = "atom_one_dark", .mode = .atom_one_dark },
     }) |tc| {
         state.req_config_get = 100;
         const msg = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":100,\"result\":{{\"tui_theme\":\"{s}\"}}}}", .{tc.raw});
@@ -2768,7 +2768,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
         .spec = resolveSlashCommand("/theme").?.spec,
         .args = "neon",
     });
-    try std.testing.expectEqualStrings("invalid theme (system|dark|light|tokyonight|catppuccin|gruvbox|nord)", h.state.notice());
+    try std.testing.expectEqualStrings("Unknown theme. Use /theme", h.state.notice());
 
     // /theme slash arg options expose all 7 curated themes and filter by query
     {
@@ -2787,6 +2787,18 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
         });
         try std.testing.expectEqual(@as(usize, 1), filt_opts.len);
         try std.testing.expectEqualStrings("tokyonight", filt_opts[0].value);
+        for (all_opts, h.state.panel.field(.theme).options) |opt, name| {
+            try std.testing.expectEqualStrings(name, opt.value);
+        }
+        const atoms = try collectSlashArgOptions(th_arena.allocator(), &h.state, .{
+            .cmd_id = .theme,
+            .cmd_name = "theme",
+            .query = "Atom One",
+        });
+        try std.testing.expectEqual(2, atoms.len);
+        try std.testing.expectEqualStrings("atom_one_light", atoms[0].value);
+        try std.testing.expectEqualStrings("atom_one_dark", atoms[1].value);
+        try std.testing.expect(ThemeMode.fromStr("no_color") == null);
     }
 
     h.state.setActiveModelBuf("qwen-35b");
@@ -3612,20 +3624,20 @@ test "Live Theme Preview in Ctrl+P theme picker: live update, Esc revert, Ctrl+P
     try std.testing.expect(!h.state.panel.open);
     try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
 
-    // Re-open, navigate to theme, open picker, step to nord, Enter confirms & persists via config/set
+    // Re-open, navigate to theme, open picker, step to atom_one_dark, Enter confirms & persists via config/set
     h.state.panel.openTab(.config);
     h.state.panel.config_vp.selected = ConfigFieldId.theme.idx();
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up }); // system
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up }); // nord
-    try std.testing.expectEqual(ThemeMode.nord, h.state.theme_mode);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up }); // atom_one_dark
+    try std.testing.expectEqual(ThemeMode.atom_one_dark, h.state.theme_mode);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(h.state.cfg_picker == null);
-    try std.testing.expectEqual(ThemeMode.nord, h.state.theme_mode);
+    try std.testing.expectEqual(ThemeMode.atom_one_dark, h.state.theme_mode);
     const sent = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"config/set\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"tui.theme\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sent, "\"nord\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"atom_one_dark\"") != null);
 }
 
 test "/ and @ popups render bg_card + border_focus frame, colored category pills, and bold accent match highlight" {

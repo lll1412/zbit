@@ -54,6 +54,14 @@ pub const SlashCommandSpec = struct {
     summary: []const u8,
 };
 
+// NO_COLOR is an environment override, never a selectable setting.
+const theme_options = enumOptionNames(ThemeMode)[0..@backingInt(ThemeMode.no_color)];
+const theme_hint = blk: {
+    var names: []const u8 = "[";
+    for (theme_options, 0..) |name, i| names = names ++ (if (i == 0) "" else "|") ++ name;
+    break :blk names ++ "]";
+};
+
 pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     // 模型与运行态 (6)
     .{ .id = .provider, .name = "provider", .args_hint = "[id]", .domain = .model_runtime, .summary = "Manage model providers" },
@@ -61,7 +69,7 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
     .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open settings · Ctrl+P" },
-    .{ .id = .theme, .name = "theme", .args_hint = "[system|dark|light|tokyonight|catppuccin|gruvbox|nord]", .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
+    .{ .id = .theme, .name = "theme", .args_hint = theme_hint, .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
     .{ .id = .timeline, .name = "timeline", .args_hint = "[text-only|quiet|compact|detailed|everything]", .domain = .model_runtime, .summary = "Configure timeline detail, grouping & layout" },
     // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
@@ -1190,7 +1198,7 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
         .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "compaction.enabled", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
-        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "system", "dark", "light", "tokyonight", "catppuccin", "gruvbox", "nord" }, .selected_opt = 0 },
+        .{ .key = "tui.theme", .locked = false, .source = "default", .options = theme_options, .selected_opt = 0 },
         .{ .key = "tui.view", .locked = false, .source = "default", .options = enumOptionNames(ViewMode), .selected_opt = 0 },
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "tui.smooth_timeline", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },

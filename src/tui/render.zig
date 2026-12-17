@@ -11,7 +11,6 @@ const chrome = @import("chrome.zig");
 const sidebar = @import("sidebar.zig");
 const diff_mod = @import("diff.zig");
 
-const ThemeMode = theme.ThemeMode;
 const ThemeTokens = theme.ThemeTokens;
 const ListViewport = theme.ListViewport;
 const Layout = theme.Layout;
@@ -2064,8 +2063,8 @@ fn modalWindow(win: vaxis.Window, tokens: ThemeTokens, state: *TuiAppState, widt
 
     const colored = tokens.bg_backdrop == .rgb and tokens.bg_card == .rgb;
     const bg = tokens.bg_backdrop;
-    const fg = mixRgbColor(bg, tokens.fg_primary, if (tokens.mode == .light) 32 else 35, 100);
-    const quiet = mixRgbColor(bg, tokens.fg_primary, 15, 100);
+    const fg = tokens.fg_backdrop;
+    const quiet = tokens.fg_backdrop_quiet;
     // Leave one row and two columns around the card. Hide tiny fragments
     // at the sides instead of leaving a single character in a narrow gutter.
     const left = if (x < 5) 0 else x - 2;
@@ -3121,7 +3120,7 @@ fn renderEditorPopup(fa: std.mem.Allocator, win: vaxis.Window, palette: ThemeTok
             const split_theme = is_theme_arg and state.focus_layout and comp_w >= 50 and room >= 6;
             const show_code_preview = is_theme_arg and !state.focus_layout and win.height >= 16 and room >= 4 and comp_w >= 36;
             const preview_h: usize = if (show_code_preview) 3 else 0;
-            const max_rows_cap: usize = if (is_theme_arg) 7 else Layout.slash_popup_max_rows;
+            const max_rows_cap: usize = if (is_theme_arg) state.panel.field(.theme).options.len else Layout.slash_popup_max_rows;
             const max_vis: usize = @min(max_rows_cap, @as(usize, room -| preview_h));
             const vis_rows: usize = @min(opts.len, @max(@as(usize, 1), max_vis));
             state.slash_arg_vp.total_items = opts.len;
@@ -3207,14 +3206,6 @@ fn renderEditorPopup(fa: std.mem.Allocator, win: vaxis.Window, palette: ThemeTok
                         printSegAdv(rwin, if (opt.is_active) "*" else " ", act_st, 0, &col, max_col);
                     }
                     printSegAdv(rwin, " ", row_st, 0, &col, max_col);
-                    if (is_theme_arg and tokens.mode != .no_color and max_col >= 23) {
-                        if (ThemeMode.fromStr(opt.value)) |tm| {
-                            const sw = state.tokensFor(tm);
-                            printSegAdv(rwin, "■", .{ .fg = sw.accent, .bg = row_bg }, 0, &col, max_col);
-                            printSegAdv(rwin, "■", .{ .fg = sw.accent_alt, .bg = row_bg }, 0, &col, max_col);
-                            printSegAdv(rwin, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_col);
-                        }
-                    }
                     const detail_x: u16 = if (max_col >= 54) 23 else 17;
                     const split_detail = state.focus_layout and !is_theme_arg and opt.detail.len > 0 and max_col >= 36;
                     const lbl_shown = try truncateUtf8ToWidth(fa, opt.label, if (split_detail) detail_x -| col -| 2 else max_col -| col);
@@ -3479,7 +3470,7 @@ fn localizedNotice(raw: []const u8) []const u8 {
         .{ .en = "thinking preview active · Enter apply · Esc revert", .zh = "思考强度预览，Enter 应用，Esc 取消" },
         .{ .en = "invalid effort (off|low|medium|high|xhigh)", .zh = "思考强度无效，请用 /thinking 选择" },
         .{ .en = "invalid permission mode (ask|auto|full-access)", .zh = "权限模式无效，请用 /permissions 选择" },
-        .{ .en = "invalid theme (system|dark|light|tokyonight|catppuccin|gruvbox|nord)", .zh = "主题无效，请用 /theme 选择" },
+        .{ .en = "Unknown theme. Use /theme", .zh = "主题无效，请用 /theme 选择" },
         .{ .en = "Model refresh failed (check base_url / api_key)", .zh = "模型刷新失败，请检查服务地址与密钥" },
         .{ .en = "Provider switched", .zh = "已切换服务商" },
         .{ .en = "Provider saved & models refreshed", .zh = "服务商已保存，模型已刷新" },
@@ -5302,7 +5293,7 @@ pub fn renderWrappedSpansRow(
 }
 
 fn themeColumnWidth(width: u16) u16 {
-    return if (width < 66) 18 else @min(52, @max(32, width / 3));
+    return if (width < 66) 20 else @min(52, @max(32, width / 3));
 }
 
 /// Use the transcript renderer, including its gutter and actual syntax palette.
@@ -5514,14 +5505,6 @@ fn renderConfigPicker(
         const saved_label = if (!state.focus_layout) "  ✓ current" else if (max_c < 28) "*" else state.language().text("Current", "当前");
         if (is_theme) {
             const name = tf.options[i];
-            if (tokens.mode != .no_color and max_c >= 23) {
-                if (ThemeMode.fromStr(name)) |tm| {
-                    const sw = state.tokensFor(tm);
-                    printSegAdv(row_w, "■", .{ .fg = sw.accent, .bg = row_bg }, 0, &col, max_c);
-                    printSegAdv(row_w, "■", .{ .fg = sw.accent_alt, .bg = row_bg }, 0, &col, max_c);
-                    printSegAdv(row_w, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_c);
-                }
-            }
             const name_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = is_sel };
             const text = if (state.focus_layout) comp.optionLabel(state.language(), .theme, name) else name;
             const name_end: u16 = @intCast(if (state.focus_layout) marker_x -| 1 else max_c);

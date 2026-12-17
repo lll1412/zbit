@@ -715,7 +715,19 @@ def check_apple_terminal(root: Path, env: dict[str, str], port: int, mock: MockO
             dismiss(b"\r")
             assert screen.backgrounds[0][0] == (255 if indexed else (245, 242, 235))
             assert all(c != baseline[0][0] for row in screen.backgrounds for c in row), "dark blocks on light theme"
-            preview(up * 2, "终端默认")
+
+            preview(down * 3, "Atom One Light")
+            dismiss(b"\r")
+            one_light = [row[:] for row in screen.backgrounds]
+            assert one_light[0][0] == (231 if indexed else (250, 250, 250))
+            preview(down, "Atom One Dark")
+            dismiss(b"\x1b")
+            assert screen.backgrounds == one_light, "cancelling One Dark did not restore One Light"
+            preview(down, "Atom One Dark")
+            dismiss(b"\r")
+            assert screen.backgrounds[0][0] == (236 if indexed else (40, 44, 52))
+
+            preview(up * 6, "终端默认")
             dismiss(b"\r")
             assert screen.backgrounds[0][0] is None and screen.backgrounds[-1][-1] is None
             preview(down, "深色")
@@ -1297,7 +1309,7 @@ def main() -> int:
             pty_theme_prev.write(b"/theme ")
             pty_theme_prev.wait_for(
                 lambda s: "Themes" in s.full_text() and "const theme" in s.full_text()
-                and "▸* ■■■ dark" in s.full_text(),
+                and "▸* dark" in s.full_text() and "■■■" not in s.full_text(),
                 timeout=5.0,
                 desc="/theme popup with code preview",
             )

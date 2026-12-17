@@ -61,7 +61,7 @@ pub const TuiLanguage = enum {
     }
 };
 pub const TuiCursorShape = enum { beam, block, underline };
-pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, gruvbox, nord };
+pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, atom_one_light, atom_one_dark };
 pub const TuiNotify = enum { auto, osc9, bell, off };
 pub const TuiViewMode = enum { compact, normal, verbose };
 pub const TuiScreenMode = enum { alt, inline_mode };
@@ -10348,6 +10348,22 @@ test "multi-provider upsert/select/remove, slash-safe resolveProviderModel, lega
     try std.testing.expectError(error.CannotRemoveLastProvider, mgr2.config.removeProvider("default"));
 }
 
+test "retired themes are skipped when loading settings and rejected on explicit writes" {
+    const gpa = std.testing.allocator;
+    var cfg = try ConfigStore.initDefaults(gpa);
+    defer cfg.deinit();
+
+    try cfg.mergeJsonLayer("{\"tui\":{\"theme\":\"nord\",\"shimmer\":false}}", .global);
+    try std.testing.expectEqual(TuiTheme.system, cfg.tui_theme);
+    try std.testing.expect(!cfg.tui_shimmer);
+    try cfg.setKey("tui.theme", "light", .global);
+    try cfg.mergeJsonLayer("{\"tui.theme\":\"gruvbox\"}", .project);
+    try std.testing.expectEqual(TuiTheme.light, cfg.tui_theme);
+    for ([_][]const u8{ "gruvbox", "nord" }) |old| {
+        try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.theme", old, .cli));
+    }
+}
+
 test "tui.theme defaults to system, round-trips all 7 themes, and tui.notify parses, defaults to auto, rejects junk" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -10356,8 +10372,8 @@ test "tui.theme defaults to system, round-trips all 7 themes, and tui.notify par
     try std.testing.expectEqual(TuiTheme.system, cfg.tui_theme);
     try std.testing.expectEqual(TuiNotify.auto, cfg.tui_notify);
 
-    const names = [_][]const u8{ "system", "dark", "light", "tokyonight", "catppuccin", "gruvbox", "nord" };
-    const vals = [_]TuiTheme{ .system, .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord };
+    const names = [_][]const u8{ "system", "dark", "light", "tokyonight", "catppuccin", "atom_one_light", "atom_one_dark" };
+    const vals = [_]TuiTheme{ .system, .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark };
     for (names, vals) |raw, want| {
         try cfg.setKey("tui.theme", raw, .cli);
         try std.testing.expectEqual(want, cfg.tui_theme);
