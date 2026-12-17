@@ -4594,6 +4594,7 @@ pub const Session = struct {
     }
 
     /// 仅更新当前活动模型的思考层级（不重新解析模型别名链，也不覆写模型能力窗口）。
+    /// `self` 为 `borrowed_in_cb`（调用期间借用，不转移所有权或保留额外引用）。
     pub fn selectEffortOnly(self: *Session, effort: ext_mod.EffortLevel, persist: bool) !void {
         self.lockConfig();
         defer self.unlockConfig();
