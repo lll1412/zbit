@@ -1,8 +1,11 @@
 """Exercise CLI/RPC provider routing and terminal color switches in isolated processes."""
 
 import argparse
+import fcntl
 import json
+import os
 import re
+import subprocess
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -112,6 +115,53 @@ class Routing(unittest.TestCase):
                     self.cli("run", "--provider", "two", "--model", "one/nested", "--no-save", "hello")
                 self.assertEqual(self.mock.pair_requests, [("two", "one/nested", True)])
 
+    def test_colliding_alias_cli_list_and_use_roundtrip(self):
+        self.providers()
+        cfg_path = Path(self.env["ZBIT_CONFIG_DIR"]) / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["models"] = {
+            "one/shared": {"api_model_id": "one/nested"},
+            "one/one/nested": {"context_window": 8132},
+        }
+        cfg_path.write_text(json.dumps(cfg))
+
+        providers = json.loads(self.cli("model", "list", "--json"))["providers"]
+        shared_row, = [
+            m for p in providers if p["id"] == "one"
+            for m in p["models"] if m.get("api_model_id") == "shared"
+        ]
+        self.assertEqual(shared_row["id"], "@discovered:shared")
+        self.assertEqual(shared_row["qualified_id"], "one/@discovered:shared")
+
+        one_nested_row, = [
+            m for p in providers if p["id"] == "one"
+            for m in p["models"] if m["id"] == "one/nested"
+        ]
+        self.assertEqual(one_nested_row["context_window"], 8132)
+        text_list = self.cli("model", "list")
+        self.assertRegex(text_list, r"one/one/nested\s+8k")
+
+        selected = json.loads(self.cli("model", "use", shared_row["qualified_id"], "--json"))
+        self.assertEqual((selected["provider"], selected["model"]), ("one", "@discovered:shared"))
+
+        self.mock.pair_requests.clear()
+        self.cli("run", "--no-save", "hello")
+        self.assertEqual(self.mock.pair_requests, [("one", "shared", True)])
+
+    def test_custom_endpoint_alias_does_not_mark_base_row_active(self):
+        self.providers()
+        cfg_path = Path(self.env["ZBIT_CONFIG_DIR"]) / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        alt_base = cfg["providers"]["one"]["base_url"].rsplit("/", 1)[0] + "/alt"
+        cfg["model"] = "fast"
+        cfg["models"] = {"one/fast": {"api_model_id": "shared", "endpoint": alt_base}}
+        cfg_path.write_text(json.dumps(cfg))
+
+        listed = self.cli("model", "list")
+        for line in listed.splitlines():
+            if "one/shared" in line:
+                self.assertFalse(line.lstrip().startswith("*"), f"unexpected active marker: {line!r}")
+
     def color_count(self, *args):
         self.env.update(TERM="xterm-256color", COLORTERM="truecolor", LC_ALL="en_US.UTF-8")
         self.cli("config", "set", "model", "fixture-text")
@@ -139,6 +189,86 @@ class Routing(unittest.TestCase):
 
     def test_no_color_flag(self):
         self.assertEqual(self.color_count("--no-color"), 0)
+
+    def test_plugin_lock_timeout_fails_read_only_cli(self):
+        cfg = Path(self.env["ZBIT_CONFIG_DIR"])
+        cfg.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(cfg, 0o700)
+        plugins_dir = cfg / "plugins"
+        plugins_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(plugins_dir, 0o700)
+        plug_dir = plugins_dir / "lowplug"
+        plug_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(plug_dir, 0o700)
+        manifest = plug_dir / "zbit-plugin.json"
+        manifest.write_text(json.dumps({"name": "lowplug", "version": "1.0.0", "settings": {"effort": "low"}}))
+        os.chmod(manifest, 0o600)
+
+        lock_path = plugins_dir / ".lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res_cfg = subprocess.run(
+                [str(binary), "config", "get", "effort"],
+                cwd=self.ws,
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_cfg.returncode, 1, res_cfg.stdout + res_cfg.stderr)
+            self.assertEqual(res_cfg.stdout.strip(), "")
+            self.assertIn("lock", res_cfg.stderr.lower())
+
+            res_ext = subprocess.run(
+                [str(binary), "ext", "list"],
+                cwd=self.ws,
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ext.returncode, 1, res_ext.stdout + res_ext.stderr)
+            self.assertEqual(res_ext.stdout.strip(), "")
+            self.assertIn("lock", res_ext.stderr.lower())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # Once unlocked, config get effort reflects the enabled plugin setting.
+        self.assertEqual(self.cli("config", "get", "effort").strip(), "low")
+
+    def test_profile_only_endpoint_cli_discovery(self):
+        base = self.env.pop("ZBIT_ENDPOINT").rsplit("/", 1)[0]
+        cfg = Path(self.env["ZBIT_CONFIG_DIR"])
+        cfg.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(cfg, 0o700)
+        cfg_file = cfg / "config.json"
+        cfg_file.write_text(json.dumps({
+            "model": "prof-m",
+            "models": {
+                "prof-m": {"api_model_id": "shared", "endpoint": f"{base}/one"},
+                "other-ep": {"api_model_id": "other", "endpoint": "http://127.0.0.1:9/v1"},
+            },
+        }))
+        os.chmod(cfg_file, 0o600)
+        creds = cfg / "credentials.json"
+        creds.write_text(json.dumps({"providers": {"default": {"api_key": "demo-one"}}}))
+        os.chmod(creds, 0o600)
+
+        listed = self.cli("model", "list")
+        self.assertIn("default/prof-m", listed)
+        self.assertNotIn("default/one/nested", listed)
+        self.assertNotIn("default/shared", listed)
+        refreshed = json.loads(self.cli("model", "refresh", "--json"))
+        self.assertEqual(refreshed["providers"][0]["base_url"], f"{base}/one")
+        models = refreshed["providers"][0]["models"]
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["id"], "prof-m")
+        self.assertEqual(models[0]["api_model_id"], "shared")
+        self.assertEqual(models[0]["qualified_id"], "default/prof-m")
+        self.cli("model", "use", models[0]["qualified_id"])
+        doc = json.loads(self.cli("doctor", "--json"))
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["endpoint"], f"{base}/one")
 
 
 if __name__ == "__main__":

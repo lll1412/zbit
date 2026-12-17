@@ -464,8 +464,10 @@ pub const ModelProviderSnapshot = struct {
     provider_buf: [64]u8 = @splat(0),
     provider_len: usize = 0,
     selected_provider_idx: usize = 0,
-    model_buf: [128]u8 = @splat(0),
+    model_buf: [512]u8 = @splat(0),
     model_len: usize = 0,
+    model_spec_buf: [512]u8 = @splat(0),
+    model_spec_len: usize = 0,
     selected_model_idx: usize = 0,
     base_url_buf: [256]u8 = @splat(0),
     base_url_len: usize = 0,
@@ -1013,6 +1015,7 @@ pub const ProviderInfo = struct {
 pub const DiscoveredModelInfo = struct {
     manual: bool = false,
     id: []u8,
+    api_model_id: []u8 = &.{},
     provider_id: []u8,
     context_window: u32,
     max_output_tokens: u32,
@@ -1432,7 +1435,7 @@ const ModelPicker = struct {
     fn save(self: *const ModelPicker, alloc: std.mem.Allocator, io: std.Io, parent: []const u8) !void {
         const data = try std.json.Stringify.valueAlloc(alloc, .{ .favorites = self.favorites.items, .recent = self.recent.items }, .{});
         defer alloc.free(data);
-        try std.Io.Dir.cwd().createDirPath(io, parent);
+        _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, parent, .fromMode(0o700));
         var dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
         defer dir.close(io);
         var file = try dir.createFileAtomic(io, "model-picker.json", .{ .make_path = true, .replace = true });
@@ -1800,10 +1803,14 @@ pub const TuiAppState = struct {
     active_provider_buf: [64]u8 = @splat(0),
     active_provider_len: usize = 0,
     selected_model_idx: usize = 0,
-    active_model_buf: [128]u8 = @splat(0),
+    active_model_buf: [512]u8 = @splat(0),
     active_model_len: usize = 0,
-    prev_model_buf: [128]u8 = @splat(0),
+    active_model_spec_buf: [512]u8 = @splat(0),
+    active_model_spec_len: usize = 0,
+    prev_model_buf: [512]u8 = @splat(0),
     prev_model_len: usize = 0,
+    prev_model_spec_buf: [512]u8 = @splat(0),
+    prev_model_spec_len: usize = 0,
     prev_effort_idx: usize = 0,
     has_prev_model: bool = false,
     committed_model_snap: ModelProviderSnapshot = .{},
@@ -1867,6 +1874,7 @@ pub const TuiAppState = struct {
     req_model_select: ?u64 = null,
     req_ext_list: ?u64 = null,
     req_ext_reload: ?u64 = null,
+    ext_reload_queued: bool = false,
     req_mcp_status: ?u64 = null,
     req_workspace_files: ?u64 = null,
     req_attachment: ?u64 = null,
@@ -2774,6 +2782,11 @@ pub const TuiAppState = struct {
         @memcpy(snap.model_buf[0..mn], mod[0..mn]);
         snap.model_len = mn;
 
+        const mspec = self.activeModelSpec();
+        const msn = @min(mspec.len, snap.model_spec_buf.len);
+        @memcpy(snap.model_spec_buf[0..msn], mspec[0..msn]);
+        snap.model_spec_len = msn;
+
         const burl = self.activeBaseUrl();
         const bn = @min(burl.len, snap.base_url_buf.len);
         @memcpy(snap.base_url_buf[0..bn], burl[0..bn]);
@@ -2790,6 +2803,7 @@ pub const TuiAppState = struct {
         if (!snap.valid) return;
         self.setActiveProviderBuf(snap.provider_buf[0..snap.provider_len]);
         self.setActiveModelBuf(snap.model_buf[0..snap.model_len]);
+        self.setActiveModelSpecBuf(snap.model_spec_buf[0..snap.model_spec_len]);
         self.setBaseUrlBuf(snap.base_url_buf[0..snap.base_url_len]);
         self.selected_provider_idx = snap.selected_provider_idx;
         self.selected_model_idx = snap.selected_model_idx;
@@ -2812,6 +2826,10 @@ pub const TuiAppState = struct {
         const len = @min(cur.len, self.prev_model_buf.len);
         @memcpy(self.prev_model_buf[0..len], cur[0..len]);
         self.prev_model_len = len;
+        const cur_spec = self.activeModelSpec();
+        const spec_len = @min(cur_spec.len, self.prev_model_spec_buf.len);
+        @memcpy(self.prev_model_spec_buf[0..spec_len], cur_spec[0..spec_len]);
+        self.prev_model_spec_len = spec_len;
         self.prev_effort_idx = self.panel.field(.effort).selected_opt;
         self.has_prev_model = true;
     }
@@ -2824,6 +2842,7 @@ pub const TuiAppState = struct {
         }
         if (!self.has_prev_model) return;
         self.setActiveModelBuf(self.prev_model_buf[0..self.prev_model_len]);
+        self.setActiveModelSpecBuf(self.prev_model_spec_buf[0..self.prev_model_spec_len]);
         const ef = self.panel.fieldPtr(.effort);
         ef.selected_opt = @min(self.prev_effort_idx, ef.options.len -| 1);
         self.syncSelectionToActiveModel();
@@ -3171,7 +3190,7 @@ pub const TuiAppState = struct {
         if (path.len == 0) return error.MissingTimelinePrefsPath;
         const parent = std.fs.path.dirname(path) orelse ".";
         if (!std.mem.eql(u8, parent, ".")) {
-            try std.Io.Dir.cwd().createDirPath(io, parent);
+            _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, parent, .fromMode(0o700));
         }
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
@@ -3304,13 +3323,33 @@ pub const TuiAppState = struct {
         const n = models.len;
         if (n == 0 or self.provider_setup != .configured) return null;
         const current = @min(self.selected_model_idx, n - 1);
+        const cur_spec = self.activeModelSpec();
+        const cur_wire = self.activeModel();
+        const cur_prov = self.activeProvider();
+        var has_spec_match = false;
+        for (models) |cand| {
+            const prov_ok = cand.provider_id.len == 0 or std.mem.eql(u8, cand.provider_id, cur_prov);
+            if (prov_ok and modelRowMatchesSpec(cand, cur_spec, cur_wire)) {
+                has_spec_match = true;
+                break;
+            }
+        }
         const m = models[current];
-        const found = std.mem.eql(u8, m.id, self.activeModel()) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, self.activeProvider()));
+        const cur_prov_ok = m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov);
+        const found = cur_prov_ok and if (has_spec_match)
+            modelRowMatchesSpec(m, cur_spec, cur_wire)
+        else
+            modelRowMatchesWireFallback(m, cur_wire);
         for (0..n) |step| {
             const offset = step + 1;
             const idx = if (!found) (if (backward) n - offset else step) else if (backward) (current + n - offset) % n else (current + offset) % n;
             const other = models[idx];
-            if (std.mem.eql(u8, other.id, self.activeModel()) and (other.provider_id.len == 0 or std.mem.eql(u8, other.provider_id, self.activeProvider()))) continue;
+            const other_prov_ok = other.provider_id.len == 0 or std.mem.eql(u8, other.provider_id, cur_prov);
+            const is_cur = other_prov_ok and if (has_spec_match)
+                modelRowMatchesSpec(other, cur_spec, cur_wire)
+            else
+                modelRowMatchesWireFallback(other, cur_wire);
+            if (is_cur) continue;
             for (self.providers.items) |p| {
                 if (!p.enabled and std.mem.eql(u8, p.id, other.provider_id)) break;
             } else return idx;
@@ -3400,6 +3439,7 @@ pub const TuiAppState = struct {
     pub fn clearModels(self: *TuiAppState, alloc: std.mem.Allocator) void {
         for (self.models.items) |m| {
             alloc.free(m.id);
+            if (m.api_model_id.len > 0) alloc.free(m.api_model_id);
             alloc.free(m.provider_id);
         }
         self.models.clearRetainingCapacity();
@@ -3409,6 +3449,12 @@ pub const TuiAppState = struct {
         const len = @min(id.len, self.active_model_buf.len);
         @memcpy(self.active_model_buf[0..len], id[0..len]);
         self.active_model_len = len;
+    }
+
+    pub fn setActiveModelSpecBuf(self: *TuiAppState, id: []const u8) void {
+        const len = @min(id.len, self.active_model_spec_buf.len);
+        @memcpy(self.active_model_spec_buf[0..len], id[0..len]);
+        self.active_model_spec_len = len;
     }
 
     pub fn beginMetrics(self: *TuiAppState) void {
@@ -3425,6 +3471,10 @@ pub const TuiAppState = struct {
 
     pub fn activeModel(self: *const TuiAppState) []const u8 {
         return if (self.active_model_len > 0) self.active_model_buf[0..self.active_model_len] else self.panel.currentModel();
+    }
+
+    pub fn activeModelSpec(self: *const TuiAppState) []const u8 {
+        return if (self.active_model_spec_len > 0) self.active_model_spec_buf[0..self.active_model_spec_len] else self.activeModel();
     }
 
     pub fn editingProviderSetup(self: *const TuiAppState) bool {
@@ -3514,11 +3564,81 @@ pub const TuiAppState = struct {
         }
     }
 
+    fn modelRowMatchesSpec(m: DiscoveredModelInfo, cur_spec: []const u8, cur_wire: []const u8) bool {
+        if (!std.mem.eql(u8, m.id, cur_spec)) return false;
+        if (std.mem.eql(u8, cur_spec, cur_wire) and m.api_model_id.len > 0 and !std.mem.eql(u8, m.api_model_id, cur_wire)) {
+            return false;
+        }
+        return true;
+    }
+
+    fn modelRowMatchesWireFallback(m: DiscoveredModelInfo, cur_wire: []const u8) bool {
+        if (!std.mem.eql(u8, m.id, cur_wire)) return false;
+        if (m.api_model_id.len > 0 and !std.mem.eql(u8, m.api_model_id, cur_wire)) return false;
+        return true;
+    }
+
+    /// Compute the target active model identifier (`activeModelSpec()` if present in `self.models`
+    /// for `activeProvider()`, else wire-matched `activeModel()`) in one linear pass (`borrowed_in_cb`).
+    pub fn preferredActiveModelId(self: *const TuiAppState, require_exact_provider: bool) []const u8 {
+        const cur_prov = self.activeProvider();
+        const cur_spec = self.activeModelSpec();
+        const cur_wire = self.activeModel();
+        for (self.models.items) |m| {
+            const prov_ok = if (require_exact_provider)
+                std.mem.eql(u8, m.provider_id, cur_prov)
+            else
+                (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov));
+            if (prov_ok and modelRowMatchesSpec(m, cur_spec, cur_wire)) {
+                return cur_spec;
+            }
+        }
+        for (self.models.items) |m| {
+            const prov_ok = if (require_exact_provider)
+                std.mem.eql(u8, m.provider_id, cur_prov)
+            else
+                (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov));
+            if (prov_ok and modelRowMatchesWireFallback(m, cur_wire)) {
+                return cur_wire;
+            }
+        }
+        if (self.models.items.len == 0) {
+            return if (cur_spec.len > 0) cur_spec else cur_wire;
+        }
+        return "";
+    }
+
+    /// O(1) comparison against a precomputed `preferredActiveModelId` target (`borrowed_in_cb`).
+    pub fn isModelItemActiveWithTarget(
+        self: *const TuiAppState,
+        provider_id: []const u8,
+        model_id: []const u8,
+        target_model_id: []const u8,
+        require_exact_provider: bool,
+    ) bool {
+        if (target_model_id.len == 0) return false;
+        const cur_prov = self.activeProvider();
+        if (require_exact_provider) {
+            if (!std.mem.eql(u8, provider_id, cur_prov)) return false;
+        } else if (provider_id.len > 0 and !std.mem.eql(u8, provider_id, cur_prov)) {
+            return false;
+        }
+        return std.mem.eql(u8, model_id, target_model_id);
+    }
+
+    /// Spec-first active check matching `syncSelectionToActiveModel`, falling back to wire ID
+    /// only when a catalog row matches `activeModel()` on both alias and wire `api_model_id`.
+    pub fn isModelItemActive(self: *const TuiAppState, provider_id: []const u8, model_id: []const u8, require_exact_provider: bool) bool {
+        const target = self.preferredActiveModelId(require_exact_provider);
+        return self.isModelItemActiveWithTarget(provider_id, model_id, target, require_exact_provider);
+    }
+
     pub fn syncSelectionToActiveModel(self: *TuiAppState) void {
+        const cur_spec = self.activeModelSpec();
         const cur = self.activeModel();
         const cur_prov = self.activeProvider();
         for (self.models.items, 0..) |m, idx| {
-            if (std.mem.eql(u8, m.id, cur) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov))) {
+            if (modelRowMatchesSpec(m, cur_spec, cur) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov))) {
                 self.selected_model_idx = idx;
                 self.active_context_window = m.context_window;
                 self.active_max_output_tokens = m.max_output_tokens;
@@ -3527,6 +3647,15 @@ pub const TuiAppState = struct {
                 if (!m.supports_reasoning) self.setEffortIdxByStr("off");
                 self.refreshCapsSummary();
                 return;
+            }
+        }
+        if (!std.mem.eql(u8, cur_spec, cur)) {
+            for (self.models.items, 0..) |m, idx| {
+                if (modelRowMatchesWireFallback(m, cur) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov))) {
+                    self.selected_model_idx = idx;
+                    self.refreshCapsSummary();
+                    return;
+                }
             }
         }
         self.selected_model_idx = 0;
@@ -4185,7 +4314,7 @@ pub fn collectSlashArgOptions(
         },
         .model => {
             if (state.models.items.len > 0) {
-                const act_prov = state.activeProvider();
+                const active_target = state.preferredActiveModelId(false);
                 for (state.models.items) |m| {
                     const has_prov = m.provider_id.len > 0;
                     const qual = if (has_prov)
@@ -4209,18 +4338,27 @@ pub fn collectSlashArgOptions(
                         .label = m.id,
                         .detail = detail,
                         .right_meta = meta,
-                        .is_active = std.mem.eql(u8, m.id, state.activeModel()) and (!has_prov or std.mem.eql(u8, m.provider_id, act_prov)),
+                        .is_active = state.isModelItemActiveWithTarget(m.provider_id, m.id, active_target, false),
                     });
                 }
             } else {
                 const mf = state.panel.field(.model);
+                const cur_spec = state.activeModelSpec();
+                var has_spec_opt = false;
+                for (mf.options) |opt| {
+                    if (std.mem.eql(u8, opt, cur_spec)) {
+                        has_spec_opt = true;
+                        break;
+                    }
+                }
+                const target_opt = if (has_spec_opt) cur_spec else state.activeModel();
                 for (mf.options) |opt| {
                     if (ctx.query.len > 0 and std.mem.indexOf(u8, opt, ctx.query) == null) continue;
                     try out.append(alloc, .{
                         .value = opt,
                         .label = opt,
                         .detail = state.language().text("profile", "模型配置"),
-                        .is_active = std.mem.eql(u8, opt, state.activeModel()),
+                        .is_active = std.mem.eql(u8, opt, target_opt),
                     });
                 }
             }
@@ -4346,6 +4484,7 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.req_turn_inject = null;
     state.switching_model = false;
     state.req_model_select = null;
+    state.ext_reload_queued = false;
     state.pending_model_req_id = null;
     state.pending_provider_req_id = null;
     state.clearPendingTurnPrompt(l0);

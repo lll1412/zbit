@@ -132,6 +132,8 @@ pub const RunOptions = struct {
     continue_latest: bool = false,
     no_color: bool = false,
     dump_system_prompt: bool = false,
+    read_only_discovery: bool = false,
+    discovery_lock_timeout_ms: u64 = 5_000,
 };
 
 pub const ParsedCommand = union(enum) {
@@ -282,6 +284,19 @@ pub fn parseCliArgs(args: []const []const u8) CliParseError!ParsedCommand {
     return .{ .interactive = opts };
 }
 
+fn isPluginJsonCliError(args: []const []const u8) bool {
+    const base: usize = if (args.len > 2 and std.mem.eql(u8, args[1], "ext")) 2 else 1;
+    if (args.len <= base) return false;
+    if (!std.mem.eql(u8, args[base], "plugin") and !std.mem.eql(u8, args[base], "plugins")) return false;
+    const start = base + 1;
+    var j: usize = start;
+    while (j < args.len) : (j += 1) {
+        if (j == start and (std.mem.eql(u8, args[j], "run") or std.mem.eql(u8, args[j], "exec"))) return false;
+        if (std.mem.eql(u8, args[j], "--json")) return true;
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -295,7 +310,11 @@ pub fn main(init: std.process.Init) !void {
     const cmd = parseCliArgs(args) catch |err| {
         var ebuf: [512]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &ebuf);
-        switch (err) {
+        if (isPluginJsonCliError(args)) {
+            var msg_buf: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "invalid CLI arguments ({s}). Run `zbit --help` for usage.", .{@errorName(err)}) catch "invalid CLI arguments.";
+            printPluginErr(&stderr.interface, true, msg);
+        } else switch (err) {
             error.UnsupportedFork => try stderr.interface.writeAll("zbit: --fork is unsupported. No session was copied or changed.\n"),
             error.InvalidNoSave => try stderr.interface.writeAll("zbit: --no-save requires a fresh headless turn. Use zbit run --no-save without --resume or --continue.\n"),
             else => try stderr.interface.print("zbit: invalid CLI arguments ({s}). Run `zbit --help` for usage.\n", .{@errorName(err)}),
@@ -337,6 +356,14 @@ pub fn main(init: std.process.Init) !void {
             trace_rt.shutdown(io);
             std.process.exit(serve_mod.ExitCode.cli_error);
         },
+        error.PluginLockTimeout => {
+            var ebuf: [256]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(io, &ebuf);
+            stderr.interface.writeAll("zbit: plugin state is locked by another operation; retry shortly\n") catch {};
+            stderr.interface.flush() catch {};
+            trace_rt.shutdown(io);
+            std.process.exit(serve_mod.ExitCode.runtime_error);
+        },
         else => return err,
     };
     if (code != serve_mod.ExitCode.ok) {
@@ -361,6 +388,7 @@ fn parseHelpTopic(raw: []const u8) ?HelpTopic {
     if (std.mem.eql(u8, raw, "session")) return .session;
     if (std.mem.eql(u8, raw, "config")) return .config;
     if (std.mem.eql(u8, raw, "ext")) return .ext;
+    if (std.mem.eql(u8, raw, "plugin") or std.mem.eql(u8, raw, "plugins")) return .plugin;
     if (std.mem.eql(u8, raw, "doctor")) return .doctor;
     if (std.mem.eql(u8, raw, "rpc")) return .rpc;
     if (std.mem.eql(u8, raw, "version")) return .version;
@@ -812,19 +840,26 @@ fn parsePluginArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     var cwd: []const u8 = ".";
 
     if (action == .run) {
+        var after_double_dash = false;
         var i: usize = flag_start;
         while (i < sub_args.len) : (i += 1) {
             const a = sub_args[i];
-            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            if (!after_double_dash and std.mem.eql(u8, a, "--")) {
+                after_double_dash = true;
+                continue;
+            }
+            if (!after_double_dash and (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help"))) {
                 return .{ .help = .plugin };
-            } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
+            } else if (!after_double_dash and (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd"))) {
                 if (i + 1 >= sub_args.len) return error.MissingValue;
                 i += 1;
+                if (std.mem.trim(u8, sub_args[i], " \t\r\n").len == 0) return error.MissingValue;
                 cwd = sub_args[i];
-            } else if (std.mem.startsWith(u8, a, "-")) {
+            } else if (!after_double_dash and std.mem.startsWith(u8, a, "-")) {
                 return error.InvalidFlag;
             } else {
                 target = a;
+                if (std.mem.trim(u8, target, " \t\r\n").len == 0) return error.MissingArgument;
                 var rest = sub_args[i + 1 ..];
                 if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) {
                     rest = rest[1..];
@@ -840,32 +875,41 @@ fn parsePluginArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         return error.MissingArgument;
     }
 
-    if (hasHelpFlag(sub_args)) return .{ .help = .plugin };
-
+    var after_double_dash = false;
     var i: usize = flag_start;
     while (i < sub_args.len) : (i += 1) {
         const a = sub_args[i];
-        if (std.mem.eql(u8, a, "--from")) {
+        if (!after_double_dash and std.mem.eql(u8, a, "--")) {
+            after_double_dash = true;
+            continue;
+        }
+        if (!after_double_dash and (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help"))) {
+            return .{ .help = .plugin };
+        } else if (!after_double_dash and std.mem.eql(u8, a, "--from")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
+            if (std.mem.trim(u8, sub_args[i], " \t\r\n").len == 0) return error.MissingValue;
             from_path = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--repo")) {
+        } else if (!after_double_dash and std.mem.eql(u8, a, "--repo")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
+            if (std.mem.trim(u8, sub_args[i], " \t\r\n").len == 0) return error.MissingValue;
             repo = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--version")) {
+        } else if (!after_double_dash and std.mem.eql(u8, a, "--version")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
+            if (std.mem.trim(u8, sub_args[i], " \t\r\n").len == 0) return error.MissingValue;
             version = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--force")) {
+        } else if (!after_double_dash and std.mem.eql(u8, a, "--force")) {
             force = true;
-        } else if (std.mem.eql(u8, a, "--json")) {
+        } else if (!after_double_dash and std.mem.eql(u8, a, "--json")) {
             json_mode = true;
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
+        } else if (!after_double_dash and (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd"))) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
+            if (std.mem.trim(u8, sub_args[i], " \t\r\n").len == 0) return error.MissingValue;
             cwd = sub_args[i];
-        } else if (std.mem.startsWith(u8, a, "-")) {
+        } else if (!after_double_dash and std.mem.startsWith(u8, a, "-")) {
             return error.InvalidFlag;
         } else if (target.len == 0) {
             target = a;
@@ -874,8 +918,11 @@ fn parsePluginArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         }
     }
 
-    if (action != .list and target.len == 0) return error.MissingArgument;
+    if (action != .list and std.mem.trim(u8, target, " \t\r\n").len == 0) return error.MissingArgument;
     if (action != .add and (from_path.len > 0 or repo.len > 0 or version.len > 0 or force)) {
+        return error.InvalidFlag;
+    }
+    if (action == .add and from_path.len > 0 and (repo.len > 0 or version.len > 0)) {
         return error.InvalidFlag;
     }
 
@@ -1066,7 +1113,7 @@ fn resolveAutoTraceDirAlloc(
     else
         try gpa.dupe(u8, ".zbit/traces");
     errdefer gpa.free(fallback);
-    try std.Io.Dir.cwd().createDirPath(io, fallback);
+    _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, fallback, .fromMode(0o700));
     var dir = try std.Io.Dir.cwd().openDir(io, fallback, .{ .iterate = true });
     defer dir.close(io);
     dir.setPermissions(io, .fromMode(0o700)) catch {};
@@ -1196,6 +1243,8 @@ fn loadRuntimeExt(
         .permission_mode = if (opts.dangerously_bypass) .full_access else if (opts.permission_mode_explicit) opts.permission_mode else null,
         .sandbox = if (opts.sandbox_explicit) opts.sandbox else null,
         .sandbox_enforcement = if (opts.sandbox_enforcement_explicit) opts.sandbox_enforcement else null,
+        .read_only_discovery = opts.read_only_discovery,
+        .discovery_lock_timeout_ms = opts.discovery_lock_timeout_ms,
     });
 }
 
@@ -1367,7 +1416,8 @@ fn buildSessionConfig(
     max_steps_per_turn: u32,
     max_budget_tokens: u64,
 ) agent_mod.Config {
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
+    const active_prof = ext.config.activeModelProfile();
+    const max_out: u32 = if (active_prof) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     return .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
@@ -1381,6 +1431,7 @@ fn buildSessionConfig(
         .max_steps_per_turn = max_steps_per_turn,
         .max_budget_tokens = max_budget_tokens,
         .max_tokens_output = max_out,
+        .max_tokens_output_from_profile = true,
         .compaction_enabled = ext.config.compaction_enabled,
         .reserve_tokens = ext.config.compaction_reserve_tokens,
         .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
@@ -1447,7 +1498,7 @@ fn execHeadlessRunWithTrace(
     const storage_opt: ?WorkspaceStoragePaths = if (persist_session) blk: {
         const sdir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
         errdefer gpa.free(sdir);
-        try std.Io.Dir.cwd().createDirPath(io, sdir);
+        _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, sdir, .fromMode(0o700));
         const trimmed_dir = std.mem.trimEnd(u8, sdir, "/");
         const bdir = try gpa.print("{s}/blobs", .{trimmed_dir});
         errdefer gpa.free(bdir);
@@ -1975,6 +2026,21 @@ fn writeProviderJsonObj(p: ext_mod.ProviderConfig, is_active: bool, out: *std.Io
     try out.print(",\"has_api_key\":{},\"is_active\":{}}}", .{ p.api_key.len > 0, is_active });
 }
 
+fn failIfPluginDiscoveryDegraded(
+    ext: *const ext_mod.ExtManager,
+    prefix: []const u8,
+    json_mode: bool,
+    err_out: *std.Io.Writer,
+) ?u8 {
+    const derr = ext.plugin_discovery_error orelse return null;
+    if (json_mode) {
+        printPluginErr(err_out, true, derr);
+    } else {
+        err_out.print("{s}: {s}\n", .{ prefix, derr }) catch {};
+    }
+    return serve_mod.ExitCode.runtime_error;
+}
+
 fn execProviderCmd(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1991,8 +2057,9 @@ fn execProviderCmd(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
     defer ext.deinit();
+    if (failIfPluginDiscoveryDegraded(&ext, "provider", json_mode, err_out)) |code| return code;
 
     switch (action) {
         .list => {
@@ -2231,8 +2298,9 @@ fn execModelCmd(
     defer gpa.free(canon_cwd);
 
     if (action == .use) {
-        var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+        var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
         defer ext.deinit();
+        if (failIfPluginDiscoveryDegraded(&ext, "model", json_mode, err_out)) |code| return code;
 
         const spec = std.mem.trim(u8, target, " \t\r\n");
         if (spec.len == 0) {
@@ -2274,12 +2342,27 @@ fn execModelCmd(
     }
 
     // `.list` and `.refresh` discover models only for enabled providers.
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
     defer ext.deinit();
+    if (failIfPluginDiscoveryDegraded(&ext, "model", json_mode, err_out)) |code| return code;
+
+    const active_wire = ext.config.resolveConfiguredFirstWireModelOrSpec(ext.config.active_provider, ext.config.model);
+    const active_eff_ep = ext.config.effectiveEndpointForModelAndWire(ext.config.model, active_wire);
+    const active_base_ep = if (ext.config.endpoint.len > 0)
+        ext.config.endpoint
+    else if (ext.config.getProvider(ext.config.active_provider)) |ap|
+        ap.base_url
+    else
+        "";
 
     const explicit_prov = if (provider_arg.len > 0) provider_arg else if (action == .refresh and target.len > 0) target else "";
-    var target_ids: std.ArrayList([]const u8) = .empty;
-    defer target_ids.deinit(gpa);
+    const TargetProbe = struct {
+        id: []const u8,
+        url: []const u8,
+        profile_only: bool,
+    };
+    var targets: std.ArrayList(TargetProbe) = .empty;
+    defer targets.deinit(gpa);
     if (explicit_prov.len > 0) {
         const p = ext.config.getProvider(explicit_prov) orelse {
             try err_out.print("provider '{s}' not found\n", .{explicit_prov});
@@ -2289,29 +2372,47 @@ fn execModelCmd(
             try err_out.print("provider '{s}' is disabled\n", .{explicit_prov});
             return serve_mod.ExitCode.cli_error;
         }
-        try target_ids.append(gpa, p.id);
+        const is_act = std.mem.eql(u8, p.id, ext.config.active_provider);
+        const base_ep = if (is_act) active_base_ep else p.base_url;
+        const prof_only = is_act and base_ep.len == 0 and active_eff_ep.len > 0;
+        const probe_url = if (prof_only) active_eff_ep else base_ep;
+        if (probe_url.len == 0) {
+            try err_out.writeAll(provider_setup_hint);
+            return serve_mod.ExitCode.cli_error;
+        }
+        try targets.append(gpa, .{ .id = p.id, .url = probe_url, .profile_only = prof_only });
     } else {
         const all_ids = try ext.config.listProviderIdsAlloc(gpa);
         defer gpa.free(all_ids);
         for (all_ids) |id| {
-            if (ext.config.getProvider(id).?.enabled) try target_ids.append(gpa, id);
+            const p = ext.config.getProvider(id).?;
+            if (!p.enabled) continue;
+            const is_act = std.mem.eql(u8, p.id, ext.config.active_provider);
+            const base_ep = if (is_act) active_base_ep else p.base_url;
+            const prof_only = is_act and base_ep.len == 0 and active_eff_ep.len > 0;
+            const probe_url = if (prof_only) active_eff_ep else base_ep;
+            if (probe_url.len > 0) {
+                try targets.append(gpa, .{ .id = p.id, .url = probe_url, .profile_only = prof_only });
+            }
         }
     }
 
     var pool = try net_mod.ConnPool.init(gpa, io, .{});
     defer pool.deinit();
 
-    if (target_ids.items.len == 0 or (target_ids.items.len == 1 and ext.config.effectiveEndpoint().len == 0 and std.mem.eql(u8, target_ids.items[0], ext.config.active_provider))) {
+    if (targets.items.len == 0) {
         try err_out.writeAll(provider_setup_hint);
         return serve_mod.ExitCode.cli_error;
     }
     const ProviderProbe = struct {
         provider_id: []const u8,
         base_url: []const u8,
+        profile_only: bool = false,
         models: ?[]llm_mod.DiscoveredModel = null,
         err_name: ?[]const u8 = null,
     };
-    var probes = try gpa.alloc(ProviderProbe, target_ids.items.len);
+    var probes = try gpa.alloc(ProviderProbe, targets.items.len);
+    @memset(probes, .{ .provider_id = "", .base_url = "" });
     defer {
         for (probes) |pr| {
             if (pr.models) |ms| llm_mod.freeDiscoveredModels(gpa, ms);
@@ -2320,17 +2421,31 @@ fn execModelCmd(
     }
 
     var any_ok = false;
-    for (target_ids.items, 0..) |pid, idx| {
-        const p = ext.config.providers.get(pid).?;
+    for (targets.items, 0..) |tgt, idx| {
+        const p = ext.config.providers.get(tgt.id).?;
         const active = std.mem.eql(u8, p.id, ext.config.active_provider);
-        const url = if (active) ext.config.effectiveEndpoint() else p.base_url;
         probes[idx] = .{
             .provider_id = p.id,
-            .base_url = url,
+            .base_url = tgt.url,
+            .profile_only = tgt.profile_only,
         };
-        if (llm_mod.fetchModels(io, &pool, gpa, url, if (active) ext.config.api_key else p.api_key)) |ms| {
+        if (llm_mod.fetchModels(io, &pool, gpa, tgt.url, if (active) ext.config.api_key else p.api_key)) |ms| {
             probes[idx].models = ms;
             any_ok = true;
+            if (!tgt.profile_only) {
+                ext.config.clearDiscoveredModelsForProvider(p.id);
+                for (ms) |m| {
+                    try ext.config.upsertDiscoveredModelForProvider(
+                        p.id,
+                        m.id,
+                        m.context_window,
+                        m.max_output_tokens,
+                        m.supports_vision,
+                        m.supports_reasoning,
+                    );
+                }
+                ext.config.markConfiguredProfilesDiscoveredForProvider(p.id);
+            }
         } else |err| {
             probes[idx].err_name = @errorName(err);
         }
@@ -2345,6 +2460,53 @@ fn execModelCmd(
         });
         return serve_mod.ExitCode.runtime_error;
     }
+
+    const ProfileRoutableRow = struct {
+        alias: []const u8,
+        api_model_id: []const u8,
+        owned_by: []const u8,
+        context_window: u32,
+        max_output_tokens: u32,
+        supports_vision: bool,
+        supports_reasoning: bool,
+    };
+    const ProfileRowsHelper = struct {
+        fn collect(
+            alloc: std.mem.Allocator,
+            cfg: *const ext_mod.ConfigStore,
+            prov_id: []const u8,
+            probe_url: []const u8,
+            ms: []const llm_mod.DiscoveredModel,
+        ) ![]ProfileRoutableRow {
+            var rows: std.ArrayList(ProfileRoutableRow) = .empty;
+            errdefer rows.deinit(alloc);
+            var it = cfg.models.valueIterator();
+            while (it.next()) |mp| {
+                if (!std.mem.eql(u8, mp.provider_id, prov_id)) continue;
+                const ep = mp.endpoint orelse continue;
+                if (ep.len == 0 or !ext_mod.ConfigStore.endpointsEquivalent(ep, probe_url)) continue;
+                for (ms) |m| {
+                    if (!std.mem.eql(u8, m.id, mp.api_model_id)) continue;
+                    try rows.append(alloc, .{
+                        .alias = mp.alias,
+                        .api_model_id = mp.api_model_id,
+                        .owned_by = m.owned_by,
+                        .context_window = if (mp.has_explicit_context_window) mp.context_window else if (m.context_window > 0) m.context_window else mp.context_window,
+                        .max_output_tokens = if (mp.has_explicit_max_output_tokens) mp.max_output_tokens else if (m.max_output_tokens > 0) m.max_output_tokens else mp.max_output_tokens,
+                        .supports_vision = if (mp.has_explicit_supports_vision) mp.supports_vision else m.supports_vision,
+                        .supports_reasoning = if (mp.has_explicit_supports_reasoning) mp.supports_reasoning_effort else m.supports_reasoning,
+                    });
+                    break;
+                }
+            }
+            std.mem.sort(ProfileRoutableRow, rows.items, {}, struct {
+                fn lt(_: void, a: ProfileRoutableRow, b: ProfileRoutableRow) bool {
+                    return std.mem.order(u8, a.alias, b.alias) == .lt;
+                }
+            }.lt);
+            return rows.toOwnedSlice(alloc);
+        }
+    };
 
     if (json_mode) {
         try out.writeAll("{\"active_provider\":");
@@ -2364,22 +2526,55 @@ fn execModelCmd(
             }
             try out.writeAll(",\"models\":[");
             if (pr.models) |ms| {
-                for (ms, 0..) |m, midx| {
-                    if (midx > 0) try out.writeByte(',');
-                    const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, m.id });
-                    defer gpa.free(qual);
-                    try out.writeAll("{\"id\":");
-                    try std.json.Stringify.encodeJsonString(m.id, .{}, out);
-                    try out.writeAll(",\"provider_id\":");
-                    try std.json.Stringify.encodeJsonString(pr.provider_id, .{}, out);
-                    try out.writeAll(",\"qualified_id\":");
-                    try std.json.Stringify.encodeJsonString(qual, .{}, out);
-                    try out.writeAll(",\"owned_by\":");
-                    try std.json.Stringify.encodeJsonString(m.owned_by, .{}, out);
-                    try out.print(
-                        ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
-                        .{ m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning },
-                    );
+                if (pr.profile_only) {
+                    const rows = try ProfileRowsHelper.collect(gpa, &ext.config, pr.provider_id, pr.base_url, ms);
+                    defer gpa.free(rows);
+                    for (rows, 0..) |row, ridx| {
+                        if (ridx > 0) try out.writeByte(',');
+                        const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, row.alias });
+                        defer gpa.free(qual);
+                        try out.writeAll("{\"id\":");
+                        try std.json.Stringify.encodeJsonString(row.alias, .{}, out);
+                        try out.writeAll(",\"api_model_id\":");
+                        try std.json.Stringify.encodeJsonString(row.api_model_id, .{}, out);
+                        try out.writeAll(",\"provider_id\":");
+                        try std.json.Stringify.encodeJsonString(pr.provider_id, .{}, out);
+                        try out.writeAll(",\"qualified_id\":");
+                        try std.json.Stringify.encodeJsonString(qual, .{}, out);
+                        try out.writeAll(",\"owned_by\":");
+                        try std.json.Stringify.encodeJsonString(row.owned_by, .{}, out);
+                        try out.print(
+                            ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
+                            .{ row.context_window, row.max_output_tokens, row.supports_vision, row.supports_reasoning },
+                        );
+                    }
+                } else {
+                    for (ms, 0..) |m, midx| {
+                        if (midx > 0) try out.writeByte(',');
+                        const wire_spec = try ext.config.wireSelectionSpecAlloc(gpa, pr.provider_id, m.id);
+                        defer gpa.free(wire_spec);
+                        const merged_prof = ext.config.getModelProfileForProviderExact(pr.provider_id, wire_spec);
+                        const eff_ctx = if (merged_prof) |mp| mp.context_window else m.context_window;
+                        const eff_out = if (merged_prof) |mp| mp.max_output_tokens else m.max_output_tokens;
+                        const eff_vis = if (merged_prof) |mp| mp.supports_vision else m.supports_vision;
+                        const eff_reas = if (merged_prof) |mp| mp.supports_reasoning_effort else m.supports_reasoning;
+                        const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, wire_spec });
+                        defer gpa.free(qual);
+                        try out.writeAll("{\"id\":");
+                        try std.json.Stringify.encodeJsonString(wire_spec, .{}, out);
+                        try out.writeAll(",\"api_model_id\":");
+                        try std.json.Stringify.encodeJsonString(m.id, .{}, out);
+                        try out.writeAll(",\"provider_id\":");
+                        try std.json.Stringify.encodeJsonString(pr.provider_id, .{}, out);
+                        try out.writeAll(",\"qualified_id\":");
+                        try std.json.Stringify.encodeJsonString(qual, .{}, out);
+                        try out.writeAll(",\"owned_by\":");
+                        try std.json.Stringify.encodeJsonString(m.owned_by, .{}, out);
+                        try out.print(
+                            ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
+                            .{ eff_ctx, eff_out, eff_vis, eff_reas },
+                        );
+                    }
                 }
             }
             try out.writeAll("]}");
@@ -2389,11 +2584,64 @@ fn execModelCmd(
         for (probes, 0..) |pr, pidx| {
             if (pidx > 0) try out.writeByte('\n');
             const is_act_prov = std.mem.eql(u8, pr.provider_id, ext.config.active_provider);
+            const active_matches_probe_ep = std.mem.eql(
+                u8,
+                std.mem.trimEnd(u8, active_eff_ep, "/"),
+                std.mem.trimEnd(u8, pr.base_url, "/"),
+            );
             if (pr.err_name) |en| {
                 try out.print("[{s}] {s}  (unreachable: {s})\n", .{ pr.provider_id, pr.base_url, en });
                 continue;
             }
             const ms = pr.models.?;
+            if (pr.profile_only) {
+                const rows = try ProfileRowsHelper.collect(gpa, &ext.config, pr.provider_id, pr.base_url, ms);
+                defer gpa.free(rows);
+                try out.print("[{s}] {s}  ({d} model(s){s})\n", .{
+                    pr.provider_id,
+                    pr.base_url,
+                    rows.len,
+                    if (is_act_prov) ", active" else "",
+                });
+                if (rows.len == 0) {
+                    try out.writeAll("  (no models returned)\n");
+                } else {
+                    var active_has_exact_spec = false;
+                    if (is_act_prov and active_matches_probe_ep) {
+                        for (rows) |row| {
+                            if (std.mem.eql(u8, row.alias, ext.config.model)) {
+                                active_has_exact_spec = true;
+                                break;
+                            }
+                        }
+                    }
+                    try out.print("  {s:<2} {s:<38} {s:>6} {s:>6}  {s}\n", .{ " ", "MODEL", "CTX", "OUT", "CAPS" });
+                    for (rows) |row| {
+                        const is_active = is_act_prov and active_matches_probe_ep and if (active_has_exact_spec)
+                            std.mem.eql(u8, row.alias, ext.config.model)
+                        else
+                            std.mem.eql(u8, row.api_model_id, active_wire);
+                        const cap_str: []const u8 = if (row.supports_vision and row.supports_reasoning)
+                            "vision, reasoning"
+                        else if (row.supports_vision)
+                            "vision"
+                        else if (row.supports_reasoning)
+                            "reasoning"
+                        else
+                            "-";
+                        const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, row.alias });
+                        defer gpa.free(qual);
+                        try out.print("  {s:<2} {s:<38} {d:>4}k {d:>5}k  {s}\n", .{
+                            if (is_active) "*" else " ",
+                            qual,
+                            row.context_window / 1000,
+                            row.max_output_tokens / 1000,
+                            cap_str,
+                        });
+                    }
+                }
+                continue;
+            }
             try out.print("[{s}] {s}  ({d} model(s){s})\n", .{
                 pr.provider_id,
                 pr.base_url,
@@ -2403,24 +2651,45 @@ fn execModelCmd(
             if (ms.len == 0) {
                 try out.writeAll("  (no models returned)\n");
             } else {
+                var active_has_exact_spec = false;
+                if (is_act_prov and active_matches_probe_ep) {
+                    for (ms) |m| {
+                        const ws = try ext.config.wireSelectionSpecAlloc(gpa, pr.provider_id, m.id);
+                        defer gpa.free(ws);
+                        if (std.mem.eql(u8, ws, ext.config.model)) {
+                            active_has_exact_spec = true;
+                            break;
+                        }
+                    }
+                }
                 try out.print("  {s:<2} {s:<38} {s:>6} {s:>6}  {s}\n", .{ " ", "MODEL", "CTX", "OUT", "CAPS" });
                 for (ms) |m| {
-                    const is_active = is_act_prov and std.mem.eql(u8, m.id, ext.config.model);
-                    const cap_str: []const u8 = if (m.supports_vision and m.supports_reasoning)
+                    const wire_spec = try ext.config.wireSelectionSpecAlloc(gpa, pr.provider_id, m.id);
+                    defer gpa.free(wire_spec);
+                    const merged_prof = ext.config.getModelProfileForProviderExact(pr.provider_id, wire_spec);
+                    const eff_ctx = if (merged_prof) |mp| mp.context_window else m.context_window;
+                    const eff_out = if (merged_prof) |mp| mp.max_output_tokens else m.max_output_tokens;
+                    const eff_vis = if (merged_prof) |mp| mp.supports_vision else m.supports_vision;
+                    const eff_reas = if (merged_prof) |mp| mp.supports_reasoning_effort else m.supports_reasoning;
+                    const is_active = is_act_prov and active_matches_probe_ep and if (active_has_exact_spec)
+                        std.mem.eql(u8, wire_spec, ext.config.model)
+                    else
+                        std.mem.eql(u8, m.id, active_wire);
+                    const cap_str: []const u8 = if (eff_vis and eff_reas)
                         "vision, reasoning"
-                    else if (m.supports_vision)
+                    else if (eff_vis)
                         "vision"
-                    else if (m.supports_reasoning)
+                    else if (eff_reas)
                         "reasoning"
                     else
                         "-";
-                    const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, m.id });
+                    const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, wire_spec });
                     defer gpa.free(qual);
                     try out.print("  {s:<2} {s:<38} {d:>4}k {d:>5}k  {s}\n", .{
                         if (is_active) "*" else " ",
                         qual,
-                        m.context_window / 1000,
-                        m.max_output_tokens / 1000,
+                        eff_ctx / 1000,
+                        eff_out / 1000,
                         cap_str,
                     });
                 }
@@ -2579,8 +2848,9 @@ fn execConfigCmd(
 
     switch (action) {
         .show => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
             defer ext.deinit();
+            if (failIfPluginDiscoveryDegraded(&ext, "config", json_mode, err_out)) |code| return code;
             try execConfigShow(&ext, cfg_path, json_mode, out);
             return serve_mod.ExitCode.ok;
         },
@@ -2595,8 +2865,9 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .get => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
             defer ext.deinit();
+            if (failIfPluginDiscoveryDegraded(&ext, "config", json_mode, err_out)) |code| return code;
             if (try ext.config.getAlloc(gpa, key)) |val| {
                 defer gpa.free(val);
                 try out.print("{s}\n", .{val});
@@ -2619,6 +2890,7 @@ fn execConfigCmd(
             }
             var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
+            if (failIfPluginDiscoveryDegraded(&ext, "config", json_mode, err_out)) |code| return code;
             ext.config.setKey(key, value, .global) catch |err| switch (err) {
                 error.PolicyLocked => {
                     try err_out.print("policy_denied: '{s}' is locked by core invariant (exit 77)\n", .{key});
@@ -2645,6 +2917,7 @@ fn execConfigCmd(
         .unset => {
             var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
+            if (failIfPluginDiscoveryDegraded(&ext, "config", json_mode, err_out)) |code| return code;
             ext.config.unsetKey(key) catch |err| switch (err) {
                 error.PolicyLocked => return serve_mod.ExitCode.policy_denied,
                 error.UnknownConfigKey => {
@@ -2658,8 +2931,9 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .list, .explain => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
             defer ext.deinit();
+            if (failIfPluginDiscoveryDegraded(&ext, "config", json_mode, err_out)) |code| return code;
             try execConfigListOrExplain(gpa, &ext.config, action, key, out);
             return serve_mod.ExitCode.ok;
         },
@@ -2686,8 +2960,26 @@ fn execExtCmd(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+
+    const start_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+    const reload_budget_ms: u64 = 900;
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{
+        .read_only_discovery = true,
+        .discovery_lock_timeout_ms = if (action == .reload) 450 else 1_000,
+    });
     defer ext.deinit();
+
+    var ebuf: [512]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &ebuf);
+    const ext_prefix = switch (action) {
+        .list => "ext list",
+        .inspect => "ext inspect",
+        .reload => "ext reload",
+    };
+    if (failIfPluginDiscoveryDegraded(&ext, ext_prefix, json_mode, &stderr.interface)) |code| {
+        try stderr.interface.flush();
+        return code;
+    }
 
     var out_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
@@ -2713,17 +3005,46 @@ fn execExtCmd(
                     return serve_mod.ExitCode.ok;
                 }
             }
-            var ebuf: [256]u8 = undefined;
-            var stderr = std.Io.File.stderr().writer(io, &ebuf);
             try stderr.interface.print("ext inspect: '{s}' not found\n", .{target});
             try stderr.interface.flush();
             return serve_mod.ExitCode.runtime_error;
         },
         .reload => {
-            const delta = try ext.reloadSkillsDelta(io, gpa);
-            defer gpa.free(delta);
-            if (delta.len > 0) {
-                try stdout.interface.print("{s}\n", .{delta});
+            const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+            const elapsed: u64 = @intCast(@max(0, now_ms - start_ms));
+            const rem_ms: u64 = if (reload_budget_ms > elapsed) reload_budget_ms - elapsed else 0;
+            const rep = ext.reloadReportBounded(io, gpa, rem_ms) catch |err| switch (err) {
+                error.PluginDiscoveryFailed => {
+                    const msg = "plugin discovery failed; verify plugins directory permissions and state.json.";
+                    if (json_mode) {
+                        printPluginErr(&stderr.interface, true, msg);
+                    } else {
+                        try stderr.interface.print("ext reload: {s}\n", .{msg});
+                    }
+                    try stderr.interface.flush();
+                    return serve_mod.ExitCode.runtime_error;
+                },
+                error.PluginLockTimeout => {
+                    const msg = "timed out waiting for plugins lock during reload.";
+                    if (json_mode) {
+                        printPluginErr(&stderr.interface, true, msg);
+                    } else {
+                        try stderr.interface.print("ext reload: {s}\n", .{msg});
+                    }
+                    try stderr.interface.flush();
+                    return serve_mod.ExitCode.runtime_error;
+                },
+                else => return err,
+            };
+            defer gpa.free(rep.skills_delta);
+            if (json_mode) {
+                try stdout.interface.print("{{\"ok\":true,\"changed\":{},\"delta\":", .{rep.changed});
+                try std.json.Stringify.encodeJsonString(rep.skills_delta, .{}, &stdout.interface);
+                try stdout.interface.writeAll("}\n");
+            } else if (rep.skills_delta.len > 0) {
+                try stdout.interface.print("{s}\n", .{rep.skills_delta});
+            } else if (rep.changed) {
+                try stdout.interface.writeAll("ext reload: extensions reloaded (no skill delta)\n");
             } else {
                 try stdout.interface.writeAll("ext reload: no skill delta\n");
             }
@@ -2747,7 +3068,7 @@ fn execDoctor(
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
 
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
     defer ext.deinit();
 
     const eff_provider = if (provider_arg.len > 0) provider_arg else ext.config.active_provider;
@@ -2782,10 +3103,18 @@ fn execDoctor(
     }
 
     const sb_cap = tools_mod.probeSandboxCapability(io);
+    const healthy = endpoint_valid and ext.plugin_discovery_error == null;
     if (json_mode) {
         try out.writeAll("{\"ok\":");
-        try out.print("{}", .{endpoint_valid});
-        if (eff_endpoint.len == 0) try out.writeAll(",\"error\":\"provider_not_configured\"");
+        try out.print("{}", .{healthy});
+        if (eff_endpoint.len == 0)
+            try out.writeAll(",\"error\":\"provider_not_configured\"")
+        else if (ext.plugin_discovery_error != null)
+            try out.writeAll(",\"error\":\"plugin_discovery_failed\"");
+        if (ext.plugin_discovery_error) |derr| {
+            try out.writeAll(",\"plugin_discovery_error\":");
+            try std.json.Stringify.encodeJsonString(derr, .{}, out);
+        }
         try out.writeAll(",\"provider\":");
         try std.json.Stringify.encodeJsonString(eff_provider, .{}, out);
         try out.writeAll(",\"endpoint\":");
@@ -2805,7 +3134,7 @@ fn execDoctor(
         try out.print(
             "zbit doctor {s} (0 inference requests sent, provider={s}, endpoint_valid={}, wal={s}, sandbox={s}/{s} backend={s} available={}",
             .{
-                if (endpoint_valid) "OK: read-only probe passed" else "FAIL",
+                if (healthy) "OK: read-only probe passed" else "FAIL",
                 eff_provider,
                 endpoint_valid,
                 wal_status,
@@ -2818,9 +3147,12 @@ fn execDoctor(
         if (sb_cap.linux_landlock_abi > 0) {
             try out.print(" abi={d}", .{sb_cap.linux_landlock_abi});
         }
+        if (ext.plugin_discovery_error) |derr| {
+            try out.print(", plugin_error={s}", .{derr});
+        }
         try out.writeAll(")\n");
     }
-    return if (endpoint_valid) serve_mod.ExitCode.ok else serve_mod.ExitCode.cli_error;
+    return if (!endpoint_valid) serve_mod.ExitCode.cli_error else if (ext.plugin_discovery_error != null) serve_mod.ExitCode.runtime_error else serve_mod.ExitCode.ok;
 }
 
 fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, cwd: []const u8) !void {
@@ -2841,7 +3173,7 @@ fn execDaemonRpcWithTrace(gpa: std.mem.Allocator, io: std.Io, env_map: *std.proc
     defer gpa.free(gdir);
     const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, canon_cwd);
     defer gpa.free(sessions_dir);
-    try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
+    _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, sessions_dir, .fromMode(0o700));
     const blob_dir = try gpa.print("{s}/blobs", .{std.mem.trimEnd(u8, sessions_dir, "/")});
     defer gpa.free(blob_dir);
     const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
@@ -2901,7 +3233,7 @@ fn execInteractiveTuiWithTrace(
 
     const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
     defer gpa.free(sessions_dir);
-    try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
+    _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, sessions_dir, .fromMode(0o700));
 
     var resume_res = try resolveWorkspaceResumeTarget(gpa, io, sessions_dir, opts.resume_id, opts.continue_latest);
     defer resume_res.deinit(gpa);
@@ -3595,8 +3927,17 @@ fn parseReleaseMetadataJson(gpa: std.mem.Allocator, raw_json: []const u8, expect
                     info.asset_size = @intCast(sv.integer);
                 };
             } else if (std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or std.mem.eql(u8, name_v.string, "SHA256SUMS")) {
-                if (api_url) |u| info.checksums_api_url = try gpa.dupe(u8, u);
-                if (dl_url) |u| info.checksums_browser_url = try gpa.dupe(u8, u);
+                const prefer_replace = std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or
+                    (info.checksums_api_url == null and info.checksums_browser_url == null);
+                if (prefer_replace) {
+                    const new_api = if (api_url) |u| try gpa.dupe(u8, u) else null;
+                    errdefer if (new_api) |u| gpa.free(u);
+                    const new_dl = if (dl_url) |u| try gpa.dupe(u8, u) else null;
+                    if (info.checksums_api_url) |old| gpa.free(old);
+                    if (info.checksums_browser_url) |old| gpa.free(old);
+                    info.checksums_api_url = new_api;
+                    info.checksums_browser_url = new_dl;
+                }
             }
         }
     };
@@ -3858,11 +4199,14 @@ fn curlDownloadFile(
     curl_cfg: ?[]const u8,
     out_path: []const u8,
     show_progress: bool,
+    max_bytes_opt: ?u64,
 ) !CurlDownloadResult {
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(gpa);
     const accept_val = try gpa.print("Accept: {s}", .{accept_header});
     defer gpa.free(accept_val);
+    const max_sz_str_opt: ?[]u8 = if (max_bytes_opt) |mb| try gpa.print("{d}", .{mb}) else null;
+    defer if (max_sz_str_opt) |s| gpa.free(s);
 
     try argv_list.appendSlice(gpa, &.{
         "curl",
@@ -3874,6 +4218,11 @@ fn curlDownloadFile(
     try argv_list.appendSlice(gpa, &.{
         "--max-time",
         "180",
+    });
+    if (max_sz_str_opt) |ms| {
+        try argv_list.appendSlice(gpa, &.{ "--max-filesize", ms });
+    }
+    try argv_list.appendSlice(gpa, &.{
         "-H",
         accept_val,
         "-H",
@@ -3895,9 +4244,15 @@ fn curlDownloadFile(
             .stderr = .inherit,
         });
         const term = try child.wait(io);
-        const exit_code: u8 = switch (term) {
+        var exit_code: u8 = switch (term) {
             .exited => |c| c,
             else => 255,
+        };
+        if (exit_code == 0) if (max_bytes_opt) |mb| {
+            if (statFileSize(io, out_path) > mb) {
+                std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+                exit_code = 63;
+            }
         };
         return .{ .ok = (exit_code == 0), .exit_code = exit_code, .stderr_text = null };
     }
@@ -3909,9 +4264,15 @@ fn curlDownloadFile(
         .stderr_limit = .limited(32 * 1024),
     });
     gpa.free(res.stdout);
-    const exit_code: u8 = switch (res.term) {
+    var exit_code: u8 = switch (res.term) {
         .exited => |c| c,
         else => 255,
+    };
+    if (exit_code == 0) if (max_bytes_opt) |mb| {
+        if (statFileSize(io, out_path) > mb) {
+            std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+            exit_code = 63;
+        }
     };
     return .{
         .ok = (exit_code == 0),
@@ -4413,7 +4774,7 @@ fn execUpdateCmd(
     const archive_path = try std.fs.path.join(gpa, &.{ tmp_dir, asset_name });
     defer gpa.free(archive_path);
     const show_dl_progress = (!json_mode and ui.is_tty);
-    var dl_res = curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path, show_dl_progress) catch |err| {
+    var dl_res = curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path, show_dl_progress, null) catch |err| {
         const msg = try gpa.print("Failed to invoke curl downloading '{s}' ({s}).", .{ asset_name, @errorName(err) });
         defer gpa.free(msg);
         ui.fail(msg, "Check your network connection or proxy settings and retry.", "");
@@ -4577,10 +4938,39 @@ const PluginReleaseInfo = struct {
     }
 };
 
+fn matchesNamedPluginBundleAsset(asset_name: []const u8, plugin_name: []const u8) bool {
+    if (plugin_name.len == 0) return false;
+    const strip_ext = if (std.mem.endsWith(u8, asset_name, ".tar.gz"))
+        asset_name[0 .. asset_name.len - ".tar.gz".len]
+    else if (std.mem.endsWith(u8, asset_name, ".tgz"))
+        asset_name[0 .. asset_name.len - ".tgz".len]
+    else
+        return false;
+
+    if (std.mem.eql(u8, strip_ext, plugin_name)) return true;
+    if (std.mem.startsWith(u8, strip_ext, plugin_name) and strip_ext.len > plugin_name.len and
+        (strip_ext[plugin_name.len] == '-' or strip_ext[plugin_name.len] == '_'))
+    {
+        return true;
+    }
+    const zbit_prefix = "zbit-plugin-";
+    if (std.mem.startsWith(u8, strip_ext, zbit_prefix)) {
+        const rest = strip_ext[zbit_prefix.len..];
+        if (std.mem.eql(u8, rest, plugin_name)) return true;
+        if (std.mem.startsWith(u8, rest, plugin_name) and rest.len > plugin_name.len and
+            (rest[plugin_name.len] == '-' or rest[plugin_name.len] == '_'))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn parsePluginReleaseMetadataJson(
     gpa: std.mem.Allocator,
     raw_json: []const u8,
     asset_prefix: []const u8,
+    expected_name: []const u8,
 ) !PluginReleaseInfo {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
@@ -4599,7 +4989,14 @@ fn parsePluginReleaseMetadataJson(
     errdefer names_buf.deinit(gpa);
 
     if (root.get("assets")) |av| if (av == .array) {
-        for (av.array.items) |item| {
+        var prefix_matches: usize = 0;
+        var named_matches: usize = 0;
+        var total_tarballs: usize = 0;
+        var selected_idx: ?usize = null;
+        var first_named_idx: ?usize = null;
+        var first_tarball_idx: ?usize = null;
+
+        for (av.array.items, 0..) |item, idx| {
             if (item != .object) continue;
             const obj = item.object;
             const name_v = obj.get("name") orelse continue;
@@ -4612,17 +5009,54 @@ fn parsePluginReleaseMetadataJson(
             const dl_url = if (obj.get("browser_download_url")) |bv| if (bv == .string and bv.string.len > 0) bv.string else null else null;
 
             const is_tarball = std.mem.endsWith(u8, name_v.string, ".tar.gz") or std.mem.endsWith(u8, name_v.string, ".tgz");
-            if (info.asset_name == null and is_tarball and (asset_prefix.len == 0 or std.mem.startsWith(u8, name_v.string, asset_prefix))) {
-                info.asset_name = try gpa.dupe(u8, name_v.string);
-                if (api_url) |u| info.asset_api_url = try gpa.dupe(u8, u);
-                if (dl_url) |u| info.asset_browser_url = try gpa.dupe(u8, u);
-                if (obj.get("size")) |sv| if (sv == .integer and sv.integer >= 0) {
-                    info.asset_size = @intCast(sv.integer);
-                };
+            if (is_tarball) {
+                total_tarballs += 1;
+                if (first_tarball_idx == null) first_tarball_idx = idx;
+                if (asset_prefix.len > 0) {
+                    if (std.mem.startsWith(u8, name_v.string, asset_prefix)) {
+                        prefix_matches += 1;
+                        if (selected_idx == null) selected_idx = idx;
+                    }
+                } else if (matchesNamedPluginBundleAsset(name_v.string, expected_name)) {
+                    named_matches += 1;
+                    if (first_named_idx == null) first_named_idx = idx;
+                }
             } else if (std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or std.mem.eql(u8, name_v.string, "SHA256SUMS")) {
-                if (api_url) |u| info.checksums_api_url = try gpa.dupe(u8, u);
-                if (dl_url) |u| info.checksums_browser_url = try gpa.dupe(u8, u);
+                const prefer_replace = std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or
+                    (info.checksums_api_url == null and info.checksums_browser_url == null);
+                if (prefer_replace) {
+                    const new_api = if (api_url) |u| try gpa.dupe(u8, u) else null;
+                    errdefer if (new_api) |u| gpa.free(u);
+                    const new_dl = if (dl_url) |u| try gpa.dupe(u8, u) else null;
+                    if (info.checksums_api_url) |old| gpa.free(old);
+                    if (info.checksums_browser_url) |old| gpa.free(old);
+                    info.checksums_api_url = new_api;
+                    info.checksums_browser_url = new_dl;
+                }
             }
+        }
+
+        const eff_idx: ?usize = if (asset_prefix.len > 0) blk: {
+            if (prefix_matches > 1) return error.AmbiguousReleaseAsset;
+            break :blk selected_idx;
+        } else blk: {
+            if (named_matches > 1) return error.AmbiguousReleaseAsset;
+            if (named_matches == 1) break :blk first_named_idx;
+            if (total_tarballs > 1) return error.AmbiguousReleaseAsset;
+            break :blk first_tarball_idx;
+        };
+
+        if (eff_idx) |idx| {
+            const obj = av.array.items[idx].object;
+            const asset_name = obj.get("name").?.string;
+            const api_url = if (obj.get("url")) |uv| if (uv == .string and uv.string.len > 0) uv.string else null else null;
+            const dl_url = if (obj.get("browser_download_url")) |bv| if (bv == .string and bv.string.len > 0) bv.string else null else null;
+            info.asset_name = try gpa.dupe(u8, asset_name);
+            if (api_url) |u| info.asset_api_url = try gpa.dupe(u8, u);
+            if (dl_url) |u| info.asset_browser_url = try gpa.dupe(u8, u);
+            if (obj.get("size")) |sv| if (sv == .integer and sv.integer >= 0) {
+                info.asset_size = @intCast(sv.integer);
+            };
         }
 
         if (info.asset_name) |chosen| {
@@ -4667,20 +5101,56 @@ fn parseSha256HexForAsset(raw: []const u8, asset_name: []const u8) ?[64]u8 {
 }
 
 fn createPluginTempDirAlloc(gpa: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map) ![]u8 {
-    const tmp_base = env_map.get("TMPDIR") orelse "/tmp";
+    const tmp_base_raw = blk: {
+        if (env_map.get("TMPDIR")) |t| {
+            if (t.len > 0) break :blk t;
+        }
+        break :blk "/tmp";
+    };
+    const tmp_base_abs: []u8 = blk: {
+        try std.Io.Dir.cwd().createDirPath(io, tmp_base_raw);
+        const rz = if (std.fs.path.isAbsolute(tmp_base_raw))
+            try std.Io.Dir.realPathFileAbsoluteAlloc(io, tmp_base_raw, gpa)
+        else
+            try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_base_raw, gpa);
+        defer gpa.free(rz);
+        break :blk try gpa.dupe(u8, rz);
+    };
+    defer gpa.free(tmp_base_abs);
+
     const now_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(io, .awake).nanoseconds));
     const pid: i32 = std.posix.system.getpid();
-    const dir_path = try gpa.print("{s}/zbit-plugin-tmp-{d}-{d}", .{
-        std.mem.trimEnd(u8, tmp_base, "/"),
-        pid,
-        now_ns,
-    });
-    errdefer gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(io, dir_path);
-    var d = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
-    defer d.close(io);
-    try d.setPermissions(io, .fromMode(0o700));
-    return dir_path;
+    const base_trimmed = std.mem.trimEnd(u8, tmp_base_abs, "/");
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const dir_path = try gpa.print("{s}/zbit-plugin-tmp-{d}-{d}-{d}", .{
+            base_trimmed,
+            pid,
+            now_ns,
+            attempt,
+        });
+        std.Io.Dir.createDirAbsolute(io, dir_path, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                gpa.free(dir_path);
+                continue;
+            },
+            else => {
+                gpa.free(dir_path);
+                return err;
+            },
+        };
+        errdefer {
+            std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+            gpa.free(dir_path);
+        }
+        const st = try std.Io.Dir.cwd().statFile(io, dir_path, .{ .follow_symlinks = false });
+        if (st.kind != .directory) return error.NotDir;
+        var d = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+        return dir_path;
+    }
+    return error.PathAlreadyExists;
 }
 
 fn writePluginEntryJson(out: *std.Io.Writer, p: ext_mod.PluginEntry) !void {
@@ -4717,38 +5187,422 @@ fn printPluginErr(err_out: *std.Io.Writer, json_mode: bool, msg: []const u8) voi
     }
 }
 
+const max_plugin_archive_bytes: u64 = 64 * 1024 * 1024;
+const max_plugin_uncompressed_bytes: u64 = 128 * 1024 * 1024;
+const max_plugin_archive_entries: usize = 2048;
+
+fn isSafeTarEntryPath(name: []const u8) bool {
+    if (name.len == 0 or std.fs.path.isAbsolute(name)) return false;
+    var depth: usize = 0;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) return false;
+        depth += 1;
+        if (depth > 25) return false;
+    }
+    return true;
+}
+
+fn normalizeSafeTarRelPathBuf(name: []const u8, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (!isSafeTarEntryPath(name)) return null;
+    var written: usize = 0;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (written > 0) {
+            if (written >= out_buf.len) return null;
+            out_buf[written] = '/';
+            written += 1;
+        }
+        if (written + seg.len > out_buf.len) return null;
+        @memcpy(out_buf[written .. written + seg.len], seg);
+        written += seg.len;
+    }
+    return out_buf[0..written];
+}
+
+fn ensureSafeExtractSubdir0700(io: std.Io, root_dir: std.Io.Dir, rel_dir: []const u8) !void {
+    if (rel_dir.len == 0) return;
+    var idx: usize = 0;
+    while (idx <= rel_dir.len) : (idx += 1) {
+        if (idx < rel_dir.len and rel_dir[idx] != '/') continue;
+        if (idx == 0) continue;
+        const sub = rel_dir[0..idx];
+        root_dir.createDir(io, sub, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                const st = try root_dir.statFile(io, sub, .{ .follow_symlinks = false });
+                if (st.kind != .directory) return error.NotDir;
+            },
+            else => return err,
+        };
+        var sub_d = try root_dir.openDir(io, sub, .{ .iterate = true });
+        defer sub_d.close(io);
+        try sub_d.setPermissions(io, .fromMode(0o700));
+    }
+}
+
+fn processPluginTarGzWithLimit(
+    io: std.Io,
+    archive_path: []const u8,
+    extract_out_dir_opt: ?std.Io.Dir,
+    max_uncompressed_bytes: u64,
+    json_mode: bool,
+    err_out: *std.Io.Writer,
+) !bool {
+    const f = std.Io.Dir.cwd().openFile(io, archive_path, .{}) catch {
+        printPluginErr(err_out, json_mode, "cannot open plugin archive.");
+        return false;
+    };
+    defer f.close(io);
+
+    const st = try f.stat(io);
+    if (st.kind != .file or st.size > max_plugin_archive_bytes) {
+        printPluginErr(err_out, json_mode, "plugin archive exceeds maximum compressed size limit.");
+        return false;
+    }
+
+    var file_buf: [4096]u8 = undefined;
+    var file_reader = f.reader(io, &file_buf);
+    var decomp_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var decomp = std.compress.flate.Decompress.init(&file_reader.interface, .gzip, &decomp_buf);
+    var hash_buf: [4096]u8 = undefined;
+    var hashed_decomp = decomp.reader.hashed(std.compress.flate.Container.Hasher.init(.gzip), &hash_buf);
+    var limit_buf: [4096]u8 = undefined;
+    var limited_decomp = hashed_decomp.reader.limited(.limited(@intCast(max_uncompressed_bytes +| 1)), &limit_buf);
+
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var norm_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tar_it = std.tar.Iterator.init(&limited_decomp.interface, .{
+        .file_name_buffer = &name_buf,
+        .link_name_buffer = &link_buf,
+    });
+
+    var entries: usize = 0;
+    var total_bytes: u64 = 0;
+    while (tar_it.next() catch {
+        if (limited_decomp.remaining == .nothing) {
+            printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+        } else {
+            printPluginErr(err_out, json_mode, "malformed or corrupted .tar.gz plugin archive.");
+        }
+        return false;
+    }) |entry| {
+        if (limited_decomp.remaining == .nothing) {
+            printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+            return false;
+        }
+        entries += 1;
+        if (entries > max_plugin_archive_entries) {
+            printPluginErr(err_out, json_mode, "plugin archive exceeds maximum entry count limit (2048).");
+            return false;
+        }
+        if (entry.kind == .sym_link) {
+            printPluginErr(err_out, json_mode, "plugin archive contains forbidden symbolic link.");
+            return false;
+        }
+        const norm_rel = normalizeSafeTarRelPathBuf(entry.name, &norm_buf) orelse {
+            printPluginErr(err_out, json_mode, "plugin archive contains unsafe or overly deep entry path.");
+            return false;
+        };
+        if (norm_rel.len == 0 and entry.kind != .directory) {
+            printPluginErr(err_out, json_mode, "plugin archive contains unsafe or overly deep entry path.");
+            return false;
+        }
+        if (entry.size > max_plugin_archive_bytes) {
+            printPluginErr(err_out, json_mode, "plugin archive entry exceeds 64 MiB single-file limit.");
+            return false;
+        }
+        total_bytes +|= entry.size;
+        if (total_bytes > max_uncompressed_bytes) {
+            printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+            return false;
+        }
+
+        if (extract_out_dir_opt) |out_dir| {
+            switch (entry.kind) {
+                .directory => {
+                    if (norm_rel.len > 0) {
+                        ensureSafeExtractSubdir0700(io, out_dir, norm_rel) catch {
+                            printPluginErr(err_out, json_mode, "failed to create extracted plugin directory.");
+                            return false;
+                        };
+                    }
+                },
+                .file => {
+                    if (std.fs.path.dirname(norm_rel)) |parent_rel| {
+                        ensureSafeExtractSubdir0700(io, out_dir, parent_rel) catch {
+                            printPluginErr(err_out, json_mode, "failed to create extracted plugin directory.");
+                            return false;
+                        };
+                    }
+                    if (out_dir.statFile(io, norm_rel, .{ .follow_symlinks = false })) |existing_st| {
+                        if (existing_st.kind != .file) {
+                            printPluginErr(err_out, json_mode, "malformed plugin archive path conflict.");
+                            return false;
+                        }
+                    } else |stat_err| switch (stat_err) {
+                        error.FileNotFound => {},
+                        else => {
+                            printPluginErr(err_out, json_mode, "failed to verify extracted plugin file path.");
+                            return false;
+                        },
+                    }
+                    const fmode: std.Io.File.Permissions = .fromMode(if ((entry.mode & 0o111) != 0) 0o700 else 0o600);
+                    const out_f = out_dir.createFile(io, norm_rel, .{ .truncate = true, .permissions = fmode }) catch {
+                        printPluginErr(err_out, json_mode, "failed to create extracted plugin file.");
+                        return false;
+                    };
+                    defer out_f.close(io);
+                    out_f.setPermissions(io, fmode) catch {
+                        printPluginErr(err_out, json_mode, "failed to set permissions on extracted plugin file.");
+                        return false;
+                    };
+                    var fw_buf: [4096]u8 = undefined;
+                    var fw = out_f.writer(io, &fw_buf);
+                    tar_it.streamRemaining(entry, &fw.interface) catch {
+                        if (limited_decomp.remaining == .nothing) {
+                            printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+                        } else {
+                            printPluginErr(err_out, json_mode, "malformed or corrupted .tar.gz plugin archive.");
+                        }
+                        return false;
+                    };
+                    fw.interface.flush() catch {
+                        printPluginErr(err_out, json_mode, "failed to flush extracted plugin file.");
+                        return false;
+                    };
+                },
+                .sym_link => unreachable,
+            }
+        }
+    }
+    if (limited_decomp.remaining == .nothing) {
+        printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+        return false;
+    }
+
+    // Consume trailing tar EOF zero-padding blocks inside the same 128 MiB budget and confirm
+    // no non-zero data or concatenated gzip members follow the single gzip stream.
+    var drain_buf: [4096]u8 = undefined;
+    while (true) {
+        const dn = limited_decomp.interface.readSliceShort(&drain_buf) catch {
+            if (limited_decomp.remaining == .nothing) {
+                printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+            } else {
+                printPluginErr(err_out, json_mode, "malformed or corrupted .tar.gz plugin archive.");
+            }
+            return false;
+        };
+        if (limited_decomp.remaining == .nothing) {
+            printPluginErr(err_out, json_mode, "plugin archive exceeds 128 MiB uncompressed size budget.");
+            return false;
+        }
+        if (dn == 0) break;
+        for (drain_buf[0..dn]) |zb| {
+            if (zb != 0) {
+                printPluginErr(err_out, json_mode, "malformed or multi-stream .tar.gz plugin archive.");
+                return false;
+            }
+        }
+    }
+
+    var trailing_probe: [1]u8 = undefined;
+    const trailing_n = file_reader.interface.readSliceShort(&trailing_probe) catch {
+        printPluginErr(err_out, json_mode, "malformed or corrupted .tar.gz plugin archive.");
+        return false;
+    };
+    if (decomp.state != .end or trailing_n != 0) {
+        printPluginErr(err_out, json_mode, "malformed or multi-stream .tar.gz plugin archive.");
+        return false;
+    }
+
+    const expected_crc = decomp.container_metadata.gzip.crc;
+    const expected_count = decomp.container_metadata.gzip.count;
+    const actual_crc = hashed_decomp.hasher.gzip.crc.final();
+    const actual_count = hashed_decomp.hasher.gzip.count;
+    if (actual_crc != expected_crc or actual_count != expected_count) {
+        printPluginErr(err_out, json_mode, "malformed or corrupted .tar.gz plugin archive (gzip checksum mismatch).");
+        return false;
+    }
+
+    return true;
+}
+
+fn inspectTarArchiveBudget(
+    io: std.Io,
+    archive_path: []const u8,
+    json_mode: bool,
+    err_out: *std.Io.Writer,
+) !bool {
+    return inspectTarArchiveBudgetWithLimit(io, archive_path, max_plugin_uncompressed_bytes, json_mode, err_out);
+}
+
+fn inspectTarArchiveBudgetWithLimit(
+    io: std.Io,
+    archive_path: []const u8,
+    max_uncompressed_bytes: u64,
+    json_mode: bool,
+    err_out: *std.Io.Writer,
+) !bool {
+    return processPluginTarGzWithLimit(io, archive_path, null, max_uncompressed_bytes, json_mode, err_out);
+}
+
 fn extractPluginArchive(
     gpa: std.mem.Allocator,
     io: std.Io,
     env_map: *std.process.Environ.Map,
     archive_path: []const u8,
     extract_dir: []const u8,
+    json_mode: bool,
     err_out: *std.Io.Writer,
 ) !bool {
-    try std.Io.Dir.cwd().createDirPath(io, extract_dir);
+    _ = gpa;
+    _ = env_map;
+    if (!try inspectTarArchiveBudget(io, archive_path, json_mode, err_out)) {
+        return false;
+    }
+
+    std.Io.Dir.createDirAbsolute(io, extract_dir, .fromMode(0o700)) catch {
+        printPluginErr(err_out, json_mode, "failed to create plugin extraction directory.");
+        return false;
+    };
+    var ok = false;
+    defer if (!ok) {
+        std.Io.Dir.cwd().deleteTree(io, extract_dir) catch {};
+    };
+
     var d = try std.Io.Dir.openDirAbsolute(io, extract_dir, .{ .iterate = true });
     defer d.close(io);
     try d.setPermissions(io, .fromMode(0o700));
 
-    const res = try std.process.run(gpa, io, .{
-        .argv = &.{ "tar", "-xzf", archive_path, "-C", extract_dir },
-        .environ_map = env_map,
-        .stdout_limit = .limited(32 * 1024),
-        .stderr_limit = .limited(32 * 1024),
-    });
-    defer gpa.free(res.stdout);
-    defer gpa.free(res.stderr);
+    ok = try processPluginTarGzWithLimit(io, archive_path, d, max_plugin_uncompressed_bytes, json_mode, err_out);
+    return ok;
+}
 
-    switch (res.term) {
-        .exited => |c| if (c == 0) return true else {
-            err_out.print("zbit plugin: tar failed (exit {d}): {s}\n", .{ c, std.mem.trim(u8, res.stderr, " \t\r\n") }) catch {};
-            return false;
-        },
-        else => {
-            err_out.writeAll("zbit plugin: tar terminated abnormally while extracting bundle.\n") catch {};
-            return false;
-        },
+fn encodeUrlPathSegmentAlloc(gpa: std.mem.Allocator, segment: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    errdefer w.deinit();
+    const hex = "0123456789ABCDEF";
+    for (segment) |b| {
+        const unreserved = std.ascii.isAlphanumeric(b) or b == '-' or b == '.' or b == '_' or b == '~';
+        if (unreserved) {
+            try w.writer.writeByte(b);
+        } else {
+            try w.writer.writeByte('%');
+            try w.writer.writeByte(hex[b >> 4]);
+            try w.writer.writeByte(hex[b & 0x0F]);
+        }
     }
+    return w.toOwnedSlice();
+}
+
+fn verifyDownloadedPluginChecksumSidecar(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    orig_path: []const u8,
+    verify_target_path: []const u8,
+    json_mode: bool,
+    err_out: *std.Io.Writer,
+) !enum { absent, verified, failed } {
+    const sidecar_path = try gpa.print("{s}.sha256", .{orig_path});
+    defer gpa.free(sidecar_path);
+    const raw_sha = std.Io.Dir.cwd().readFileAlloc(io, sidecar_path, gpa, .limited(8192)) catch |err| switch (err) {
+        error.FileNotFound => return .absent,
+        else => {
+            const msg = try gpa.print("failed to read local SHA-256 checksum file '{s}' ({s}).", .{ sidecar_path, @errorName(err) });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return .failed;
+        },
+    };
+    defer gpa.free(raw_sha);
+    const expected_sha = parseSha256HexForAsset(raw_sha, std.fs.path.basename(orig_path)) orelse {
+        printPluginErr(err_out, json_mode, "malformed .sha256 checksum file alongside bundle.");
+        return .failed;
+    };
+    const actual_sha = try computeFileSha256Hex(io, verify_target_path);
+    if (!std.mem.eql(u8, &expected_sha, &actual_sha)) {
+        printPluginErr(err_out, json_mode, "SHA-256 checksum mismatch for local plugin bundle.");
+        return .failed;
+    }
+    return .verified;
+}
+
+fn copyBoundedLocalArchiveAlloc(
+    io: std.Io,
+    src_path: []const u8,
+    dst_path: []const u8,
+    max_bytes: u64,
+) !void {
+    const in_f = try std.Io.Dir.cwd().openFile(io, src_path, .{});
+    defer in_f.close(io);
+    const in_st = try in_f.stat(io);
+    if (in_st.kind != .file or in_st.size > max_bytes) return error.ArchiveTooLarge;
+
+    const out_f = try std.Io.Dir.cwd().createFile(io, dst_path, .{
+        .read = false,
+        .truncate = true,
+        .exclusive = true,
+        .permissions = .fromMode(0o600),
+    });
+    defer out_f.close(io);
+
+    var buf: [16 * 1024]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        var iov = [_][]u8{&buf};
+        const n = in_f.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        total += n;
+        if (total > max_bytes) return error.ArchiveTooLarge;
+        try out_f.writeStreamingAll(io, buf[0..n]);
+    }
+}
+
+fn matchesRequestedPluginReleaseTag(requested_version: []const u8, returned_tag: []const u8, used_v_fallback: bool) bool {
+    if (requested_version.len == 0) return true;
+    if (std.mem.eql(u8, returned_tag, requested_version)) return true;
+    if (used_v_fallback and
+        requested_version[0] != 'v' and requested_version[0] != 'V' and std.ascii.isDigit(requested_version[0]) and
+        returned_tag.len == requested_version.len + 1 and returned_tag[0] == 'v' and
+        std.mem.eql(u8, returned_tag[1..], requested_version))
+    {
+        return true;
+    }
+    return false;
+}
+
+fn prepareIsolatedUvSyncEnv(
+    gpa: std.mem.Allocator,
+    src_env: *const std.process.Environ.Map,
+    install_dir: []const u8,
+) !std.process.Environ.Map {
+    var isolated: std.process.Environ.Map = .init(gpa);
+    errdefer isolated.deinit();
+
+    for (src_env.keys(), src_env.values()) |k, v| {
+        if (std.mem.eql(u8, k, "UV_PROJECT_ENVIRONMENT") or
+            std.mem.eql(u8, k, "UV_ENVIRONMENT") or
+            std.mem.eql(u8, k, "UV_ACTIVE") or
+            std.mem.eql(u8, k, "VIRTUAL_ENV") or
+            std.mem.eql(u8, k, "CONDA_PREFIX") or
+            std.mem.eql(u8, k, "PYTHONHOME") or
+            std.mem.eql(u8, k, "PYTHONPATH"))
+        {
+            continue;
+        }
+        try isolated.put(k, v);
+    }
+
+    const venv_dir = try std.fs.path.join(gpa, &.{ install_dir, ".venv" });
+    defer gpa.free(venv_dir);
+    try isolated.put("UV_PROJECT_ENVIRONMENT", venv_dir);
+    return isolated;
 }
 
 fn bootstrapPluginPythonEnv(
@@ -4766,9 +5620,12 @@ fn bootstrapPluginPythonEnv(
     std.Io.Dir.cwd().access(io, pyproj, .{}) catch return false;
     std.Io.Dir.cwd().access(io, uvlock, .{}) catch return false;
 
+    var isolated_env = prepareIsolatedUvSyncEnv(gpa, env_map, install_dir) catch return false;
+    defer isolated_env.deinit();
+
     const res = std.process.run(gpa, io, .{
         .argv = &.{ "uv", "sync", "--locked", "--no-dev", "--project", install_dir, "--quiet" },
-        .environ_map = env_map,
+        .environ_map = &isolated_env,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     }) catch |err| switch (err) {
@@ -4785,7 +5642,12 @@ fn bootstrapPluginPythonEnv(
     defer gpa.free(res.stderr);
 
     switch (res.term) {
-        .exited => |c| if (c == 0) return true else {
+        .exited => |c| if (c == 0) {
+            const venv_dir = std.fs.path.join(gpa, &.{ install_dir, ".venv" }) catch return false;
+            defer gpa.free(venv_dir);
+            std.Io.Dir.cwd().access(io, venv_dir, .{}) catch return false;
+            return true;
+        } else {
             const detail = std.mem.trim(u8, res.stderr, " \t\r\n");
             err_out.print("zbit plugin: warning: `uv sync` exited {d} ({s}); launcher will retry on first run.\n", .{ c, detail }) catch {};
             return false;
@@ -4810,40 +5672,39 @@ fn execPluginAdd(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
-    if (std.mem.eql(u8, target, "zbit-insight")) {
+    const has_explicit_source = (from_path.len > 0 or repo_arg.len > 0);
+    if (!has_explicit_source and std.mem.eql(u8, target, "zbit-insight")) {
         printPluginErr(err_out, json_mode, "unknown plugin 'zbit-insight'. Did you mean 'insights' (or 'zbit-insights')? Try: zbit plugin add insights");
         return serve_mod.ExitCode.cli_error;
     }
 
-    const official_opt = ext_mod.resolveOfficialPlugin(target);
-    if (from_path.len == 0 and repo_arg.len == 0 and official_opt == null) {
+    const official_opt = if (!has_explicit_source) ext_mod.resolveOfficialPlugin(target) else null;
+    if (!has_explicit_source and official_opt == null) {
         const msg = try gpa.print("unknown official plugin '{s}'. Official plugins: insights. Or pass --from <tar.gz|dir> / --repo <OWNER/REPO>.", .{target});
         defer gpa.free(msg);
         printPluginErr(err_out, json_mode, msg);
         return serve_mod.ExitCode.cli_error;
     }
 
-    const expected_name_opt: ?[]const u8 = if (official_opt) |sp|
-        sp.name
-    else if (ext_mod.isValidPluginName(target))
-        target
-    else
-        null;
+    const expected_name = if (official_opt) |sp| sp.name else target;
+    if (!ext_mod.isValidPluginName(expected_name)) {
+        printPluginErr(err_out, json_mode, "invalid plugin name; must match [a-z0-9_-] (1..64 chars).");
+        return serve_mod.ExitCode.cli_error;
+    }
+    const official_provenance = (official_opt != null);
 
     const cfg_dir = try resolveConfigDir(gpa, env_map);
     defer gpa.free(cfg_dir);
 
-    if (!force) {
-        if (expected_name_opt) |ename| {
-            const existing_dir = try std.fs.path.join(gpa, &.{ cfg_dir, "plugins", ename });
-            defer gpa.free(existing_dir);
-            if (std.Io.Dir.cwd().statFile(io, existing_dir, .{ .follow_symlinks = false })) |_| {
-                const msg = try gpa.print("plugin '{s}' is already installed at '{s}'. Pass --force to replace it.", .{ ename, existing_dir });
-                defer gpa.free(msg);
-                printPluginErr(err_out, json_mode, msg);
-                return serve_mod.ExitCode.runtime_error;
-            } else |_| {}
-        }
+    if (!force and from_path.len == 0) {
+        const existing_manifest = try std.fs.path.join(gpa, &.{ cfg_dir, "plugins", expected_name, "zbit-plugin.json" });
+        defer gpa.free(existing_manifest);
+        if (std.Io.Dir.cwd().statFile(io, existing_manifest, .{ .follow_symlinks = false })) |_| {
+            const msg = try gpa.print("plugin '{s}' is already installed. Pass --force to replace it.", .{expected_name});
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        } else |_| {}
     }
 
     const tmp_dir = try createPluginTempDirAlloc(gpa, io, env_map);
@@ -4867,25 +5728,27 @@ fn execPluginAdd(
         if (st.kind == .directory) {
             source_dir_slice = from_path;
         } else if (st.kind == .file) {
-            const sidecar_path = try gpa.print("{s}.sha256", .{from_path});
-            defer gpa.free(sidecar_path);
-            if (std.Io.Dir.cwd().readFileAlloc(io, sidecar_path, gpa, .limited(8192))) |raw_sha| {
-                defer gpa.free(raw_sha);
-                const expected_sha = parseSha256HexForAsset(raw_sha, std.fs.path.basename(from_path)) orelse {
-                    printPluginErr(err_out, json_mode, "malformed .sha256 checksum file alongside bundle.");
-                    return serve_mod.ExitCode.runtime_error;
-                };
-                const actual_sha = try computeFileSha256Hex(io, from_path);
-                if (!std.mem.eql(u8, &expected_sha, &actual_sha)) {
-                    printPluginErr(err_out, json_mode, "SHA-256 checksum mismatch for local plugin bundle.");
-                    return serve_mod.ExitCode.runtime_error;
-                }
-                sha_verified = true;
-            } else |_| {}
+            const staged_archive = try std.fs.path.join(gpa, &.{ tmp_dir, "local-bundle.tar.gz" });
+            defer gpa.free(staged_archive);
+            copyBoundedLocalArchiveAlloc(io, from_path, staged_archive, max_plugin_archive_bytes) catch |err| {
+                const msg = if (err == error.ArchiveTooLarge)
+                    try gpa.print("plugin archive '{s}' exceeds 64 MiB compressed limit.", .{from_path})
+                else
+                    try gpa.print("failed to stage local archive '{s}' ({s}).", .{ from_path, @errorName(err) });
+                defer gpa.free(msg);
+                printPluginErr(err_out, json_mode, msg);
+                return serve_mod.ExitCode.runtime_error;
+            };
+
+            switch (try verifyDownloadedPluginChecksumSidecar(gpa, io, from_path, staged_archive, json_mode, err_out)) {
+                .absent => {},
+                .verified => sha_verified = true,
+                .failed => return serve_mod.ExitCode.runtime_error,
+            }
 
             const extract_dir = try std.fs.path.join(gpa, &.{ tmp_dir, "extract" });
             errdefer gpa.free(extract_dir);
-            if (!try extractPluginArchive(gpa, io, env_map, from_path, extract_dir, err_out)) {
+            if (!try extractPluginArchive(gpa, io, env_map, staged_archive, extract_dir, json_mode, err_out)) {
                 gpa.free(extract_dir);
                 return serve_mod.ExitCode.runtime_error;
             }
@@ -4911,13 +5774,13 @@ fn execPluginAdd(
             curl_cfg_opt = try writeCurlAuthConfig(io, gpa, tmp_dir, tok);
         }
 
-        const api_url = if (version_arg.len > 0) blk: {
-            const has_v = (version_arg[0] == 'v' or version_arg[0] == 'V');
-            break :blk if (has_v)
-                try gpa.print("https://api.github.com/repos/{s}/releases/tags/{s}", .{ repo_slug, version_arg })
-            else
-                try gpa.print("https://api.github.com/repos/{s}/releases/tags/v{s}", .{ repo_slug, version_arg });
-        } else try gpa.print("https://api.github.com/repos/{s}/releases/latest", .{repo_slug});
+        const encoded_ver = if (version_arg.len > 0) try encodeUrlPathSegmentAlloc(gpa, version_arg) else try gpa.dupe(u8, "");
+        defer gpa.free(encoded_ver);
+
+        const api_url = if (version_arg.len > 0)
+            try gpa.print("https://api.github.com/repos/{s}/releases/tags/{s}", .{ repo_slug, encoded_ver })
+        else
+            try gpa.print("https://api.github.com/repos/{s}/releases/latest", .{repo_slug});
         defer gpa.free(api_url);
 
         var meta_res = curlFetchWithStatus(gpa, io, env_map, api_url, "application/vnd.github+json", curl_cfg_opt, "30") catch |err| {
@@ -4926,6 +5789,21 @@ fn execPluginAdd(
             printPluginErr(err_out, json_mode, msg);
             return serve_mod.ExitCode.runtime_error;
         };
+        var used_v_fallback = false;
+        if (version_arg.len > 0 and meta_res.exit_code == 0 and (meta_res.http_code orelse 0) == 404 and
+            version_arg[0] != 'v' and version_arg[0] != 'V' and std.ascii.isDigit(version_arg[0]))
+        {
+            meta_res.deinit(gpa);
+            used_v_fallback = true;
+            const fallback_url = try gpa.print("https://api.github.com/repos/{s}/releases/tags/v{s}", .{ repo_slug, encoded_ver });
+            defer gpa.free(fallback_url);
+            meta_res = curlFetchWithStatus(gpa, io, env_map, fallback_url, "application/vnd.github+json", curl_cfg_opt, "30") catch |err| {
+                const msg = try gpa.print("failed to reach GitHub API ({s}).", .{@errorName(err)});
+                defer gpa.free(msg);
+                printPluginErr(err_out, json_mode, msg);
+                return serve_mod.ExitCode.runtime_error;
+            };
+        }
         defer meta_res.deinit(gpa);
 
         const http_code = meta_res.http_code orelse 0;
@@ -4939,11 +5817,22 @@ fn execPluginAdd(
             return serve_mod.ExitCode.runtime_error;
         }
 
-        var rinfo = parsePluginReleaseMetadataJson(gpa, meta_res.stdout_body, asset_prefix) catch {
-            printPluginErr(err_out, json_mode, "invalid release metadata JSON from GitHub API.");
+        var rinfo = parsePluginReleaseMetadataJson(gpa, meta_res.stdout_body, asset_prefix, expected_name) catch |err| {
+            const msg = switch (err) {
+                error.AmbiguousReleaseAsset => "release contains multiple matching or ambiguous .tar.gz assets; pass --from with the exact bundle.",
+                else => "invalid release metadata JSON from GitHub API.",
+            };
+            printPluginErr(err_out, json_mode, msg);
             return serve_mod.ExitCode.runtime_error;
         };
         defer rinfo.deinit(gpa);
+
+        if (!matchesRequestedPluginReleaseTag(version_arg, rinfo.tag_name, used_v_fallback)) {
+            const msg = try gpa.print("release tag '{s}' returned by GitHub does not match requested --version '{s}'.", .{ rinfo.tag_name, version_arg });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        }
 
         const asset_name = rinfo.asset_name orelse {
             const msg = try gpa.print("release {s} in '{s}' has no matching .tar.gz plugin bundle.", .{ rinfo.tag_name, repo_slug });
@@ -4957,9 +5846,16 @@ fn execPluginAdd(
         };
         const asset_accept: []const u8 = if (rinfo.asset_api_url != null) "application/octet-stream" else "*/*";
 
+        if (rinfo.asset_size > max_plugin_archive_bytes) {
+            const msg = try gpa.print("plugin archive '{s}' ({d} bytes) exceeds 64 MiB compressed limit.", .{ asset_name, rinfo.asset_size });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        }
+
         const archive_path = try std.fs.path.join(gpa, &.{ tmp_dir, asset_name });
         defer gpa.free(archive_path);
-        var dl_res = try curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path, !json_mode);
+        var dl_res = try curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path, !json_mode, max_plugin_archive_bytes);
         defer dl_res.deinit(gpa);
         if (!dl_res.ok) {
             const msg = try gpa.print("failed to download '{s}' (curl exit {d}).", .{ asset_name, dl_res.exit_code });
@@ -4991,7 +5887,7 @@ fn execPluginAdd(
 
         const extract_dir = try std.fs.path.join(gpa, &.{ tmp_dir, "extract" });
         errdefer gpa.free(extract_dir);
-        if (!try extractPluginArchive(gpa, io, env_map, archive_path, extract_dir, err_out)) {
+        if (!try extractPluginArchive(gpa, io, env_map, archive_path, extract_dir, json_mode, err_out)) {
             gpa.free(extract_dir);
             return serve_mod.ExitCode.runtime_error;
         }
@@ -4999,15 +5895,42 @@ fn execPluginAdd(
         source_dir_slice = extract_dir;
     }
 
-    var install_res = ext_mod.installPluginFromExtractedDir(gpa, io, cfg_dir, expected_name_opt, source_dir_slice) catch |err| {
-        const msg = try gpa.print("failed to install plugin ({s}).", .{@errorName(err)});
+    const BootstrapCtx = struct {
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        env_map: *std.process.Environ.Map,
+        err_out: *std.Io.Writer,
+    };
+    var boot_ctx: BootstrapCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .env_map = env_map,
+        .err_out = err_out,
+    };
+    const boot_cb = struct {
+        fn run(raw_ctx: *anyopaque, install_dir: []const u8) bool {
+            const c: *BootstrapCtx = @ptrCast(@alignCast(raw_ctx));
+            return bootstrapPluginPythonEnv(c.gpa, c.io, c.env_map, install_dir, c.err_out);
+        }
+    }.run;
+
+    var install_res = ext_mod.installPluginFromExtractedDir(gpa, io, cfg_dir, expected_name, source_dir_slice, .{
+        .allow_replace = force,
+        .official_provenance = official_provenance,
+        .post_install_hook = boot_cb,
+        .post_install_ctx = @ptrCast(&boot_ctx),
+    }) catch |err| {
+        const msg = switch (err) {
+            error.OverlappingPluginSourceDir => try gpa.dupe(u8, "plugin source directory overlaps with ZBIT_CONFIG_DIR/plugins; move bundle outside config directory."),
+            else => try gpa.print("failed to install plugin ({s}).", .{@errorName(err)}),
+        };
         defer gpa.free(msg);
         printPluginErr(err_out, json_mode, msg);
         return serve_mod.ExitCode.runtime_error;
     };
     defer install_res.deinit(gpa);
 
-    const uv_synced = bootstrapPluginPythonEnv(gpa, io, env_map, install_res.install_dir, err_out);
+    const uv_synced = install_res.post_install_ok;
 
     if (json_mode) {
         try out.writeAll("{\"ok\":true,\"name\":");
@@ -5052,13 +5975,56 @@ fn execPluginCmd(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
+    return execPluginCmdInner(
+        gpa,
+        io,
+        env_map,
+        action,
+        target,
+        from_path,
+        repo_arg,
+        version_arg,
+        force,
+        cwd,
+        json_mode,
+        run_args,
+        out,
+        err_out,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            var msg_buf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "plugin command failed ({s}).", .{@errorName(err)}) catch "plugin command failed.";
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        },
+    };
+}
+
+fn execPluginCmdInner(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    action: PluginAction,
+    target: []const u8,
+    from_path: []const u8,
+    repo_arg: []const u8,
+    version_arg: []const u8,
+    force: bool,
+    cwd: []const u8,
+    json_mode: bool,
+    run_args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
     switch (action) {
         .add => return execPluginAdd(gpa, io, env_map, target, from_path, repo_arg, version_arg, force, json_mode, out, err_out),
         .enable, .disable => {
             const cfg_dir = try resolveConfigDir(gpa, env_map);
             defer gpa.free(cfg_dir);
+            const eff_name = ext_mod.resolveTargetPluginName(gpa, io, cfg_dir, target);
             const want_enabled = (action == .enable);
-            ext_mod.setPluginEnabled(gpa, io, cfg_dir, target, want_enabled) catch |err| switch (err) {
+            ext_mod.setPluginEnabledExact(gpa, io, cfg_dir, eff_name, want_enabled) catch |err| switch (err) {
                 error.PluginNotFound => {
                     const msg = try gpa.print("plugin '{s}' is not installed.", .{target});
                     defer gpa.free(msg);
@@ -5072,7 +6038,6 @@ fn execPluginCmd(
                     return serve_mod.ExitCode.runtime_error;
                 },
             };
-            const eff_name = if (ext_mod.resolveOfficialPlugin(target)) |sp| sp.name else target;
             if (json_mode) {
                 try out.writeAll("{\"ok\":true,\"name\":");
                 try std.json.Stringify.encodeJsonString(eff_name, .{}, out);
@@ -5086,13 +6051,13 @@ fn execPluginCmd(
         .remove => {
             const cfg_dir = try resolveConfigDir(gpa, env_map);
             defer gpa.free(cfg_dir);
-            const removed = ext_mod.removeInstalledPlugin(gpa, io, cfg_dir, target) catch |err| {
+            const eff_name = ext_mod.resolveRemovableTargetPluginName(gpa, io, cfg_dir, target);
+            const removed = ext_mod.removeInstalledPluginExact(gpa, io, cfg_dir, eff_name) catch |err| {
                 const msg = try gpa.print("failed to remove plugin '{s}' ({s}).", .{ target, @errorName(err) });
                 defer gpa.free(msg);
                 printPluginErr(err_out, json_mode, msg);
                 return serve_mod.ExitCode.runtime_error;
             };
-            const eff_name = if (ext_mod.resolveOfficialPlugin(target)) |sp| sp.name else target;
             if (!removed) {
                 const msg = try gpa.print("plugin '{s}' is not installed.", .{eff_name});
                 defer gpa.free(msg);
@@ -5108,14 +6073,19 @@ fn execPluginCmd(
             }
             return serve_mod.ExitCode.ok;
         },
-        .list, .inspect, .run => {
+        .list, .inspect => {
             const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
             defer gpa.free(canon_cwd);
-            var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+            var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{ .read_only_discovery = true, .discovery_lock_timeout_ms = 1_000 });
             defer ext.deinit();
 
             switch (action) {
                 .list => {
+                    if (ext.plugin_discovery_error) |derr| {
+                        printPluginErr(err_out, json_mode, derr);
+                        return serve_mod.ExitCode.runtime_error;
+                    }
+                    ext.refreshPluginMcpCounts(io);
                     if (json_mode) {
                         try out.writeAll("{\"plugins\":[");
                         var first = true;
@@ -5168,13 +6138,32 @@ fn execPluginCmd(
                     return serve_mod.ExitCode.ok;
                 },
                 .inspect => {
-                    const pl = ext.findPlugin(target) orelse {
-                        if (ext_mod.resolveOfficialPlugin(target)) |spec| {
+                    if (ext.plugin_discovery_error) |derr| {
+                        printPluginErr(err_out, json_mode, derr);
+                        return serve_mod.ExitCode.runtime_error;
+                    }
+                    ext.refreshPluginMcpCounts(io);
+                    const cfg_dir = try resolveConfigDir(gpa, env_map);
+                    defer gpa.free(cfg_dir);
+                    const eff_name = ext_mod.resolveTargetPluginName(gpa, io, cfg_dir, target);
+                    var found_pl: ?*const ext_mod.PluginEntry = null;
+                    for (ext.plugins.items) |*cand| {
+                        if (std.mem.eql(u8, cand.name, eff_name)) {
+                            found_pl = cand;
+                            break;
+                        }
+                    }
+                    const pl = found_pl orelse {
+                        if (ext_mod.hasPendingPluginRecovery(gpa, io, cfg_dir, eff_name)) {
+                            const msg = try gpa.print("plugin '{s}' has an interrupted update pending recovery; run 'zbit plugin run {s}' or 'zbit plugin enable {s}' to recover it.", .{ eff_name, eff_name, eff_name });
+                            defer gpa.free(msg);
+                            printPluginErr(err_out, json_mode, msg);
+                        } else if (ext_mod.resolveOfficialPlugin(eff_name)) |spec| {
                             const msg = try gpa.print("official plugin '{s}' is not installed. Install with: zbit plugin add {s}", .{ spec.name, spec.name });
                             defer gpa.free(msg);
                             printPluginErr(err_out, json_mode, msg);
                         } else {
-                            const msg = try gpa.print("plugin '{s}' is not installed.", .{target});
+                            const msg = try gpa.print("plugin '{s}' is not installed.", .{eff_name});
                             defer gpa.free(msg);
                             printPluginErr(err_out, json_mode, msg);
                         }
@@ -5201,76 +6190,52 @@ fn execPluginCmd(
                     }
                     return serve_mod.ExitCode.ok;
                 },
-                .run => {
-                    const pl = ext.findPlugin(target) orelse {
-                        const msg = try gpa.print("plugin '{s}' is not installed.", .{target});
-                        defer gpa.free(msg);
-                        printPluginErr(err_out, false, msg);
-                        return serve_mod.ExitCode.runtime_error;
-                    };
-                    if (!pl.enabled) {
-                        const msg = try gpa.print("plugin '{s}' is disabled. Enable it with: zbit plugin enable {s}", .{ pl.name, pl.name });
-                        defer gpa.free(msg);
-                        printPluginErr(err_out, false, msg);
-                        return serve_mod.ExitCode.runtime_error;
-                    }
-                    if (pl.entrypoint.len == 0) {
-                        const msg = try gpa.print("plugin '{s}' does not declare an 'entrypoint' in zbit-plugin.json.", .{pl.name});
-                        defer gpa.free(msg);
-                        printPluginErr(err_out, false, msg);
-                        return serve_mod.ExitCode.runtime_error;
-                    }
-                    const ep_abs = if (std.fs.path.isAbsolute(pl.entrypoint))
-                        try gpa.dupe(u8, pl.entrypoint)
-                    else blk: {
-                        var has_dotdot = false;
-                        var it = std.mem.splitScalar(u8, pl.entrypoint, '/');
-                        while (it.next()) |seg| {
-                            if (std.mem.eql(u8, seg, "..")) {
-                                has_dotdot = true;
-                                break;
-                            }
-                        }
-                        if (has_dotdot) {
-                            const msg = try gpa.print("plugin '{s}' has unsafe relative entrypoint '{s}'.", .{ pl.name, pl.entrypoint });
-                            defer gpa.free(msg);
-                            printPluginErr(err_out, false, msg);
-                            return serve_mod.ExitCode.runtime_error;
-                        }
-                        const rel = if (std.mem.startsWith(u8, pl.entrypoint, "./"))
-                            pl.entrypoint[2..]
-                        else
-                            pl.entrypoint;
-                        break :blk try std.fs.path.join(gpa, &.{ pl.dir_path, rel });
-                    };
-                    defer gpa.free(ep_abs);
-
-                    var argv: std.ArrayList([]const u8) = .empty;
-                    defer argv.deinit(gpa);
-                    try argv.append(gpa, ep_abs);
-                    try argv.appendSlice(gpa, run_args);
-
-                    var child = std.process.spawn(io, .{
-                        .argv = argv.items,
-                        .cwd = .{ .path = canon_cwd },
-                        .environ_map = env_map,
-                        .stdin = .inherit,
-                        .stdout = .inherit,
-                        .stderr = .inherit,
-                    }) catch |err| {
-                        const msg = try gpa.print("failed to launch '{s}' ({s}).", .{ ep_abs, @errorName(err) });
-                        defer gpa.free(msg);
-                        printPluginErr(err_out, false, msg);
-                        return serve_mod.ExitCode.runtime_error;
-                    };
-                    const term = try child.wait(io);
-                    return switch (term) {
-                        .exited => |c| c,
-                        else => serve_mod.ExitCode.runtime_error,
-                    };
-                },
                 else => unreachable,
             }
+        },
+        .run => {
+            const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+            defer gpa.free(canon_cwd);
+            const cfg_dir = try resolveConfigDir(gpa, env_map);
+            defer gpa.free(cfg_dir);
+            var prep = ext_mod.preparePluginRunAlloc(gpa, io, cfg_dir, target) catch |err| {
+                const msg = switch (err) {
+                    error.PluginNotFound => try gpa.print("plugin '{s}' is not installed.", .{target}),
+                    error.PluginDisabled => try gpa.print("plugin '{s}' is disabled. Enable it with: zbit plugin enable {s}", .{ target, target }),
+                    error.InvalidPluginEntrypoint => try gpa.print("plugin '{s}' does not declare a valid executable 'entrypoint' in zbit-plugin.json.", .{target}),
+                    else => try gpa.print("plugin '{s}' cannot run safely ({s}).", .{ target, @errorName(err) }),
+                };
+                defer gpa.free(msg);
+                printPluginErr(err_out, false, msg);
+                return serve_mod.ExitCode.runtime_error;
+            };
+            defer prep.deinit(gpa);
+
+            var argv: std.ArrayList([]const u8) = .empty;
+            defer argv.deinit(gpa);
+            try argv.append(gpa, prep.entrypoint);
+            try argv.appendSlice(gpa, run_args);
+
+            var child = std.process.spawn(io, .{
+                .argv = argv.items,
+                .cwd = .{ .path = canon_cwd },
+                .environ_map = env_map,
+                .stdin = .inherit,
+                .stdout = .inherit,
+                .stderr = .inherit,
+            }) catch |err| {
+                prep.releaseLock();
+                const msg = try gpa.print("failed to launch '{s}' ({s}).", .{ prep.entrypoint, @errorName(err) });
+                defer gpa.free(msg);
+                printPluginErr(err_out, false, msg);
+                return serve_mod.ExitCode.runtime_error;
+            };
+            prep.releaseLock();
+            const term = try child.wait(io);
+            return switch (term) {
+                .exited => |c| c,
+                else => serve_mod.ExitCode.runtime_error,
+            };
         },
     }
 }
@@ -5895,7 +6860,7 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
         \\  ]
         \\}
     ;
-    var rinfo = try parsePluginReleaseMetadataJson(gpa, rel_json, "zbit-plugin-insights-");
+    var rinfo = try parsePluginReleaseMetadataJson(gpa, rel_json, "zbit-plugin-insights-", "insights");
     defer rinfo.deinit(gpa);
     try std.testing.expectEqualStrings("v0.1.0", rinfo.tag_name);
     try std.testing.expectEqualStrings("zbit-plugin-insights-v0.1.0.tar.gz", rinfo.asset_name.?);
@@ -5908,6 +6873,11 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
         try tmp.dir.createDirPath(std.testing.io, "cfg");
         const cfg_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "cfg", gpa);
         defer gpa.free(cfg_abs);
+        {
+            var cfg_d = try std.Io.Dir.openDirAbsolute(std.testing.io, cfg_abs, .{ .iterate = true });
+            defer cfg_d.close(std.testing.io);
+            try cfg_d.setPermissions(std.testing.io, .fromMode(0o700));
+        }
         try tmp.dir.createDirPath(std.testing.io, "bundle/bin");
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundle/bin/cli", .data = "#!/bin/sh\npwd > ran_cwd.txt\n" });
         try tmp.dir.writeFile(std.testing.io, .{
@@ -5948,5 +6918,554 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
         const ran_cwd_raw = try tmp.dir.readFileAlloc(std.testing.io, "ws_run/ran_cwd.txt", gpa, .limited(4096));
         defer gpa.free(ran_cwd_raw);
         try std.testing.expectEqualStrings(ws_abs, std.mem.trim(u8, ran_cwd_raw, " \t\r\n"));
+
+        // help plugin topic parses cleanly
+        const p_help = try parseCliArgs(&.{ "zbit", "help", "plugin" });
+        try std.testing.expect(p_help == .help and p_help.help == .plugin);
+
+        // invalid plugin target name rejected with cli_error without disturbing existing install
+        const code_bad_name = try execPluginAdd(gpa, std.testing.io, &env_map, "Insights", bundle_abs, "", "", false, true, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(serve_mod.ExitCode.cli_error, code_bad_name);
+
+        // createPluginTempDirAlloc handles relative TMPDIR cleanly and returns absolute path
+        try tmp.dir.createDirPath(std.testing.io, "rel_tmp_dir");
+        const rel_tmp_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "rel_tmp_dir", gpa);
+        defer gpa.free(rel_tmp_abs);
+        const orig_cwd = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", gpa);
+        defer gpa.free(orig_cwd);
+        const rel_sub = try std.fs.path.relative(gpa, orig_cwd, &env_map, orig_cwd, rel_tmp_abs);
+        defer gpa.free(rel_sub);
+        try env_map.put("TMPDIR", rel_sub);
+        const created_tmp = try createPluginTempDirAlloc(gpa, std.testing.io, &env_map);
+        defer {
+            std.Io.Dir.cwd().deleteTree(std.testing.io, created_tmp) catch {};
+            gpa.free(created_tmp);
+        }
+        try std.testing.expect(std.fs.path.isAbsolute(created_tmp));
+
+        // extractPluginArchive emits valid JSON error in json_mode on invalid archive
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "corrupt.tar.gz", .data = "not a tar archive\n" });
+        const corrupt_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "corrupt.tar.gz", gpa);
+        defer gpa.free(corrupt_abs);
+        const extract_dst = try std.fs.path.join(gpa, &.{ created_tmp, "extract" });
+        defer gpa.free(extract_dst);
+        var tar_err_w: std.Io.Writer.Allocating = .init(gpa);
+        defer tar_err_w.deinit();
+        const extracted_ok = try extractPluginArchive(gpa, std.testing.io, &env_map, corrupt_abs, extract_dst, true, &tar_err_w.writer);
+        try std.testing.expect(!extracted_ok);
+        const err_line = std.mem.trim(u8, tar_err_w.written(), " \t\r\n");
+        try std.testing.expect(std.mem.indexOfScalar(u8, err_line, '\n') == null);
+        const parsed_err = try std.json.parseFromSlice(std.json.Value, gpa, err_line, .{});
+        defer parsed_err.deinit();
+        try std.testing.expect(parsed_err.value == .object);
+        try std.testing.expect(parsed_err.value.object.get("ok").?.bool == false);
+
+        // extractPluginArchive emits JSON error even when `tar` cannot be spawned (missing PATH)
+        var empty_path_env: std.process.Environ.Map = .init(gpa);
+        defer empty_path_env.deinit();
+        try empty_path_env.put("PATH", "");
+        var spawn_err_w: std.Io.Writer.Allocating = .init(gpa);
+        defer spawn_err_w.deinit();
+        const spawn_ok = try extractPluginArchive(gpa, std.testing.io, &empty_path_env, corrupt_abs, extract_dst, true, &spawn_err_w.writer);
+        try std.testing.expect(!spawn_ok);
+        const spawn_err_line = std.mem.trim(u8, spawn_err_w.written(), " \t\r\n");
+        const parsed_spawn_err = try std.json.parseFromSlice(std.json.Value, gpa, spawn_err_line, .{});
+        defer parsed_spawn_err.deinit();
+        try std.testing.expect(parsed_spawn_err.value.object.get("ok").?.bool == false);
+
+        // encodeUrlPathSegmentAlloc and release tag verification
+        const enc_tag = try encodeUrlPathSegmentAlloc(gpa, "v0.1.0#frag/1");
+        defer gpa.free(enc_tag);
+        try std.testing.expectEqualStrings("v0.1.0%23frag%2F1", enc_tag);
+        try std.testing.expect(!matchesRequestedPluginReleaseTag("v0.1.0#frag", "v0.1.0", false));
+        try std.testing.expect(matchesRequestedPluginReleaseTag("0.1.0", "v0.1.0", true));
+        try std.testing.expect(!matchesRequestedPluginReleaseTag("0.1.0", "v0.2.0", true));
+
+        // Oversized local .sha256 sidecar aborts execPluginAdd instead of silently skipping verification
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sidecar.tar.gz", .data = "dummy\n" });
+        const big_sha = try gpa.alloc(u8, 9000);
+        defer gpa.free(big_sha);
+        @memset(big_sha, 'a');
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sidecar.tar.gz.sha256", .data = big_sha });
+        const sidecar_tar_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "sidecar.tar.gz", gpa);
+        defer gpa.free(sidecar_tar_abs);
+        const code_bad_sha = try execPluginAdd(gpa, std.testing.io, &env_map, "sideplug", sidecar_tar_abs, "", "", false, true, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, code_bad_sha);
+
+        // resolveTrustedPluginEntrypointForRunAlloc rejects escaped symlink entrypoint before spawn
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside_bin", .data = "#!/bin/sh\nexit 0\n" });
+        const out_bin_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "outside_bin", gpa);
+        defer gpa.free(out_bin_abs);
+        {
+            const out_f = try std.Io.Dir.openFileAbsolute(std.testing.io, out_bin_abs, .{});
+            defer out_f.close(std.testing.io);
+            try out_f.setPermissions(std.testing.io, .fromMode(0o755));
+        }
+        const plug_bin_dir = try std.fs.path.join(gpa, &.{ cfg_abs, "plugins", "myplug", "bin" });
+        defer gpa.free(plug_bin_dir);
+        {
+            var pbd = try std.Io.Dir.openDirAbsolute(std.testing.io, plug_bin_dir, .{});
+            defer pbd.close(std.testing.io);
+            pbd.deleteFile(std.testing.io, "cli") catch {};
+            try pbd.symLink(std.testing.io, out_bin_abs, "cli", .{});
+        }
+        try std.testing.expectError(
+            error.UnsafeSymlinkEscape,
+            ext_mod.resolveTrustedPluginEntrypointForRunAlloc(gpa, std.testing.io, cfg_abs, "myplug", "bin/cli"),
+        );
+
+        // prepareIsolatedUvSyncEnv isolates plugin venv from host UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV / PYTHONPATH
+        var uv_host_env: std.process.Environ.Map = .init(gpa);
+        defer uv_host_env.deinit();
+        try uv_host_env.put("PATH", "/usr/bin:/bin");
+        try uv_host_env.put("UV_PROJECT_ENVIRONMENT", "/tmp/unrelated-user-venv");
+        try uv_host_env.put("VIRTUAL_ENV", "/tmp/unrelated-user-venv");
+        try uv_host_env.put("PYTHONPATH", "/tmp/evil-py");
+        var uv_iso = try prepareIsolatedUvSyncEnv(gpa, &uv_host_env, "/opt/zbit/plugins/insights");
+        defer uv_iso.deinit();
+        try std.testing.expectEqualStrings("/opt/zbit/plugins/insights/.venv", uv_iso.get("UV_PROJECT_ENVIRONMENT").?);
+        try std.testing.expect(uv_iso.get("VIRTUAL_ENV") == null);
+        try std.testing.expect(uv_iso.get("PYTHONPATH") == null);
+        try std.testing.expectEqualStrings("/usr/bin:/bin", uv_iso.get("PATH").?);
+
+        // parsePluginReleaseMetadataJson selects requested plugin asset in multi-bundle releases & rejects ambiguity
+        const multi_rel_json =
+            \\{
+            \\  "tag_name": "v1.0.0",
+            \\  "assets": [
+            \\    {"name": "alpha-v1.0.0.tar.gz", "browser_download_url": "https://example.com/a.tar.gz"},
+            \\    {"name": "zbit-plugin-beta-v1.0.0.tar.gz", "browser_download_url": "https://example.com/b.tar.gz"}
+            \\  ]
+            \\}
+        ;
+        var beta_info = try parsePluginReleaseMetadataJson(gpa, multi_rel_json, "", "beta");
+        defer beta_info.deinit(gpa);
+        try std.testing.expectEqualStrings("zbit-plugin-beta-v1.0.0.tar.gz", beta_info.asset_name.?);
+        try std.testing.expectError(error.AmbiguousReleaseAsset, parsePluginReleaseMetadataJson(gpa, multi_rel_json, "", "gamma"));
+
+        // inspectTarArchiveBudget rejects non-gzip inputs cleanly and accepts valid bounded tar.gz
+        var ok_tar_env: std.process.Environ.Map = .init(gpa);
+        defer ok_tar_env.deinit();
+        try ok_tar_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+        const valid_tgz_abs = try std.fs.path.join(gpa, &.{ created_tmp, "valid.tar.gz" });
+        defer gpa.free(valid_tgz_abs);
+        const mk_res = try std.process.run(gpa, std.testing.io, .{
+            .argv = &.{ "tar", "-czf", valid_tgz_abs, "-C", bundle_abs, "." },
+            .environ_map = &ok_tar_env,
+        });
+        defer gpa.free(mk_res.stdout);
+        defer gpa.free(mk_res.stderr);
+        if (mk_res.term == .exited and mk_res.term.exited == 0) {
+            var bud_err_w: std.Io.Writer.Allocating = .init(gpa);
+            defer bud_err_w.deinit();
+            try std.testing.expect(try inspectTarArchiveBudget(std.testing.io, valid_tgz_abs, true, &bud_err_w.writer));
+
+            var spawn2_err_w: std.Io.Writer.Allocating = .init(gpa);
+            defer spawn2_err_w.deinit();
+            const spawn2_ok = try extractPluginArchive(gpa, std.testing.io, &empty_path_env, valid_tgz_abs, extract_dst, true, &spawn2_err_w.writer);
+            try std.testing.expect(spawn2_ok);
+            const extracted_manifest = try std.fs.path.join(gpa, &.{ extract_dst, "zbit-plugin.json" });
+            defer gpa.free(extracted_manifest);
+            const ex_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, extracted_manifest, gpa, .limited(4096));
+            defer gpa.free(ex_raw);
+            try std.testing.expect(std.mem.indexOf(u8, ex_raw, "\"myplug\"") != null);
+        }
     }
+}
+
+test "native plugin pass 3: release asset dedupe and bounded local archive copy" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const dup_sum_json =
+        \\{
+        \\  "tag_name": "v0.3.0",
+        \\  "assets": [
+        \\    { "name": "SHA256SUMS", "size": 64, "url": "https://api.github.com/s1", "browser_download_url": "https://dl/s1" },
+        \\    { "name": "SHA256SUMS.txt", "size": 64, "url": "https://api.github.com/s2", "browser_download_url": "https://dl/s2" },
+        \\    { "name": "zbit-plugin-alpha-v0.3.0.tar.gz", "size": 128, "url": "https://api.github.com/a", "browser_download_url": "https://dl/a" }
+        \\  ]
+        \\}
+    ;
+    var info = try parsePluginReleaseMetadataJson(gpa, dup_sum_json, "", "alpha");
+    defer info.deinit(gpa);
+    try std.testing.expectEqualStrings("https://api.github.com/s2", info.checksums_api_url.?);
+    try std.testing.expectEqualStrings("https://dl/s2", info.checksums_browser_url.?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.tar.gz", .data = "hello-archive" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.tar.gz", .data = "0123456789abcdef" });
+    const small_src = try std.fs.path.join(gpa, &.{ tmp_abs, "small.tar.gz" });
+    defer gpa.free(small_src);
+    const big_src = try std.fs.path.join(gpa, &.{ tmp_abs, "big.tar.gz" });
+    defer gpa.free(big_src);
+    const dst = try std.fs.path.join(gpa, &.{ tmp_abs, "copied.tar.gz" });
+    defer gpa.free(dst);
+
+    try copyBoundedLocalArchiveAlloc(io, small_src, dst, 15);
+    const copied = try tmp.dir.readFileAlloc(io, "copied.tar.gz", gpa, .limited(64));
+    defer gpa.free(copied);
+    try std.testing.expectEqualStrings("hello-archive", copied);
+
+    try std.testing.expectError(error.ArchiveTooLarge, copyBoundedLocalArchiveAlloc(io, big_src, dst, 15));
+}
+
+test "native plugin pass 4: bounded decompressed tar stream and CLI discovery failure reporting" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    // 1. Decompressed tar stream limit catches archives exceeding total uncompressed bytes including headers/metadata
+    try tmp.dir.createDirPath(io, "tiny_bundle");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiny_bundle/zbit-plugin.json", .data = "{\"name\":\"tiny\"}\n" });
+    const tiny_src = try std.fs.path.join(gpa, &.{ tmp_abs, "tiny_bundle" });
+    defer gpa.free(tiny_src);
+    const tiny_tgz = try std.fs.path.join(gpa, &.{ tmp_abs, "tiny.tar.gz" });
+    defer gpa.free(tiny_tgz);
+
+    var tar_env: std.process.Environ.Map = .init(gpa);
+    defer tar_env.deinit();
+    try tar_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    const mk_res = try std.process.run(gpa, io, .{
+        .argv = &.{ "tar", "-czf", tiny_tgz, "-C", tiny_src, "." },
+        .environ_map = &tar_env,
+    });
+    defer gpa.free(mk_res.stdout);
+    defer gpa.free(mk_res.stderr);
+    if (mk_res.term == .exited and mk_res.term.exited == 0) {
+        var stream_err_w: std.Io.Writer.Allocating = .init(gpa);
+        defer stream_err_w.deinit();
+        // Even though entry.size is ~16 bytes, tar headers+EOF padding exceed 512 bytes total stream
+        try std.testing.expect(!try inspectTarArchiveBudgetWithLimit(io, tiny_tgz, 512, true, &stream_err_w.writer));
+        try std.testing.expect(std.mem.indexOf(u8, stream_err_w.written(), "uncompressed size budget") != null);
+    }
+
+    // 2. Corrupt plugins/state.json makes `plugin list --json` and `plugin inspect --json` fail with runtime_error
+    try tmp.dir.createDirPath(io, "cfg/plugins");
+    const cfg_dir = try std.fs.path.join(gpa, &.{ tmp_abs, "cfg" });
+    defer gpa.free(cfg_dir);
+    const plugins_dir = try std.fs.path.join(gpa, &.{ cfg_dir, "plugins" });
+    defer gpa.free(plugins_dir);
+    for ([_][]const u8{ tmp_abs, cfg_dir, plugins_dir }) |dpath| {
+        var dh = try std.Io.Dir.openDirAbsolute(io, dpath, .{ .iterate = true });
+        defer dh.close(io);
+        try dh.setPermissions(io, .fromMode(0o700));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "cfg/plugins/state.json", .data = "{bad-json" });
+    const state_abs = try std.fs.path.join(gpa, &.{ plugins_dir, "state.json" });
+    defer gpa.free(state_abs);
+    {
+        const sf = try std.Io.Dir.openFileAbsolute(io, state_abs, .{});
+        defer sf.close(io);
+        try sf.setPermissions(io, .fromMode(0o600));
+    }
+
+    var cli_env: std.process.Environ.Map = .init(gpa);
+    defer cli_env.deinit();
+    try cli_env.put("ZBIT_CONFIG_DIR", cfg_dir);
+
+    var out_w: std.Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+    var err_w: std.Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+    const list_rc = try execPluginCmd(gpa, io, &cli_env, .list, "", "", "", "", false, tmp_abs, true, &.{}, &out_w.writer, &err_w.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, list_rc);
+    try std.testing.expect(std.mem.indexOf(u8, err_w.written(), "state.json") != null);
+
+    var err_w2: std.Io.Writer.Allocating = .init(gpa);
+    defer err_w2.deinit();
+    const insp_rc = try execPluginCmd(gpa, io, &cli_env, .inspect, "insights", "", "", "", false, tmp_abs, true, &.{}, &out_w.writer, &err_w2.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, insp_rc);
+    try std.testing.expect(std.mem.indexOf(u8, err_w2.written(), "state.json") != null);
+
+    // 3. CLI rejects --from combined with --repo or --version
+    try std.testing.expectError(
+        error.InvalidFlag,
+        parseCliArgs(&.{ "zbit", "plugin", "add", "insights", "--from", "/tmp/a.tar.gz", "--repo", "o/r" }),
+    );
+    try std.testing.expectError(
+        error.InvalidFlag,
+        parseCliArgs(&.{ "zbit", "plugin", "add", "insights", "--from", "/tmp/a.tar.gz", "--version", "v1.0.0" }),
+    );
+
+    // 4. `plugin add zbit-insights --from <dir>` respects exact plugin name rather than alias 'insights'
+    try tmp.dir.createDirPath(io, "exact_cfg");
+    const exact_cfg_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "exact_cfg" });
+    defer gpa.free(exact_cfg_abs);
+    {
+        var dcfg = try std.Io.Dir.openDirAbsolute(io, exact_cfg_abs, .{ .iterate = true });
+        defer dcfg.close(io);
+        try dcfg.setPermissions(io, .fromMode(0o700));
+    }
+    try tmp.dir.createDirPath(io, "exact_src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact_src/zbit-plugin.json", .data = "{\"name\":\"zbit-insights\",\"version\":\"0.9.0\"}\n" });
+    const exact_src_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "exact_src" });
+    defer gpa.free(exact_src_abs);
+
+    var exact_env: std.process.Environ.Map = .init(gpa);
+    defer exact_env.deinit();
+    try exact_env.put("ZBIT_CONFIG_DIR", exact_cfg_abs);
+    var add_out: std.Io.Writer.Allocating = .init(gpa);
+    defer add_out.deinit();
+    var add_err: std.Io.Writer.Allocating = .init(gpa);
+    defer add_err.deinit();
+    const add_rc = try execPluginCmd(gpa, io, &exact_env, .add, "zbit-insights", exact_src_abs, "", "", false, tmp_abs, true, &.{}, &add_out.writer, &add_err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, add_rc);
+    const add_parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, add_out.written(), " \t\r\n"), .{});
+    defer add_parsed.deinit();
+    try std.testing.expectEqualStrings("zbit-insights", add_parsed.value.object.get("name").?.string);
+}
+
+test "native plugin pass 5: reject multi-stream tar.gz, exclusive 0700 tmpdir creation, and trash-isolated disable target" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    // 1. Concatenated multi-member .tar.gz archive is rejected by both inspectTarArchiveBudget and extractPluginArchive
+    try tmp.dir.createDirPath(io, "m1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m1/zbit-plugin.json", .data = "{\"name\":\"m1\"}\n" });
+    try tmp.dir.createDirPath(io, "m2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m2/extra.txt", .data = "hidden-member\n" });
+
+    const m1_dir = try std.fs.path.join(gpa, &.{ tmp_abs, "m1" });
+    defer gpa.free(m1_dir);
+    const m2_dir = try std.fs.path.join(gpa, &.{ tmp_abs, "m2" });
+    defer gpa.free(m2_dir);
+    const m1_tgz = try std.fs.path.join(gpa, &.{ tmp_abs, "m1.tar.gz" });
+    defer gpa.free(m1_tgz);
+    const m2_tgz = try std.fs.path.join(gpa, &.{ tmp_abs, "m2.tar.gz" });
+    defer gpa.free(m2_tgz);
+    const concat_tgz = try std.fs.path.join(gpa, &.{ tmp_abs, "concat.tar.gz" });
+    defer gpa.free(concat_tgz);
+
+    var tar_env: std.process.Environ.Map = .init(gpa);
+    defer tar_env.deinit();
+    try tar_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+
+    const r1 = try std.process.run(gpa, io, .{ .argv = &.{ "tar", "-czf", m1_tgz, "-C", m1_dir, "." }, .environ_map = &tar_env });
+    defer gpa.free(r1.stdout);
+    defer gpa.free(r1.stderr);
+    const r2 = try std.process.run(gpa, io, .{ .argv = &.{ "tar", "-czf", m2_tgz, "-C", m2_dir, "." }, .environ_map = &tar_env });
+    defer gpa.free(r2.stdout);
+    defer gpa.free(r2.stderr);
+
+    if (r1.term == .exited and r1.term.exited == 0 and r2.term == .exited and r2.term.exited == 0) {
+        const b1 = try tmp.dir.readFileAlloc(io, "m1.tar.gz", gpa, .limited(1024 * 1024));
+        defer gpa.free(b1);
+        const b2 = try tmp.dir.readFileAlloc(io, "m2.tar.gz", gpa, .limited(1024 * 1024));
+        defer gpa.free(b2);
+        const combined = try gpa.alloc(u8, b1.len + b2.len);
+        defer gpa.free(combined);
+        @memcpy(combined[0..b1.len], b1);
+        @memcpy(combined[b1.len..], b2);
+        try tmp.dir.writeFile(io, .{ .sub_path = "concat.tar.gz", .data = combined });
+
+        var bud_err: std.Io.Writer.Allocating = .init(gpa);
+        defer bud_err.deinit();
+        try std.testing.expect(!try inspectTarArchiveBudget(io, concat_tgz, true, &bud_err.writer));
+        try std.testing.expect(std.mem.indexOf(u8, bud_err.written(), "multi-stream") != null);
+
+        const ext_dst = try std.fs.path.join(gpa, &.{ tmp_abs, "concat_extract" });
+        defer gpa.free(ext_dst);
+        var ext_err: std.Io.Writer.Allocating = .init(gpa);
+        defer ext_err.deinit();
+        try std.testing.expect(!try extractPluginArchive(gpa, io, &tar_env, concat_tgz, ext_dst, true, &ext_err.writer));
+        try std.testing.expect(std.mem.indexOf(u8, ext_err.written(), "multi-stream") != null);
+    }
+
+    // 2. createPluginTempDirAlloc creates a fresh exclusive 0700 directory
+    var tmp_env: std.process.Environ.Map = .init(gpa);
+    defer tmp_env.deinit();
+    try tmp_env.put("TMPDIR", tmp_abs);
+    const created_a = try createPluginTempDirAlloc(gpa, io, &tmp_env);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, created_a) catch {};
+        gpa.free(created_a);
+    }
+    const created_b = try createPluginTempDirAlloc(gpa, io, &tmp_env);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, created_b) catch {};
+        gpa.free(created_b);
+    }
+    try std.testing.expect(!std.mem.eql(u8, created_a, created_b));
+    const st_a = try std.Io.Dir.cwd().statFile(io, created_a, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0o700), st_a.permissions.toMode() & 0o777);
+
+    // 3. `plugin disable zbit-insights --json` with leftover `.trash-zbit-insights-*` resolves to active `insights`
+    try tmp.dir.createDirPath(io, "cfg5");
+    const cfg5_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "cfg5" });
+    defer gpa.free(cfg5_abs);
+    {
+        var dc = try std.Io.Dir.openDirAbsolute(io, cfg5_abs, .{ .iterate = true });
+        defer dc.close(io);
+        try dc.setPermissions(io, .fromMode(0o700));
+    }
+    try tmp.dir.createDirPath(io, "ins5_src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ins5_src/zbit-plugin.json", .data = "{\"name\":\"insights\",\"version\":\"1.0.0\"}\n" });
+    const ins5_src_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "ins5_src" });
+    defer gpa.free(ins5_src_abs);
+
+    var env5: std.process.Environ.Map = .init(gpa);
+    defer env5.deinit();
+    try env5.put("ZBIT_CONFIG_DIR", cfg5_abs);
+    var out5: std.Io.Writer.Allocating = .init(gpa);
+    defer out5.deinit();
+    var err5: std.Io.Writer.Allocating = .init(gpa);
+    defer err5.deinit();
+    const rc_add5 = try execPluginCmd(gpa, io, &env5, .add, "insights", ins5_src_abs, "", "", false, tmp_abs, true, &.{}, &out5.writer, &err5.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_add5);
+
+    try tmp.dir.createDirPath(io, "cfg5/plugins/.trash-zbit-insights-123-0");
+    const trash5_abs = try std.fs.path.join(gpa, &.{ cfg5_abs, "plugins", ".trash-zbit-insights-123-0" });
+    defer gpa.free(trash5_abs);
+    {
+        var td = try std.Io.Dir.openDirAbsolute(io, trash5_abs, .{ .iterate = true });
+        defer td.close(io);
+        try td.setPermissions(io, .fromMode(0o700));
+    }
+
+    var dis_out: std.Io.Writer.Allocating = .init(gpa);
+    defer dis_out.deinit();
+    var dis_err: std.Io.Writer.Allocating = .init(gpa);
+    defer dis_err.deinit();
+    const rc_dis = try execPluginCmd(gpa, io, &env5, .disable, "zbit-insights", "", "", "", false, tmp_abs, true, &.{}, &dis_out.writer, &dis_err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_dis);
+    const dis_parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, dis_out.written(), " \t\r\n"), .{});
+    defer dis_parsed.deinit();
+    try std.testing.expectEqualStrings("insights", dis_parsed.value.object.get("name").?.string);
+
+    const state5_raw = try tmp.dir.readFileAlloc(io, "cfg5/plugins/state.json", gpa, .limited(4096));
+    defer gpa.free(state5_raw);
+    const state5_parsed = try std.json.parseFromSlice(std.json.Value, gpa, state5_raw, .{});
+    defer state5_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), state5_parsed.value.object.get("disabled").?.array.items.len);
+    try std.testing.expectEqualStrings("insights", state5_parsed.value.object.get("disabled").?.array.items[0].string);
+
+    // 4. Corrupt gzip CRC32 trailer is rejected before installation
+    if (r1.term == .exited and r1.term.exited == 0) {
+        const b1_orig = try tmp.dir.readFileAlloc(io, "m1.tar.gz", gpa, .limited(1024 * 1024));
+        defer gpa.free(b1_orig);
+        if (b1_orig.len > 8) {
+            const bad_crc = try gpa.dupe(u8, b1_orig);
+            defer gpa.free(bad_crc);
+            bad_crc[bad_crc.len - 8] ^= 0xFF;
+            try tmp.dir.writeFile(io, .{ .sub_path = "badcrc.tar.gz", .data = bad_crc });
+            const badcrc_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "badcrc.tar.gz" });
+            defer gpa.free(badcrc_abs);
+
+            var crc_err: std.Io.Writer.Allocating = .init(gpa);
+            defer crc_err.deinit();
+            try std.testing.expect(!try inspectTarArchiveBudget(io, badcrc_abs, true, &crc_err.writer));
+            try std.testing.expect(std.mem.indexOf(u8, crc_err.written(), "checksum mismatch") != null);
+
+            const badcrc_dst = try std.fs.path.join(gpa, &.{ tmp_abs, "badcrc_extract" });
+            defer gpa.free(badcrc_dst);
+            var crc_err2: std.Io.Writer.Allocating = .init(gpa);
+            defer crc_err2.deinit();
+            try std.testing.expect(!try extractPluginArchive(gpa, io, &tar_env, badcrc_abs, badcrc_dst, true, &crc_err2.writer));
+            try std.testing.expect(std.mem.indexOf(u8, crc_err2.written(), "checksum mismatch") != null);
+        }
+    }
+
+    // 5. Explicit --from allows installing custom plugin literally named `zbit-insight`
+    try tmp.dir.createDirPath(io, "custom_zi_src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom_zi_src/zbit-plugin.json", .data = "{\"name\":\"zbit-insight\",\"version\":\"0.1.0\"}\n" });
+    const custom_zi_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "custom_zi_src" });
+    defer gpa.free(custom_zi_abs);
+    var zi_out: std.Io.Writer.Allocating = .init(gpa);
+    defer zi_out.deinit();
+    var zi_err: std.Io.Writer.Allocating = .init(gpa);
+    defer zi_err.deinit();
+    const rc_zi = try execPluginAdd(gpa, io, &env5, "zbit-insight", custom_zi_abs, "", "", false, true, &zi_out.writer, &zi_err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_zi);
+    const zi_parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, zi_out.written(), " \t\r\n"), .{});
+    defer zi_parsed.deinit();
+    try std.testing.expectEqualStrings("zbit-insight", zi_parsed.value.object.get("name").?.string);
+
+    // 6. `plugin inspect zbit-insights --json` reports pending recovery rather than falling back to installed `insights`
+    try tmp.dir.createDirPath(io, "cfg5/plugins/.bak-zbit-insights-123");
+    const pend_bak_abs = try std.fs.path.join(gpa, &.{ cfg5_abs, "plugins", ".bak-zbit-insights-123" });
+    defer gpa.free(pend_bak_abs);
+    {
+        var pb = try std.Io.Dir.openDirAbsolute(io, pend_bak_abs, .{ .iterate = true });
+        defer pb.close(io);
+        try pb.setPermissions(io, .fromMode(0o700));
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "cfg5/plugins/.bak-zbit-insights-123/zbit-plugin.json",
+        .data = "{\"name\":\"zbit-insights\",\"version\":\"0.2.0\"}\n",
+    });
+    const pend_man_abs = try std.fs.path.join(gpa, &.{ pend_bak_abs, "zbit-plugin.json" });
+    defer gpa.free(pend_man_abs);
+    {
+        const pmf = try std.Io.Dir.openFileAbsolute(io, pend_man_abs, .{});
+        defer pmf.close(io);
+        try pmf.setPermissions(io, .fromMode(0o600));
+    }
+    var ins_out: std.Io.Writer.Allocating = .init(gpa);
+    defer ins_out.deinit();
+    var ins_err: std.Io.Writer.Allocating = .init(gpa);
+    defer ins_err.deinit();
+    const rc_insp = try execPluginCmd(gpa, io, &env5, .inspect, "zbit-insights", "", "", "", false, tmp_abs, true, &.{}, &ins_out.writer, &ins_err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, rc_insp);
+    try std.testing.expectEqual(@as(usize, 0), ins_out.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, ins_err.written(), "pending recovery") != null);
+
+    // 7. Reject explicitly empty --from / --repo / --version values cleanly
+    try std.testing.expectError(error.MissingValue, parseCliArgs(&.{ "zbit", "plugin", "add", "insights", "--from", "" }));
+    try std.testing.expectError(error.MissingValue, parseCliArgs(&.{ "zbit", "plugin", "add", "insights", "--repo", "" }));
+    try std.testing.expectError(error.MissingValue, parseCliArgs(&.{ "zbit", "plugin", "add", "insights", "--version", "" }));
+
+    // 8. Operational FS errors (e.g. TMPDIR pointing to regular file) emit JSON error instead of stack trace
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir.txt", .data = "file\n" });
+    const not_dir_abs = try std.fs.path.join(gpa, &.{ tmp_abs, "not_a_dir.txt" });
+    defer gpa.free(not_dir_abs);
+    var bad_tmp_env: std.process.Environ.Map = .init(gpa);
+    defer bad_tmp_env.deinit();
+    try bad_tmp_env.put("ZBIT_CONFIG_DIR", cfg5_abs);
+    try bad_tmp_env.put("TMPDIR", not_dir_abs);
+    var nd_out: std.Io.Writer.Allocating = .init(gpa);
+    defer nd_out.deinit();
+    var nd_err: std.Io.Writer.Allocating = .init(gpa);
+    defer nd_err.deinit();
+    const rc_nd = try execPluginCmd(gpa, io, &bad_tmp_env, .add, "sample", custom_zi_abs, "", "", false, tmp_abs, true, &.{}, &nd_out.writer, &nd_err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, rc_nd);
+    const nd_parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, nd_err.written(), " \t\r\n"), .{});
+    defer nd_parsed.deinit();
+    try std.testing.expect(nd_parsed.value.object.get("ok").?.bool == false);
+
+    // 9. `isPluginJsonCliError` handles both top-level `plugin`/`plugins` and `ext plugin`/`ext plugins` aliases
+    try std.testing.expect(isPluginJsonCliError(&.{ "zbit", "plugin", "add", "--json" }));
+    try std.testing.expect(isPluginJsonCliError(&.{ "zbit", "ext", "plugin", "add", "--json" }));
+    try std.testing.expect(isPluginJsonCliError(&.{ "zbit", "ext", "plugins", "inspect", "--json" }));
+    try std.testing.expect(!isPluginJsonCliError(&.{ "zbit", "ext", "plugin", "run", "insights", "--json" }));
+    try std.testing.expect(!isPluginJsonCliError(&.{ "zbit", "ext", "inspect", "--json" }));
+
+    // 10. `execExtCmd` .reload handles corrupt plugins/state.json cleanly without unhandled error
+    try tmp.dir.writeFile(io, .{ .sub_path = "cfg5/plugins/state.json", .data = "{corrupt json" });
+    const rc_bad_rl = try execExtCmd(gpa, io, &env5, .reload, "", tmp_abs, false);
+    try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, rc_bad_rl);
+
+    // 11. `plugin` subcommands accept leading-dash plugin names after `--` (and treat `-h` before `--` only as help)
+    const dis_dash = try parseCliArgs(&.{ "zbit", "plugin", "disable", "--", "-demo" });
+    try std.testing.expect(dis_dash.plugin.action == .disable);
+    try std.testing.expectEqualStrings("-demo", dis_dash.plugin.target);
+
+    const run_dash = try parseCliArgs(&.{ "zbit", "plugin", "run", "-C", tmp_abs, "--", "-demo", "--", "--flag" });
+    try std.testing.expect(run_dash.plugin.action == .run);
+    try std.testing.expectEqualStrings("-demo", run_dash.plugin.target);
+    try std.testing.expectEqualStrings(tmp_abs, run_dash.plugin.cwd);
+    try std.testing.expectEqual(@as(usize, 1), run_dash.plugin.run_args.len);
+    try std.testing.expectEqualStrings("--flag", run_dash.plugin.run_args[0]);
 }
