@@ -1751,7 +1751,7 @@ pub const TuiAppState = struct {
     should_quit: bool = false,
     needs_full_refresh: bool = false,
     mouse_enabled: bool = true,
-    applied_mouse_enabled: bool = true,
+    applied_mouse_enabled: ?bool = true, // null when the terminal may have lost the mode
     workspace_name_buf: [64]u8 = @splat(0),
     workspace_name_len: usize = 0,
     workspace_abs_buf: [std.fs.max_path_bytes]u8 = @splat(0),
@@ -2998,6 +2998,16 @@ pub const TuiAppState = struct {
         });
     }
 
+    pub fn completingDraft(self: *const TuiAppState) bool {
+        return isSlashPopupOpen(self) or isSlashArgPopupOpen(self) or isAtPopupOpen(self);
+    }
+
+    pub fn clearMousePress(self: *TuiAppState) void {
+        self.mouse_press_col = null;
+        self.mouse_press_row = null;
+        self.mouse_drag_moved = false;
+    }
+
     pub fn toggleFoldOverride(self: *TuiAppState, alloc: std.mem.Allocator, key: u64, current_folded: bool) !void {
         const entry = try self.fold_overrides.getOrPut(alloc, key);
         if (!entry.found_existing) entry.value_ptr.* = .{};
@@ -3965,8 +3975,8 @@ pub const discoverable = [_]Discovery{
     .{ .name = "details", .en = "Expand, collapse or restore steps", .zh = "展开、收起或还原操作步骤", .shortcut = "Ctrl+O", .key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } } },
     .{ .name = "retry", .en = "Recall a failed request", .zh = "取回失败请求并编辑", .shortcut = "Ctrl+R", .key = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } },
     .{ .name = "undo-queue", .en = "Undo queue removal", .zh = "撤销移除待发消息", .shortcut = "Ctrl+Z", .key = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } },
-    .{ .name = "redraw", .en = "Redraw the screen", .zh = "重绘屏幕", .shortcut = "Ctrl+L", .key = .{ .codepoint = 'l', .mods = .{ .ctrl = true } } },
-    .{ .name = "inspect", .en = "Focus a tool or thinking block", .zh = "选择工具或思考区块", .shortcut = "Alt+↑", .key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } } },
+    .{ .name = "redraw", .en = "Redraw and restore mouse tracking", .zh = "重绘并恢复鼠标响应", .shortcut = "Ctrl+L", .key = .{ .codepoint = 'l', .mods = .{ .ctrl = true } } },
+    .{ .name = "inspect", .en = "Select a step or output", .zh = "选择步骤或输出", .shortcut = "Alt+↑", .key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } } },
 };
 
 pub const TimelineOption = struct {

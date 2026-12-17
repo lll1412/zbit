@@ -886,6 +886,14 @@ def main() -> int:
                 mouse_x, mouse_y = entry_col + 5, entry_row + 1
                 dock.write("中文abc".encode())
                 dock.wait_for(lambda s: "中文abc" in s.row_text(entry_row), timeout=4, desc="wide draft")
+                # Reacquire cell tracking after a focus cycle, or Ctrl+L if the
+                # terminal also dropped focus reports. The draft must survive both.
+                for reset in (b"\x1b[O\x1b[I", b"\x0c"):
+                    start = len(dock.screen.raw_bytes)
+                    dock.write(reset)
+                    dock.wait_for(lambda s: b"1006h" in s.raw_bytes[start:] and "中文abc" in s.row_text(entry_row),
+                                  timeout=4, desc="restore SGR cell mouse mode")
+                    assert b"1016h" not in dock.screen.raw_bytes[start:]
                 dock.write(f"\x1b[<35;{mouse_x};{mouse_y}M".encode())
                 dock.wait_for(lambda s: b"\x1b]22;text" in s.raw_bytes, timeout=4, desc="input I-beam")
                 dock.write(f"\x1b[<0;{mouse_x};{mouse_y}M\x1b[<0;{mouse_x};{mouse_y}m!".encode())

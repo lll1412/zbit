@@ -718,10 +718,8 @@ fn renderTimelineToolCard(
         try fa.print("−{d}", .{meta.diff_removed orelse 0})
     else
         "";
-    const exit_pill: []const u8 = if (meta.exit_code) |ec|
-        if (state.language() == .zh) try fa.print("退出 {d}", .{ec}) else try fa.print("exit {d}", .{ec})
-    else
-        "";
+    const code = meta.exit_code orelse 0;
+    const exit_pill = if (code == 0) "" else if (state.language() == .zh) try fa.print("退出 {d}", .{code}) else try fa.print("exit {d}", .{code});
 
     var pills_w: u16 = 0;
     if (add_pill.len > 0) pills_w +|= 1 + row_win.gwidth(add_pill) + 1 + row_win.gwidth(rem_pill) + 2;
@@ -773,8 +771,7 @@ fn renderTimelineToolCard(
         col +|= 1;
         const ep = try fa.print(" {s} ", .{exit_pill});
         if (col + row_win.gwidth(ep) <= right_end) {
-            const efg = if (meta.exit_code.? == 0) tokens.ok else tokens.err;
-            _ = row_win.printSegment(.{ .text = ep, .style = .{ .fg = efg, .bg = pill_bg, .bold = true } }, .{ .col_offset = col });
+            _ = row_win.printSegment(.{ .text = ep, .style = .{ .fg = tokens.err, .bg = pill_bg, .bold = true } }, .{ .col_offset = col });
         }
     }
 
@@ -1313,6 +1310,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     state.visible_body_x0 = marker_x;
     state.visible_body_x1 = marker_x + marked_w;
 
+    var inspection: Inspection = .{};
+    const inspecting = state.focus_key != null and !state.isModalOpen() and !state.queue.focused and !state.completingDraft();
     var has_visible_shimmer = false;
     const fullscreen_approval_open: bool = win.height >= Layout.panel_min_screen_height and
         state.pending_approval != null and
@@ -1619,6 +1618,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     }
                 },
                 .tool_output => {
+                    if (vr.fold_key != null and !vr.no_focus) inspection.has_output_toggle = true;
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
                     const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
                     const rail_fg: vaxis.Color = if (vr.level == 2) tokens.err else tokens.border_focus;
@@ -1648,7 +1648,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                                 .style = .{ .fg = rail_fg, .bg = row_bg },
                             }, .{ .col_offset = inner_rail_x });
                         }
-                        const text_st: vaxis.Style = if (std.mem.startsWith(u8, vr.text, "… "))
+                        const text_st: vaxis.Style = if (vr.fold_key != null)
+                            .{ .fg = tokens.link, .bg = row_bg, .ul_style = .single }
+                        else if (std.mem.startsWith(u8, vr.text, "… "))
                             .{ .fg = tokens.fg_muted, .bg = row_bg, .italic = true }
                         else
                             .{ .fg = tokens.fg_secondary, .bg = row_bg };
@@ -1785,9 +1787,21 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 },
             }
             if (state.focus_layout) paintFoldTree(body, tokens, vr, row, marker_x, marked_w);
-            if (state.focus_key) |fk| {
-                if (vr.fold_key) |vk| if (vk == fk) paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout);
+            if (inspecting and vr.fold_key == state.focus_key and !vr.no_focus) {
+                inspection.folded = vr.fold_is_folded;
+                paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout);
             }
+        }
+    }
+
+    // The highlighted step owns Enter. When it disappears, return the
+    // visible caret and key bindings to the draft together.
+    if (inspecting) {
+        if (inspection.folded != null) {
+            win.hideCursor();
+        } else {
+            state.focus_key = null;
+            state.follow_before_inspect = false;
         }
     }
 
@@ -1938,9 +1952,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
     var header_notice: []const u8 = "";
     if (state.focus_layout) {
-        header_notice = try renderWorkbenchBar(fa, win, bar, tokens, state, has_visible_shimmer, top_hdr_rows > 0);
+        header_notice = try renderWorkbenchBar(fa, win, bar, tokens, state, has_visible_shimmer, top_hdr_rows > 0, inspection);
     } else {
-        try renderStatusBar(fa, win, bar, tokens, state, sidebar_visible);
+        try renderStatusBar(fa, win, bar, tokens, state, sidebar_visible, inspection);
     }
     if (top_hdr_rows > 0) {
         const hdr_win = win.child(.{ .x_off = 0, .y_off = 0, .width = main_w, .height = 1 });
@@ -2872,7 +2886,7 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
     if (notice.len > 0) {
         try drawField(fa, foot, 1, 0, w, notice, .{ .fg = t.accent, .bg = t.bg_canvas });
     } else if (completing) {
-        for (focusHints(state)) |hint| {
+        for (focusHints(state, .{})) |hint| {
             if (foot.gwidth(hint) > w) continue;
             try drawField(fa, foot, 1, 0, w, hint, meta);
             break;
@@ -3309,9 +3323,15 @@ fn selectorPointerStyle(tokens: ThemeTokens, row: vaxis.Style, bg: vaxis.Color, 
     return .{ .fg = if (selected) tokens.accent else tokens.fg_muted, .bg = bg, .bold = selected };
 }
 
+// Only the controls painted in this frame may claim a keyboard shortcut.
+const Inspection = struct {
+    folded: ?bool = null,
+    has_output_toggle: bool = false,
+};
+
 /// Footer hint tiers, richest first. The footer picks the first tier that fits, so every tier
 /// of a popup keeps at least `Esc <verb>`; bare key names are never shown.
-fn focusHints(state: *const TuiAppState) [4][]const u8 {
+fn focusHints(state: *const TuiAppState, inspection: Inspection) [4][]const u8 {
     const lang = state.language();
     if (!state.isModalOpen() and !(state.queue.focused and state.queue.items.items.len > 0) and
         state.popup_rect.active and !isSlashArgPopupOpen(state))
@@ -3338,11 +3358,11 @@ fn focusHints(state: *const TuiAppState) [4][]const u8 {
             esc,
         };
     }
-    const h = focusHints3(state);
+    const h = focusHints3(state, inspection);
     return .{ h[0], h[1], h[2], "" };
 }
 
-fn focusHints3(state: *const TuiAppState) [3][]const u8 {
+fn focusHints3(state: *const TuiAppState, inspection: Inspection) [3][]const u8 {
     if (state.isModalOpen()) return .{ "", "", "" };
     if (state.queue.focused and state.queue.items.items.len > 0) {
         if (state.editing_queue) return .{ state.language().text("Enter Save   Esc Cancel ", "Enter 保存   Esc 取消 "), state.language().text("Enter Save ", "Enter 保存 "), "Esc " };
@@ -3366,11 +3386,18 @@ fn focusHints3(state: *const TuiAppState) [3][]const u8 {
         // Slash and `@` popups use the 4-tier table in `focusHints`.
         return .{ "", "", "" };
     }
-    if (state.focus_key != null) return .{
-        state.language().text("Alt+↑↓ Move   Enter Toggle   Esc Back ", "Alt+↑↓ 移动   Enter 切换   Esc 返回 "),
-        state.language().text("Enter Toggle   Esc Back ", "Enter 切换   Esc 返回 "),
-        state.language().text("Enter Toggle ", "Enter 切换 "),
-    };
+    if (inspection.folded) |folded| {
+        const lang = state.language();
+        return if (folded) .{
+            lang.text("Alt+↑↓ Move   Enter Expand   Esc Back ", "Alt+↑↓ 移动   Enter 展开   Esc 返回 "),
+            lang.text("Enter Expand   Esc Back ", "Enter 展开   Esc 返回 "),
+            lang.text("Enter Expand ", "Enter 展开 "),
+        } else .{
+            lang.text("Alt+↑↓ Move   Enter Collapse   Esc Back ", "Alt+↑↓ 移动   Enter 收起   Esc 返回 "),
+            lang.text("Enter Collapse   Esc Back ", "Enter 收起   Esc 返回 "),
+            lang.text("Enter Collapse ", "Enter 收起 "),
+        };
+    }
     if (state.retry_prompt != null and !state.is_running and state.composer.items.len == 0)
         return .{ state.language().text("Ctrl+R Retry   Enter Send ", "Ctrl+R 取回失败请求   Enter 发送 "), state.language().text("Ctrl+R Retry ", "Ctrl+R 重试 "), "Ctrl+R " };
     if (state.removed_queue != null and state.composer.items.len == 0)
@@ -3385,6 +3412,11 @@ fn focusHints3(state: *const TuiAppState) [3][]const u8 {
     if (comp.resolveSlashCommand(state.composer.items) != null) return .{ state.language().text("Enter Run ", "Enter 执行 "), "", "" };
     if (state.composer.items.len > 0) return .{ if (state.stash.text.items.len > 0) state.language().text("Enter Send   Ctrl+S Swap ", "Enter 发送   Ctrl+S 交换 ") else state.language().text("Enter Send   Ctrl+S Stash ", "Enter 发送   Ctrl+S 暂存 "), state.language().text("Enter Send ", "Enter 发送 "), "" };
     if (state.stash.text.items.len > 0) return .{ state.language().text("Ctrl+S Recall ", "Ctrl+S 取回 "), "", "" };
+    if (inspection.has_output_toggle) return .{
+        state.language().text("Alt+↑↓ Select step or output", "Alt+↑↓ 选择步骤或输出"),
+        state.language().text("Alt+↑↓ Select", "Alt+↑↓ 选择"),
+        "",
+    };
     return .{ "", "", "" };
 }
 
@@ -3557,7 +3589,7 @@ fn stackedFooter(win: vaxis.Window) bool {
     return win.width < 90 and win.height >= Layout.composer_border_min_height;
 }
 
-fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Window, tokens: ThemeTokens, state: *TuiAppState, activity_visible: bool, has_header: bool) ![]const u8 {
+fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Window, tokens: ThemeTokens, state: *TuiAppState, activity_visible: bool, has_header: bool, inspection: Inspection) ![]const u8 {
     if (state.editingProviderSetup()) return "";
     const y = win.height - Layout.bottom_bar_rows;
     const w = bar.width;
@@ -3565,7 +3597,7 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const secondary: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
     const accent: vaxis.Style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true };
     const notice = try focusNotice(fa, state);
-    const hints = focusHints(state);
+    const hints = focusHints(state, inspection);
     const priority = notice.len > 0 or state.queue.focused or state.focus_key != null or state.popup_rect.active;
     const action = if (activity_visible or state.isModalOpen()) null else state.currentAction();
     // Keep five cells for the rate (including ~) and the same label
@@ -3664,6 +3696,7 @@ fn renderStatusBar(
     tokens: ThemeTokens,
     state: *TuiAppState,
     sidebar_visible: bool,
+    inspection: Inspection,
 ) !void {
     const show_prov_prefix = state.providers.items.len > 1 or
         (state.activeProvider().len > 0 and !std.mem.eql(u8, state.activeProvider(), "default"));
@@ -3786,7 +3819,13 @@ fn renderStatusBar(
         .text = notice,
         .max_degrade = if (notice_fresh) std.math.maxInt(u8) else 0,
     }};
-    const mid_variants: []const StatusMidVariant = if (is_scrolled)
+    const step_hints = if (inspection.folded != null) focusHints3(state, inspection) else [3][]const u8{ "", "", "" };
+    const step_variants = [_]StatusMidVariant{
+        .{ .text = step_hints[0] }, .{ .text = step_hints[1] }, .{ .text = step_hints[2] },
+    };
+    const mid_variants: []const StatusMidVariant = if (inspection.folded != null)
+        &step_variants
+    else if (is_scrolled)
         &scrolled_variants
     else if (notice.len > 0)
         &notice_variants
@@ -3920,7 +3959,7 @@ fn renderStatusBar(
     }
 
     if (plan.mid.len > 0) {
-        const mid_fg = if (is_scrolled) tokens.warn else tokens.accent;
+        const mid_fg = if (is_scrolled and inspection.folded == null) tokens.warn else tokens.accent;
         _ = bot_bar.printSegment(.{
             .text = plan.mid,
             .style = .{ .fg = mid_fg, .bg = tokens.bg_surface, .bold = true },
@@ -6037,7 +6076,7 @@ fn renderCtrlPJobsTab(
         const is_sel = (jidx == state.panel.jobs_vp.selected);
         var dur_buf: [24]u8 = undefined;
         const dur_s = formatDurationCompact(&dur_buf, job.elapsed_ms);
-        const st_s: []const u8 = if (job.running) (state.language().text("running", "运行中")) else if (state.language() == .zh) try fa.print("退出 {d}", .{job.exit_code}) else try fa.print("exit:{d}", .{job.exit_code});
+        const st_s: []const u8 = if (job.running) state.language().text("running", "运行中") else if (job.exit_code == 0) state.language().text("Done", "已完成") else if (state.language() == .zh) try fa.print("退出 {d}", .{job.exit_code}) else try fa.print("exit {d}", .{job.exit_code});
         const cmd_raw = if (job.command.len > 0) job.command else job.label;
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const jst: vaxis.Style = if (is_sel)
@@ -6878,7 +6917,7 @@ fn renderCtrlPHelpTab(
         .{ .key = "Shift+Tab", .desc = (state.language().text("Cycle permissions (ask / auto / full)", "切换权限模式")) },
         .{ .key = "Alt+E", .desc = (state.language().text("Cycle reasoning effort", "切换思考强度")) },
         .{ .key = "Ctrl+Q", .desc = (state.language().text("Focus queue · Tab mode · Esc back", "待发队列 · Tab 切换 · Esc 返回")) },
-        .{ .key = "Alt+↑/↓", .desc = (state.language().text("Select a step · Enter toggle", "选择步骤 · Enter 展开或折叠")) },
+        .{ .key = "Alt+↑/↓", .desc = (state.language().text("Select step or output · Enter toggles", "选择步骤或输出行，按 Enter 展开或收起")) },
         .{ .key = if (state.focus_layout) state.language().text("Click row", "点击行") else state.language().text("Click ▸/▾", "点击 ▸/▾"), .desc = (state.language().text("Toggle step details", "点击步骤，展开或折叠详情")) },
     } ++ actions[1..].*;
     const approval_entries = [_]HelpEntry{

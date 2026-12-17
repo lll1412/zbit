@@ -998,7 +998,7 @@ fn emitThinkingItem(
                     .in_group = in_group,
                     .outer_rail = outer,
                     .no_focus = true,
-                    .text = "▴ collapse thinking",
+                    .text = state.language().text("Collapse thinking", "收起思考"),
                     .source_id = think_fk,
                     .source_offset = body_rows,
                 });
@@ -1098,36 +1098,56 @@ fn emitToolItem(
     if (expand_outputs and out_count > 0 and !shown_display) {
         const all_fk = makeFoldKey(5, sid);
         const show_all = (state.foldOverride(all_fk) == false);
-        const total_out: usize = @max(@as(usize, ln.output_total), out_count);
-        const cap: usize = if (show_all) out_count else @min(out_count, Layout.tool_output_cap_lines);
+        const preview = @min(out_count, Layout.tool_output_cap_lines);
+        const extra = out_count - preview;
+        const omitted = ln.output_total -| out_count;
+        const cap = if (show_all) out_count else preview;
         const from_tail = isShellToolName(ln.text);
         const first = if (from_tail) li + 1 + (out_count - cap) else li + 1;
-        const hidden: usize = total_out - cap;
         const out_w: usize = detailWidth(state.focus_layout, in_group, card_w);
+        const lang = state.language();
         var out_row_idx: usize = 0;
-        if (hidden > 0 and from_tail) {
-            const top_hint: []const u8 = if (out_count <= cap)
-                ""
-            else if (state.language() == .zh)
-                (if (out_w >= 35) " · Enter 展开全部" else if (out_w >= 30) " · Enter 展开" else if (out_w >= 25) " · Enter" else "")
-            else
-                (if (out_w >= 41) " · Enter: show all" else if (out_w >= 30) " · Enter" else "");
-            try visual_rows.append(ca, .{
-                .vkind = .tool_output,
-                .turn_num = turn_num,
-                .level = child_level,
-                .fold_key = if (hidden > 0 and out_count > cap) all_fk else null,
-                .fold_is_folded = true,
-                .fold_rail = .middle,
-                .in_group = in_group,
-                .outer_rail = outer,
-                .text = if (state.language() == .zh) try ca.print("… 上方还有 {d} 行{s}", .{ hidden, top_hint }) else try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", top_hint }),
-                .source_id = tool_fk,
-                .source_offset = out_row_idx,
-            });
-            out_row_idx += 1;
-        }
-        for (lines_slice[first .. first + cap]) |oln| {
+        // Only retained lines can be revealed. Keep the toggle immediately before
+        // the extra lines so expanding them leaves the pointer and selection in place.
+        for (0..cap + 1) |i| {
+            if (extra > 0 and i == (if (from_tail) @as(usize, 0) else preview)) {
+                const action = if (show_all)
+                    lang.text("Show less", "收起输出")
+                else if (lang == .zh)
+                    try ca.print("展开{s} {d} 行", .{ if (from_tail) "上方" else "下方", extra })
+                else
+                    try ca.print("Show {d} {s} {s}", .{ extra, if (from_tail) "earlier" else "more", if (extra == 1) "line" else "lines" });
+                try visual_rows.append(ca, .{
+                    .vkind = .tool_output,
+                    .turn_num = turn_num,
+                    .level = child_level,
+                    .fold_key = all_fk,
+                    .fold_is_folded = !show_all,
+                    .fold_rail = .middle,
+                    .in_group = in_group,
+                    .outer_rail = outer,
+                    .text = action,
+                    .source_id = tool_fk,
+                    .source_offset = out_row_idx,
+                });
+                out_row_idx += 1;
+            }
+            if (omitted > 0 and i == (if (from_tail) @as(usize, 0) else cap)) {
+                try visual_rows.append(ca, .{
+                    .vkind = .tool_output,
+                    .turn_num = turn_num,
+                    .level = child_level,
+                    .fold_rail = .middle,
+                    .in_group = in_group,
+                    .outer_rail = outer,
+                    .text = if (lang == .zh) try ca.print("… {d} 行未保留", .{omitted}) else try ca.print("… {d} {s} omitted", .{ omitted, if (omitted == 1) "line" else "lines" }),
+                    .source_id = tool_fk,
+                    .source_offset = out_row_idx,
+                });
+                out_row_idx += 1;
+            }
+            if (i == cap) break;
+            const oln = lines_slice[first + i];
             const o_owned = try ca.dupe(u8, oln.text);
             const wrapped = try wrapTextWithLinks(l0, ca, state.io_opt, ws_abs, &state.path_exists_cache, o_owned, out_w);
             for (wrapped) |wrow| {
@@ -1146,41 +1166,7 @@ fn emitToolItem(
                 out_row_idx += 1;
             }
         }
-        if (hidden > 0 and !from_tail) {
-            const bot_hint: []const u8 = if (out_count <= cap)
-                ""
-            else if (state.language() == .zh)
-                (if (out_w >= 31) " · Enter 展开全部" else if (out_w >= 26) " · Enter 展开" else if (out_w >= 21) " · Enter" else "")
-            else
-                (if (out_w >= 35) " · Enter: show all" else if (out_w >= 24) " · Enter" else "");
-            try visual_rows.append(ca, .{
-                .vkind = .tool_output,
-                .turn_num = turn_num,
-                .level = child_level,
-                .fold_key = if (out_count > cap) all_fk else null,
-                .fold_is_folded = true,
-                .fold_rail = .middle,
-                .in_group = in_group,
-                .outer_rail = outer,
-                .text = if (state.language() == .zh) try ca.print("… 还有 {d} 行{s}", .{ hidden, bot_hint }) else try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", bot_hint }),
-                .source_id = tool_fk,
-                .source_offset = out_row_idx,
-            });
-        } else if (show_all and out_count > Layout.tool_output_cap_lines) {
-            try visual_rows.append(ca, .{
-                .vkind = .tool_output,
-                .turn_num = turn_num,
-                .level = child_level,
-                .fold_key = all_fk,
-                .fold_is_folded = false,
-                .fold_rail = .footer,
-                .in_group = in_group,
-                .outer_rail = outer,
-                .text = "▴ show less",
-                .source_id = tool_fk,
-                .source_offset = out_row_idx,
-            });
-        } else if (cap > 6) {
+        if (extra == 0 and cap > 6) {
             try visual_rows.append(ca, .{
                 .vkind = .tool_output,
                 .turn_num = turn_num,
@@ -1191,7 +1177,7 @@ fn emitToolItem(
                 .in_group = in_group,
                 .outer_rail = outer,
                 .no_focus = true,
-                .text = "▴ collapse",
+                .text = lang.text("Collapse output", "收起输出"),
                 .source_id = tool_fk,
                 .source_offset = out_row_idx,
             });
@@ -1274,7 +1260,9 @@ pub fn formatToolRowText(ca: std.mem.Allocator, ln: *const md_mod.RenderedLine) 
     if (ln.diff_added != null or ln.diff_removed != null) {
         try w.writer.print(" · +{d} −{d}", .{ ln.diff_added orelse 0, ln.diff_removed orelse 0 });
     }
-    if (ln.exit_code) |ec| try w.writer.print(" · exit {d}", .{ec});
+    if (ln.exit_code) |ec| {
+        if (ec != 0) try w.writer.print(" · exit {d}", .{ec});
+    }
     if (ln.kind != .tool_running) {
         if (ln.duration_ms) |d| {
             var dbuf: [32]u8 = undefined;
@@ -2819,7 +2807,7 @@ pub fn rebuildTailRowsFor(
                     .in_group = at.in_group,
                     .outer_rail = outer,
                     .no_focus = true,
-                    .text = "▴ collapse thinking",
+                    .text = state.language().text("Collapse thinking", "收起思考"),
                     .source_id = at.think_fk,
                     .source_offset = tail_body_rows,
                 });
@@ -3234,7 +3222,7 @@ fn ensureRowVisible(state: *TuiAppState, idx: usize) void {
 }
 
 /// Moves block focus to the previous (`dir < 0`) or next (`dir > 0`) foldable block.
-/// Entering focus mode selects the most recent block. Returns false when nothing is foldable.
+/// Prefer the last visible block when inspecting history, then fall back to the latest block.
 pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     const cache = &state.row_cache;
     var cur: ?u64 = null;
@@ -3246,6 +3234,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     var last: ?u64 = null;
     var last_row: usize = 0;
     var passed_cur = false;
+    var visible: ?state_mod.FocusableItem = null;
 
     const stable_len = stableRowsOf(cache).len;
     const segs = [_]struct { items: []const state_mod.FocusableItem, base: usize }{
@@ -3259,6 +3248,9 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             const global_row = seg.base + it.row;
             last = k;
             last_row = global_row;
+            if (global_row >= cache.last_scroll_offset and global_row < cache.last_scroll_offset + cache.last_vis_body_h) {
+                visible = .{ .key = k, .row = global_row, .folded = it.folded };
+            }
             if (state.focus_key) |fk| {
                 if (k == fk) {
                     cur = k;
@@ -3277,6 +3269,10 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
         }
     }
     const target_row: usize = if (cur == null) blk: {
+        if (visible) |item| {
+            state.focus_key = item.key;
+            break :blk item.row;
+        }
         state.focus_key = last orelse return false;
         break :blk last_row;
     } else if (dir < 0) blk: {
@@ -3620,8 +3616,7 @@ test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and 
     try std.testing.expectEqualStrings("Check this repository file URL:", url_rows[0][0].text);
     try std.testing.expectEqualStrings("https://raw.githubusercontent.com/org/repo/main/src/tui.zig", url_rows[1][0].text);
 
-    // 6. Check both sides of the 35-cell tool hint threshold. In the workbench
-    // the rail sits in the margin, leaving just one trailing cell inside the card.
+    // 6. Output controls stay actionable at narrow widths without claiming Enter.
     var narrow = TuiAppState.init(false);
     defer narrow.deinit(gpa);
     narrow.focus_layout = true;
@@ -3639,13 +3634,13 @@ test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and 
             .valid = true,
         };
         try rebuildVisualRowCache(gpa, &narrow, nkey, card_w - 2, card_w);
-        const expected = if (card_w < 36) "· Enter" else "· Enter: show all";
+        const expected = "Show 5 more lines";
         var saw_hint = false;
         for (0..cacheTotalRows(&narrow.row_cache)) |ri| {
             const vr = cacheVisualRowAt(&narrow.row_cache, ri);
-            if (vr.vkind == .tool_output and std.mem.startsWith(u8, vr.text, "… ")) {
+            if (vr.vkind == .tool_output and vr.fold_key != null) {
                 try std.testing.expect(utf8DisplayWidth(vr.text) <= card_w - 1);
-                try std.testing.expect(std.mem.endsWith(u8, vr.text, expected));
+                try std.testing.expectEqualStrings(expected, vr.text);
                 saw_hint = true;
             }
         }

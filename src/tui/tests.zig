@@ -2206,7 +2206,7 @@ test "expanded long tool/thinking block renders clickable bottom collapse footer
     syncViewSubModes(&h.state, .verbose);
     try h.render();
 
-    const foot_row = (try findRowContaining(gpa, &h.vx.screen, "╰─ ▴ collapse")).?;
+    const foot_row = (try findRowContaining(gpa, &h.vx.screen, "╰─ Collapse output")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 8,
         .row = @intCast(foot_row),
@@ -2263,7 +2263,7 @@ test "tui_mouse defaults to true, hydrates via applyConfigPayload, and removed s
     defer state.deinit(gpa);
 
     try std.testing.expect(state.mouse_enabled);
-    try std.testing.expect(state.applied_mouse_enabled);
+    try std.testing.expect(state.applied_mouse_enabled == true);
 
     const parsed_off = try std.json.parseFromSlice(std.json.Value, gpa, "{\"tui_mouse\":false}", .{});
     defer parsed_off.deinit();
@@ -3352,7 +3352,7 @@ fn rpcEvent(h: *TestRenderHarness, json: []const u8) !void {
     try handleRpcEvent(std.testing.allocator, &h.state, &h.client, json);
 }
 
-test "tool row shows exit, duration; shell output keeps the last 10 lines and Enter on focus shows all" {
+test "tool row skips exit zero, keeps duration; shell output keeps the last 10 lines and Enter on focus shows all" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 100, 40);
@@ -3364,12 +3364,12 @@ test "tool row shows exit, duration; shell output keeps the last 10 lines and En
     syncViewSubModes(&h.state, .verbose);
     try h.render();
     const tool_r = (try findRowContaining(gpa, &h.vx.screen, "▾ $ bash make test")).?;
-    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "exit 0")) != null);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "exit 0")) == null);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "1.2s")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L05"));
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L06")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L15")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… 5 more lines")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Show 5 earlier lines")) != null);
 
     // Alt+Up focuses the most recent foldable block; walk to the "more lines" row and Enter shows all.
     var guard: usize = 0;
@@ -3382,7 +3382,7 @@ test "tool row shows exit, duration; shell output keeps the last 10 lines and En
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L01")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "show less")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Show less")) != null);
 }
 
 test "block focus: Alt+Down enters, Enter/Space toggle, Esc and printable keys leave" {
@@ -3538,7 +3538,7 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     const kv_fill = (try findCellAtText(gpa, &h.vx.screen, cache_row, "█")).?;
     try std.testing.expectEqual(tokens.accent, kv_fill.style.fg);
 
-    // 4. Jobs tab: colored status pills (running -> ok/bg_ok_soft, exit:2 -> err/bg_err_soft)
+    // 4. Jobs tab: colored status pills (running -> ok/bg_ok_soft, exit 2 -> err/bg_err_soft)
     h.state.req_jobs_list = 91;
     try handleRpcEvent(
         gpa,
@@ -3548,8 +3548,8 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     );
     h.state.panel.openTab(.jobs);
     try h.render();
-    const j2_row = (try findRowContaining(gpa, &h.vx.screen, "exit:2")).?;
-    const exit2_cell = (try findCellAtText(gpa, &h.vx.screen, j2_row, "exit:2")).?;
+    const j2_row = (try findRowContaining(gpa, &h.vx.screen, "exit 2")).?;
+    const exit2_cell = (try findCellAtText(gpa, &h.vx.screen, j2_row, "exit 2")).?;
     try std.testing.expectEqual(tokens.err, exit2_cell.style.fg);
     try std.testing.expectEqual(tokens.bg_err_soft, exit2_cell.style.bg);
 

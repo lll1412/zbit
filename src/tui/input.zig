@@ -106,8 +106,7 @@ pub fn handleMouseEventWithClient(
 ) !void {
     if (state.preview != null) return;
     if (!state.mouse_enabled) {
-        state.mouse_press_col = null;
-        state.mouse_press_row = null;
+        state.clearMousePress();
         return;
     }
     state.last_mouse_col = mouse.col;
@@ -180,14 +179,13 @@ pub fn handleMouseEventWithClient(
                 state.mouse_press_row == null or
                 state.mouse_press_col.? != mouse.col or
                 state.mouse_press_row.? != mouse.row;
-            state.mouse_press_col = null;
-            state.mouse_press_row = null;
-            state.mouse_drag_moved = false;
+            state.clearMousePress();
             if (!was_drag and !mouse.mods.ctrl and !mouse.mods.alt) {
                 const target = state_mod.mouseTarget(state, mouse.row, mouse.col);
                 switch (target) {
                     .none => {},
                     .reference => {
+                        if (state.focus_key != null) leaveInspection(state);
                         try insertSanitizedText(l0, state, "@");
                         if (client_opt) |client| maybeRefreshAtWorkspaceFiles(l0, client, state);
                         state.immediate_render_needed = true;
@@ -261,6 +259,11 @@ pub fn handleMouseEventWithClient(
                             return;
                         }
                         if (hit.fold_key) |fk| {
+                            // A click must not leave Enter bound to a different step.
+                            if (state.focus_key != fk) {
+                                state.focus_key = null;
+                                state.follow_before_inspect = false;
+                            }
                             try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
                             if (hit.fold_is_folded) layout_mod.anchorExpansion(state, fk);
                             state.immediate_render_needed = true;
@@ -750,6 +753,7 @@ pub fn handleKeyPress(
         return;
     }
     try handleKeyPressInner(l0, vx, tty_w, client, state, key);
+    if (state.focus_key != null and state.completingDraft()) leaveInspection(state);
     syncSlashArgLivePreview(l0, state);
     if (!followed_background and state.usesTerminalBackground()) {
         vx.queryColor(tty_w, .bg) catch {};
@@ -1405,8 +1409,9 @@ fn handleKeyPressInner(
         return;
     }
 
-    // Ctrl+L: force redraw
+    // Ctrl+L also recovers terminals that stopped sending focus reports.
     if (key.matches('l', .{ .ctrl = true })) {
+        if (state.mouse_enabled) state.applied_mouse_enabled = null;
         state.invalidatePathCache();
         vx.queueRefresh();
         return;
@@ -3227,6 +3232,7 @@ pub fn handlePastedText(l0: std.mem.Allocator, client: *serve.Client, state: *Tu
         if (pastedImagePath(state, raw_txt)) |path| return state.insertImage(l0, path);
     }
     try state_mod.insertPastedText(l0, state, raw_txt);
+    if (state.focus_key != null and state.completingDraft()) leaveInspection(state);
     maybeRefreshResumeSessionsList(l0, client, state);
     maybeRefreshAtWorkspaceFiles(l0, client, state);
 }
@@ -3736,6 +3742,7 @@ fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vax
     }
     const go_up = key.matches(vaxis.Key.up, .{ .alt = true });
     if (go_up or key.matches(vaxis.Key.down, .{ .alt = true })) {
+        if (state.completingDraft()) return true;
         if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll;
         if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setFeedback(.transient, state.language().text("No foldable blocks", "没有可折叠的内容"));
         return true;

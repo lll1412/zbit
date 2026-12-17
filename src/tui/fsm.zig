@@ -378,6 +378,16 @@ fn canon(in: State) State {
         s.draft_saved = false;
         s.qwait = false;
     }
+    // An active completion and a selected transcript row cannot both own Enter.
+    if (s.block and !s.dismissed and s.qf == .none and s.base == .main and s.overlay == .none) {
+        switch (s.composer) {
+            .s1, .s1o, .sx, .arg => s.block = false,
+            .at => if (s.layout == .focus) {
+                s.block = false;
+            },
+            else => {},
+        }
+    }
     if (s.layout != .focus or isRunning(s)) s.qwait = false;
     switch (s.base) {
         .rewind_turns, .rewind_mode, .rewind_clear, .rewind_scope, .rewind_confirm, .pick_providers, .prov_detail, .prov_confirm, .setup_name, .agents => {},
@@ -1952,7 +1962,7 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .alt_enter, .ch_s => {
-                    if (!running) return one(s, .none);
+                    if (!running or (s.attach and !s.aprev)) return one(s, .none);
                     s.queue -= 1;
                     s.qact = .follow;
                     s.hist = true;
@@ -1965,7 +1975,7 @@ fn mainKey(s0: State, e: Event) Out {
                         return one(s, .none);
                     }
                     if (s.qact == .steer) {
-                        if (!running) return one(s, .none);
+                        if (!running or (s.attach and !s.aprev)) return one(s, .none);
                         s.queue -= 1;
                         s.qact = .follow;
                         s.hist = true;

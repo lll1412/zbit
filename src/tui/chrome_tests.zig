@@ -928,6 +928,132 @@ test "focus queue: show actual selected item, never label a removal as edit" {
     try std.testing.expectEqualStrings("first", h.state.queue.items.items[0].text);
 }
 
+test "command UX: completion never arms a hidden step behind the menu" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = false;
+    h.state.panel.fieldPtr(.language).selected_opt = 1;
+    try h.state.md.appendUserMessage(h.alloc, "inspect");
+    try h.state.md.appendToolStartWithId(h.alloc, "a", "read");
+    try h.state.md.appendToolEndWithId(h.alloc, "a", "read", false, "one");
+    try h.render();
+    try press(&h, .{ .codepoint = '/', .text = "/" });
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    try std.testing.expect(h.vx.screen.cursor_vis);
+    try std.testing.expect(!try h.screenHas("▌"));
+    try std.testing.expect(!try h.screenHas("Enter Expand"));
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try h.render();
+    try std.testing.expect(h.vx.screen.cursor_vis);
+    try std.testing.expect(h.state.focus_key == null);
+    try std.testing.expectEqualStrings("/compact ", h.state.composer.items);
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    try std.testing.expect(!h.vx.screen.cursor_vis);
+    try std.testing.expect(try h.screenHas("▌"));
+    try std.testing.expect(try h.screenHas("Enter Expand"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try h.render();
+    try std.testing.expect(h.vx.screen.cursor_vis);
+    try std.testing.expectEqualStrings("/compact ", h.state.composer.items);
+}
+
+test "command UX: hide successful exit codes and keep failures visible" {
+    const gpa = std.testing.allocator;
+    for (0..2) |locale| {
+        var h = try Harness.init(gpa, std.testing.io, 100, 30);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.panel.fieldPtr(.language).selected_opt = locale;
+        h.state.setGlobalDetailFold(.expanded);
+        try h.state.md.appendUserMessage(gpa, "run tests");
+        try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"zig version\",\"is_error\":false,\"duration_ms\":1234,\"exit_code\":0,\"content\":\"0.17.1\"}}");
+        try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c2\",\"name\":\"bash\",\"args_summary\":\"zig build test\",\"is_error\":true,\"exit_code\":2,\"content\":\"test failed\"}}");
+        try h.render();
+        const lang = h.state.language();
+        try std.testing.expect(try h.screenHas("zig version"));
+        try std.testing.expect(try h.screenHas("1.2s"));
+        try std.testing.expect(!try h.screenHas(lang.text("exit 0", "退出 0")));
+        try std.testing.expect(try h.screenHas(lang.text("exit 2", "退出 2")));
+    }
+}
+
+test "command UX: only the selected output owns Enter, and the draft survives mouse and keyboard" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "bash", "read" }) |tool| {
+        var h = try Harness.init(gpa, std.testing.io, 100, 40);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.setGlobalDetailFold(.expanded);
+        try h.state.md.appendUserMessage(gpa, "show output");
+        try h.state.md.appendToolStartWithId(gpa, "c1", tool);
+        try h.state.md.appendToolEndWithId(gpa, "c1", tool, false, "first\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\nlast");
+        try h.state.md.feedText(gpa, "Done.\n");
+        try h.render();
+        try std.testing.expect(try h.screenHas("Alt+↑↓ 选择"));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expect(h.state.focus_key == null);
+        try h.state.composer.appendSlice(gpa, "draft");
+        h.state.cursor = h.state.composer.items.len;
+        try h.render();
+        const shell = std.mem.eql(u8, tool, "bash");
+        const hidden = if (shell) "first" else "last";
+        const label = if (shell) "展开上方 3 行" else "展开下方 3 行";
+        try std.testing.expect(!try h.screenHas(hidden));
+        try std.testing.expect(!try h.screenHas("Enter 展开"));
+        try std.testing.expect(h.vx.screen.cursor_vis);
+        const more = try locate(&h, label);
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        try std.testing.expect(!h.vx.screen.cursor_vis);
+        try std.testing.expect(try h.screenHas("Enter 展开"));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expect(try h.screenHas(hidden));
+        try std.testing.expect(try h.screenHas("Enter 收起"));
+        try std.testing.expectEqual(more, try locate(&h, "收起输出"));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expectEqual(more, try locate(&h, label));
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try h.render();
+        try std.testing.expect(h.vx.screen.cursor_vis);
+        try clickAt(&h, more.col, more.row);
+        try h.render();
+        try std.testing.expect(try h.screenHas(hidden));
+        const less = try locate(&h, "收起输出");
+        try clickAt(&h, less.col, less.row);
+        try h.render();
+        try std.testing.expect(!try h.screenHas(hidden));
+        try std.testing.expectEqualStrings("draft", h.state.composer.items);
+        try std.testing.expectEqual(@as(usize, 5), h.state.cursor);
+    }
+}
+
+test "command UX: distinguish truncated content from expandable output" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 90, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.setGlobalDetailFold(.expanded);
+    try h.state.md.appendUserMessage(gpa, "show partial results");
+    try h.state.md.appendToolStartWithId(gpa, "c1", "bash");
+    try h.state.md.appendToolEndWithId(gpa, "c1", "bash", false, "01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12");
+    for (h.state.md.lines.items) |*ln| {
+        if (ln.kind == .tool_ok) ln.output_total = 25;
+    }
+    try h.render();
+    const more = try locate(&h, "展开上方 2 行");
+    try clickAt(&h, more.col, more.row);
+    try h.render();
+    const lost = try locate(&h, "13 行未保留");
+    try std.testing.expect(state_mod.mouseTarget(&h.state, @intCast(lost.row), @intCast(lost.col)) == .none);
+    try std.testing.expect(!try h.screenHas("展开全部"));
+    try std.testing.expect(try h.screenHas("收起输出"));
+}
+
 test "focus inspection: return to live only if previously following" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 100, 26);
@@ -943,7 +1069,7 @@ test "focus inspection: return to live only if previously following" {
         try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
         try std.testing.expect(h.state.focus_key != null);
         try h.render();
-        try std.testing.expect(try h.screenHas("Enter 切换"));
+        try std.testing.expect(try h.screenHas("Enter 展开"));
         try press(&h, .{ .codepoint = vaxis.Key.escape });
         try std.testing.expectEqual(follow, h.state.auto_scroll);
         try std.testing.expect(h.state.focus_key == null);
@@ -1139,6 +1265,9 @@ test "focus live rows: queue mode, spinner, job duration and telemetry cannot mo
     h.state.jobs.items[0].elapsed_ms = 60000;
     h.state.jobs.items[0].pgid = 12345678;
     h.state.jobs.items[0].running = false;
+    try h.render();
+    try std.testing.expect(try h.screenHas("已完成"));
+    try std.testing.expect(!try h.screenHas("退出 0"));
     h.state.jobs.items[0].exit_code = 127;
     try h.render();
     try std.testing.expectEqual(cmd, try locate(&h, "example-task"));
