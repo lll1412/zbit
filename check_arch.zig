@@ -120,6 +120,22 @@ fn declPubToken(tree: *const std.zig.Ast, decl_node: std.zig.Ast.Node.Index) ?st
     return null;
 }
 
+// Color construction, interpolation and terminal inversion belong to the theme.
+// Match field writes, not reads or switch arms such as .rgb => |rgb|.
+fn componentColor(tree: *const std.zig.Ast, ti: usize) bool {
+    const tags = tree.tokens.items(.tag);
+    if (tags[ti] != .identifier) return false;
+    const id = tree.tokenSlice(@intCast(ti));
+    inline for (.{ "rgbFromUint", "rgbFromSpec", "mixRgbColor", "gradientRgb", "breatheColor" }) |name| {
+        if (std.mem.eql(u8, id, name)) return true;
+    }
+    if (ti == 0 or tags[ti - 1] != .period or tags[ti + 1] != .equal) return false;
+    if (std.mem.eql(u8, id, "reverse") or std.mem.eql(u8, id, "dim") or std.mem.eql(u8, id, "rgb")) return true;
+    // A color index is a single-field union literal. List items and hits also have an index.
+    return std.mem.eql(u8, id, "index") and ti >= 2 and tags[ti - 2] == .l_brace and
+        ti + 3 < tags.len and tags[ti + 3] == .r_brace;
+}
+
 fn checkFileAst(io: std.Io, gpa: std.mem.Allocator, src_dir: std.Io.Dir, rule: FileRule) !usize {
     const raw = try src_dir.readFileAlloc(io, rule.name, gpa, .limited(4 * 1024 * 1024));
     defer gpa.free(raw);
@@ -194,8 +210,14 @@ fn checkFileAst(io: std.Io, gpa: std.mem.Allocator, src_dir: std.Io.Dir, rule: F
 
     // 3. Token-stream banned API scan (immune to comments and string literals)
     const tok_tags = tree.tokens.items(.tag);
+    const component = (std.mem.startsWith(u8, rule.name, "tui/") or std.mem.eql(u8, rule.name, "tui.zig")) and
+        !std.mem.eql(u8, rule.name, "tui/theme.zig") and !std.mem.endsWith(u8, rule.name, "tests.zig");
     for (0..tok_tags.len) |ti| {
         const tok: std.zig.Ast.TokenIndex = @intCast(ti);
+        if (component and componentColor(&tree, ti)) {
+            std.debug.print("ARCH FAIL {s}:{d}: use a theme role instead of `{s}`\n", .{ rule.name, tokenLine(&tree, tok), tree.tokenSlice(tok) });
+            violations += 1;
+        }
         if (matchBannedSeq(&tree, tok_tags, ti, &.{
             .{ .tag = .identifier, .text = "DebugAllocator" },
         })) {

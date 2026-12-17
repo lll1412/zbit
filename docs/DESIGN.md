@@ -924,7 +924,11 @@ TUI 通过 `serve.zig` 与会话交互。工作台将设置、审批等需要独
 
 #### 5. TUI 设计系统与渲染细节
 
-- **配色**。`system` 跟随终端，另有 `dark`、`light`、`tokyonight`、`catppuccin`、Atom One Light（`atom_one_light`）、Atom One Dark（`atom_one_dark`）。代码、差异、状态和错误使用主题语义色。`NO_COLOR` 控制无色模式。
+- **配色**。`system` 跟随终端，另有 `dark`、`light`、`tokyonight`、`catppuccin`、Atom One Light（`atom_one_light`）、Atom One Dark（`atom_one_dark`）。界面用色统一由 `src/tui/theme.zig` 提供。经典布局和工作台遵循相同规则。
+  - 组件按用途取色。正文、边框、选中行、弹层、遮罩、代码与差异高亮、状态和自定义光标都使用当前主题。退出摘要回到 shell 画布，按 `system` 取色。选中项使用 `selection_bg`，禁止把文字颜色挪作底色。渐变、动效、混色和对比度校正都由主题实现。图片像素保留原色。
+  - 固定主题在编译期生成真彩和 256 色调色板。`system` 收到 OSC 11 后按实际背景和色深缓存配色，保留终端画布。未收到回复或设置了 `NO_COLOR` 时沿用终端前景和背景，仅在无色模式下使用反色和弱化属性。
+  - 按最终颜色检查可读性。正文和操作文字在对应底色上的对比度至少为 4.5∶1，遮罩后暂不可操作的内容和装饰线单独处理。256 色使用标准色立方与灰阶，跳过终端可自定义的前 16 色。差异词底色与行底色重合时加粗并加下划线。
+  - `zig build check-arch` 检查组件直接构造颜色、混色、反色或弱化的代码。`zig build test-all -Doptimize=Debug` 还会核对主题配色、对比度以及会话和设置面板的单元格样式。
 - **CJK 宽度与流式完整内联/表格 Markdown**：所有中文/Unicode 截断经 `uucode` 字形簇 + EastAsianWidth 计算；支持代码块语言高亮、嵌套行内格式（如斜体中嵌套行内代码 ``*这是 `test`*``）与 Markdown 表格内部行内元素正确渲染，结合 `VisualRowCache` 实现长对话高速重绘。
 
 ---
@@ -1410,7 +1414,7 @@ zig build -Doptimize=ReleaseFast       # 生产构建
 - A6 `Ctrl+G` 用 `$VISUAL`/`$EDITOR`（回退 vi）编辑草稿；挂起/恢复 vaxis（含鼠标、粘贴、kitty、焦点上报）。
 - A7 通知：`tui.notify = auto|osc9|bell|off`，启用 CSI ?1004 焦点上报，仅在终端失焦时于回合结束/approval/question/错误时发送（auto=OSC 9+BEL）。
 - A8 `Ctrl+P` 配置面板：model/provider 行不再随 ←/→ 变化，`Enter` 打开选择器；所有修改给出明确提示（`shimmer: off`、`model → <id>`、`view: verbose`）。
-- A9 `system` 主题（默认）：OSC 11 查询背景（超时回退 dark）选 light/dark 调色板，不绘制显式画布背景，前景/背景对比度 ≥4.5:1；显式 `dark`/`light` 不变。
+- A9 `system` 主题（默认）：OSC 11 返回前继承终端前景和背景，收到回复后根据实际背景选择明暗配色，画布继续跟随终端。
 - A10 `Alt+Enter`：运行中且 composer 非空时以非默认队列模式发送（steer↔follow_up），否则仍为换行；运行中 `Esc` 中断并把仍排队的 follow_up 放回 composer（草稿在前，空行连接）；`Ctrl+Q` 队列编辑保留。
 - A11 窄宽适配：面板页脚、弹窗、提示按宽度降级。
 
@@ -1424,7 +1428,7 @@ zig build -Doptimize=ReleaseFast       # 生产构建
 
 1. **7 套主题与实时预览（`src/tui/theme.zig` + `src/ext.zig` + `src/tui/{state,input,render}.zig`）**：
    - 主题从终端默认配色扩展为 7 项，当前列表见 [TUI 设计系统与渲染细节](#5-tui-设计系统与渲染细节)。
-   - 新增语义色槽：`bg_card_header`、`accent_alt`、`border_focus`、软底色（`bg_ok_soft`/`bg_warn_soft`/`bg_err_soft`/`bg_accent_soft`）、diff 底色与词级高亮（`bg_diff_add`/`bg_diff_del`/`bg_diff_add_word`/`bg_diff_del_word`）、思考档位色（`effort_off/low/med/high/xhigh`）以及 `gradientRgb` / `effortColor` / `permColor` / `permSoftBg` 辅助函数；
+   - 新增语义色槽：`bg_card_header`、`accent_alt`、`border_focus`、软底色（`bg_ok_soft`/`bg_warn_soft`/`bg_err_soft`/`bg_accent_soft`）、diff 底色与词级高亮（`bg_diff_add`/`bg_diff_del`/`bg_diff_add_word`/`bg_diff_del_word`）、思考档位色（`effort_off/low/med/high/xhigh`）以及主题内部的渐变与状态样式。
    - `Ctrl+P` 配置面板按 Enter 打开主题选择器，按 `↑↓` 实时更新 `state.theme_mode` 预览，`Esc`/`Ctrl+P` 取消回退原主题，`Enter` 确认后通过 `config/set` 持久化。
 2. **欢迎屏与宽屏可折叠右侧边栏（`src/tui/chrome.zig` + `src/tui/sidebar.zig` + `src/tui/chrome_data.zig`）**：
    - 欢迎屏改为居中布局：5 行水平真彩渐变 `ZBIT` 块状字标 + `[v0.2.0]` 徽章 + 宽屏双栏圆角 Bento 卡片（`◈ Workspace` 与 `◷ Recent & Keys` 按键芯片），窄屏（`<76` 列）堆叠与矮屏（`<18` 行）单行紧凑降级；

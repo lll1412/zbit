@@ -20,7 +20,6 @@ const DefaultStrings = theme.DefaultStrings;
 const formatCompactTokens = theme.formatCompactTokens;
 const formatDurationCompact = theme.formatDurationCompact;
 const formatProgressBar = theme.formatProgressBar;
-const mixRgbColor = theme.mixRgbColor;
 const utf8DisplayWidth = theme.utf8DisplayWidth;
 const wrapTextToWidth = theme.wrapTextToWidth;
 const truncateUtf8ToWidth = theme.truncateUtf8ToWidth;
@@ -76,10 +75,6 @@ pub fn renderShimmerText(
     }
     const period: usize = @max(@as(usize, 14), total_cp + 10);
     const center: usize = phase % period;
-    const base_fg: vaxis.Color = tokens.fg_secondary;
-    const mid_fg: vaxis.Color = tokens.accent;
-    const peak_fg: vaxis.Color = tokens.fg_primary;
-
     var col: u16 = col_off;
     var idx: usize = 0;
     var i: usize = 0;
@@ -89,12 +84,7 @@ pub fn renderShimmerText(
         const ch = text[i..next_i];
         const dist = if (idx >= center) idx - center else center - idx;
         var st = base_style;
-        st.fg = if (dist <= 2)
-            mixRgbColor(mid_fg, peak_fg, @intCast(2 - dist), 2)
-        else if (dist < 6)
-            mixRgbColor(base_fg, mid_fg, @intCast(6 - dist), 4)
-        else
-            base_fg;
+        st.fg = tokens.shimmerColor(dist);
         _ = win.printSegment(.{ .text = ch, .style = st }, .{ .row_offset = row_off, .col_offset = col });
         col +|= win.gwidth(ch);
         i = next_i;
@@ -267,11 +257,11 @@ fn paintFoldBandBackground(
         tokens.border_focus
     else if (vr.vkind == .thinking_header)
         (if (vr.is_active and state.shimmer_enabled and tokens.mode != .no_color)
-            theme.breatheColor(tokens.accent_alt, tokens.accent, state.shimmer_phase, 10)
+            tokens.pulse(.thinking, state.shimmer_phase)
         else
             tokens.accent_alt)
     else if (vr.is_active and state.shimmer_enabled and tokens.mode != .no_color)
-        theme.breatheColor(tokens.border_focus, tokens.accent, state.shimmer_phase, 10)
+        tokens.pulse(.tool, state.shimmer_phase)
     else if (vr.level == 2)
         tokens.err
     else
@@ -656,7 +646,7 @@ fn renderTimelineToolCard(
     const rail_fg: vaxis.Color = if (vr.level == 2)
         tokens.err
     else if (vr.level == 0 and state.shimmer_enabled and tokens.mode != .no_color)
-        theme.breatheColor(tokens.border_focus, tokens.accent, state.shimmer_phase, 10)
+        tokens.pulse(.tool, state.shimmer_phase)
     else
         tokens.border_focus;
 
@@ -1005,7 +995,7 @@ fn createRoundedPopupWindow(
 fn renderTinyTerminalNotice(win: vaxis.Window, tokens: ThemeTokens, msg: []const u8) void {
     if (win.height == 0 or win.width == 0) return;
     const shown = clipSliceToCols(win, msg, win.width);
-    const st: vaxis.Style = if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.warn, .bg = tokens.bg_card, .bold = true };
+    const st: vaxis.Style = if (tokens.mode == .no_color) tokens.selectionStyle() else .{ .fg = tokens.warn, .bg = tokens.bg_card, .bold = true };
     _ = win.printSegment(.{ .text = shown, .style = st }, .{ .row_offset = 0, .col_offset = 0, .wrap = .none });
 }
 
@@ -1042,7 +1032,7 @@ fn renderImagePreview(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
                 const glyph: []const u8 = if (!mono) "▀" else if (top[1] > 180) "█" else if (top[1] > 90) "▒" else " ";
                 area.writeCell(@intCast((area.width - cols) / 2 + col), @intCast((area.height - rows) / 2 + row), .{
                     .char = .{ .grapheme = glyph, .width = 1 },
-                    .style = if (mono) tokens.cardStyle() else .{ .fg = .{ .rgb = top }, .bg = .{ .rgb = bottom } },
+                    .style = tokens.imagePixelStyle(top, bottom),
                 });
             }
         }
@@ -1267,7 +1257,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 const index = q.viewport.scroll_offset + row;
                 const sel = index == q.viewport.selected;
                 const w = area.child(.{ .x_off = 1, .y_off = @intCast(row + 2), .width = comp_w - 1 - Layout.workbench_margin, .height = 1 });
-                const st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = if (sel) tokens.selection_bg else tokens.bg_card, .reverse = sel and tokens.mode == .no_color };
+                const st: vaxis.Style = if (sel) tokens.selectionStyle() else tokens.cardStyle();
                 w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
                 try drawField(fa, w, 0, 1, 8, try fa.print("{s} #{d}", .{ if (sel) Glyph.cursor else " ", index + 1 }), .{ .fg = if (sel) tokens.accent else tokens.fg_secondary, .bg = st.bg });
                 const first = std.mem.sliceTo(item.text, '\n');
@@ -1302,7 +1292,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             _ = strip_win.printSegment(.{
                 .text = qmsg,
                 .style = if (state.focus_layout and tokens.selection_bg == .default)
-                    .{ .reverse = true, .bold = true }
+                    tokens.selectionStyle()
                 else
                     .{ .fg = if (state.focus_layout and state.queue_action == .cancel) tokens.err else tokens.accent, .bg = tokens.selection_bg, .bold = true },
             }, .{});
@@ -1595,7 +1585,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         if (card_w > body_x) {
                             _ = row_win.printSegment(.{
                                 .text = clipSliceToCols(row_win, vr.text, card_w -| body_x),
-                                .style = .{ .fg = tokens.fg_subtle_text, .bg = row_bg, .dim = (tokens.mode == .no_color), .italic = true },
+                                .style = tokens.thinkingStyle(row_bg),
                             }, .{ .row_offset = 0, .col_offset = body_x, .wrap = .none });
                         }
                     }
@@ -1846,14 +1836,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     const is_sel = (idx == state.at_popup_vp.selected);
                     const row_bg: vaxis.Color = if (is_sel) tokens.selection_bg else tokens.bg_card;
                     const row_st: vaxis.Style = if (is_sel)
-                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+                        tokens.selectionStyle()
                     else
                         .{ .fg = tokens.fg_primary, .bg = row_bg };
                     const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
                     rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
 
                     var col: u16 = 0;
-                    const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel, state.focus_layout);
+                    const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel);
                     printSegAdv(rwin, Glyph.selection(is_sel), ptr_st, 0, &col, inner_w);
 
                     const pill_txt = if (cand.kind == .skill) "[skill]" else if (comp.imageExtension(cand.name)) "[image]" else "[file]";
@@ -1863,10 +1853,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     printSegAdv(rwin, pill_txt, pill_st, 0, &col, inner_w);
                     printSegAdv(rwin, " @", row_st, 0, &col, inner_w);
 
-                    const match_st: vaxis.Style = if (tokens.mode == .no_color)
-                        .{ .reverse = is_sel, .bold = true, .ul_style = .single }
-                    else
-                        .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
+                    const match_st = tokens.matchStyle(is_sel, row_bg);
                     printMatchedText(rwin, cand.name, at_q.query, row_st, match_st, 0, &col, inner_w);
 
                     if (cand.description.len > 0 and col + 4 < inner_w) {
@@ -1909,20 +1896,17 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 const is_sel = (idx == state.slash_popup_vp.selected);
                 const row_bg: vaxis.Color = if (is_sel) tokens.selection_bg else tokens.bg_card;
                 const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+                    tokens.selectionStyle()
                 else
                     .{ .fg = tokens.fg_primary, .bg = row_bg };
                 const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
                 rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
 
                 var col: u16 = 0;
-                const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel, state.focus_layout);
+                const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel);
                 printSegAdv(rwin, if (is_sel) " ▸ /" else "   /", ptr_st, 0, &col, inner_w);
 
-                const match_st: vaxis.Style = if (tokens.mode == .no_color)
-                    .{ .reverse = is_sel, .bold = true, .ul_style = .single }
-                else
-                    .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
+                const match_st = tokens.matchStyle(is_sel, row_bg);
                 const pill_bg = if (is_sel) row_bg else tokens.bg_card_header;
 
                 const item = menu.items[idx];
@@ -2092,9 +2076,6 @@ fn modalWindow(win: vaxis.Window, tokens: ThemeTokens, state: *TuiAppState, widt
                 const weak = cell.style.fg.eql(tokens.border) or cell.style.fg.eql(tokens.fg_muted);
                 cell.style = .{ .fg = if (weak) quiet else fg, .bg = bg };
                 cell.link = .{};
-            } else if (tokens.mode != .no_color) {
-                cell.style.dim = true;
-                cell.style.bold = false;
             }
             col += 1;
         }
@@ -2301,7 +2282,7 @@ fn renderDataPanel(fa: std.mem.Allocator, panel_win: vaxis.Window, tokens: Theme
                 .timeline => " 6 ",
             };
             const tstyle: vaxis.Style = if (is_cur)
-                tokens.activeTabStyle()
+                tokens.selectionStyle()
             else
                 .{ .fg = tokens.fg_secondary, .bg = hdr_bg };
             _ = tab_bar.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
@@ -2959,7 +2940,7 @@ fn renderComposerCard(
 
     const prompt_fg: vaxis.Color = if (state.focus_layout and state.is_running) tokens.fg_secondary else if (state.is_running) blk: {
         if (state.shimmer_enabled and tokens.mode != .no_color) {
-            break :blk theme.breatheColor(tokens.accent_alt, tokens.accent, state.shimmer_phase, 8);
+            break :blk tokens.pulse(.composer, state.shimmer_phase);
         }
         break :blk tokens.accent;
     } else if (tokens.mode == .no_color)
@@ -3168,17 +3149,14 @@ fn renderEditorPopup(fa: std.mem.Allocator, win: vaxis.Window, palette: ThemeTok
                 const is_sel = (idx == state.slash_arg_vp.selected);
                 const row_bg: vaxis.Color = if (is_sel) tokens.selection_bg else tokens.bg_card;
                 const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+                    tokens.selectionStyle()
                 else
                     .{ .fg = tokens.fg_primary, .bg = row_bg };
                 const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = @min(pop_win.width, @as(u16, @intCast(inner_w))), .height = 1 });
                 rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
 
-                const match_st: vaxis.Style = if (tokens.mode == .no_color)
-                    .{ .reverse = is_sel, .bold = true, .ul_style = .single }
-                else
-                    .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
-                const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel, state.focus_layout);
+                const match_st = tokens.matchStyle(is_sel, row_bg);
+                const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel);
                 const act_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
 
                 if (opt.right_meta.len > 0) {
@@ -3304,7 +3282,7 @@ fn renderCompletion(fa: std.mem.Allocator, win: vaxis.Window, tokens: ThemeToken
         const selected = index == vp.selected;
         const row = dock.child(.{ .y_off = @intCast(r), .width = inner, .height = 1 });
         const bg = if (selected) tokens.selection_bg else tokens.bg_card;
-        const st: vaxis.Style = if (selected and (tokens.mode == .no_color or vaxis.Color.eql(bg, tokens.bg_card))) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = bg, .bold = selected };
+        const st: vaxis.Style = if (selected) tokens.selectionStyle() else tokens.cardStyle();
         row.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
         const name = try fa.print("{s}{s}", .{ if (refs) "@" else "/", item.name });
         const detail = item.label.len > 0 and end_x >= desc_x + 6 and row.gwidth(name) + 4 <= desc_x;
@@ -3314,10 +3292,8 @@ fn renderCompletion(fa: std.mem.Allocator, win: vaxis.Window, tokens: ThemeToken
     }
 }
 
-fn selectorPointerStyle(tokens: ThemeTokens, row: vaxis.Style, bg: vaxis.Color, selected: bool, focus: bool) vaxis.Style {
+fn selectorPointerStyle(tokens: ThemeTokens, row: vaxis.Style, bg: vaxis.Color, selected: bool) vaxis.Style {
     if (tokens.mode == .no_color) return row;
-    // With no OSC 11 response the system theme has no selection background.
-    if (focus and selected and bg == .default) return .{ .reverse = true, .bold = true };
     return .{ .fg = if (selected) tokens.accent else tokens.fg_muted, .bg = bg, .bold = selected };
 }
 
@@ -4170,7 +4146,7 @@ pub fn renderApprovalPanel(
         const is_sel = (idx == ap.selected_opt);
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
@@ -4289,7 +4265,7 @@ fn renderApprovalPreviewHeader(
         const hcol: u16 = @intCast(w - hint_w);
         _ = hdr_win.printSegment(.{
             .text = mode_hint,
-            .style = if (tokens.mode == .no_color) .{ .dim = true } else .{ .fg = tokens.fg_muted, .bg = bg },
+            .style = tokens.mutedStyle(bg),
         }, .{ .col_offset = hcol });
     }
 }
@@ -4652,7 +4628,7 @@ pub fn renderQuestionPanel(
             (if (is_checked) "(●)" else "(○)");
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const qst: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
@@ -4677,7 +4653,7 @@ pub fn renderQuestionPanel(
         const ost: vaxis.Style = if (pq.other_active)
             .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true }
         else if (is_other_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const owin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
@@ -4750,7 +4726,7 @@ fn drawRewindScope(fa: std.mem.Allocator, win: vaxis.Window, t: ThemeTokens, sta
         const r = win.child(.{ .x_off = 0, .y_off = @intCast(row), .width = width, .height = 1 });
         if (!state.rewind_confirm) state.bindHit(r, 0, 0, width, .{ .kind = .rewind, .index = i, .key = 0, .request = @backingInt(state.rewind_step) });
         const bg = if (sel) t.selection_bg else t.bg_card;
-        const style: vaxis.Style = .{ .fg = t.fg_primary, .bg = bg, .reverse = sel and t.mode == .no_color };
+        const style: vaxis.Style = if (sel) t.selectionStyle() else t.cardStyle();
         r.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         try drawField(fa, r, 0, 1, 16, try fa.print("{s} {s}", .{ if (sel) Glyph.cursor else " ", label }), if (sel) .{ .fg = t.accent, .bg = bg, .bold = true } else style);
         if (width > 32) try drawField(fa, r, 0, if (width >= 60) 21 else 16, width - 8, meanings[i], style);
@@ -4874,7 +4850,7 @@ pub fn renderRewindPanel(
                 const is_sel = (idx == state.rewind_vp.selected);
                 const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
                 const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+                    tokens.selectionStyle()
                 else
                     tokens.cardStyle();
                 const draw_y: u16 = body_top + @as(u16, @intCast(r));
@@ -4973,7 +4949,7 @@ pub fn renderRewindPanel(
             const is_sel = (idx == @as(usize, @intFromBool(state.rewind_restore_files)));
             const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
             const row_st: vaxis.Style = if (is_sel)
-                (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+                tokens.selectionStyle()
             else
                 tokens.cardStyle();
             const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
@@ -5062,7 +5038,7 @@ pub fn renderAgentsModal(
         const is_sel = (idx == state.agents_vp.selected);
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const row_st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = mwin.width, .height = 1 });
@@ -5489,7 +5465,7 @@ fn renderConfigPicker(
         const is_sel = i == pk.vp.selected;
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const row_st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const draw_y: u16 = body_top + 1 + @as(u16, @intCast(r));
@@ -5498,7 +5474,7 @@ fn renderConfigPicker(
 
         var col: u16 = 0;
         const max_c = list_width;
-        const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel, state.focus_layout);
+        const ptr_st = selectorPointerStyle(tokens, row_st, row_bg, is_sel);
         printSegAdv(row_w, Glyph.selection(is_sel), ptr_st, 0, &col, max_c);
 
         const marker_x = if (state.focus_layout) (if (max_c >= 28) max_c - 8 else max_c - 2) else pw;
@@ -5932,7 +5908,7 @@ fn renderCtrlPConfigTab(
         const value_x: usize = @min(@as(usize, 21), pw * 3 / 5);
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const row_st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
@@ -6052,7 +6028,7 @@ fn renderCtrlPJobsTab(
         const cmd_raw = if (job.command.len > 0) job.command else job.label;
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const jst: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const jrow_y: u16 = body_top + 1 + @as(u16, @intCast(r));
@@ -6704,7 +6680,7 @@ fn renderCtrlPTimelineTab(
         const is_sel = (item.sel_idx != null and item.sel_idx.? == state.panel.timeline_vp.selected);
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const row_st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+            tokens.selectionStyle()
         else
             tokens.cardStyle();
         const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = @intCast(pw), .height = 1 });
@@ -7090,7 +7066,7 @@ fn renderKeycapHintLine(
 ) void {
     if (tokens.mode == .no_color) {
         var col = col_off;
-        printSegAdv(win, hint, .{ .dim = true }, row_off, &col, max_col);
+        printSegAdv(win, hint, tokens.mutedStyle(bg), row_off, &col, max_col);
         return;
     }
     const key_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = bg, .bold = true };
@@ -7125,7 +7101,7 @@ fn renderGaugeCells(
     const filled = (clamped * cells + 50) / 100;
     const bracket_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = tokens.fg_muted, .bg = bg };
     const fill_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = fill_fg, .bg = bg };
-    const empty_st: vaxis.Style = if (tokens.mode == .no_color) .{ .dim = true } else .{ .fg = tokens.fg_muted, .bg = bg };
+    const empty_st: vaxis.Style = tokens.mutedStyle(bg);
     printSegAdv(win, "[", bracket_st, row_off, col_ptr, max_col);
     for (0..cells) |idx| {
         printSegAdv(win, if (idx < filled) "█" else "░", if (idx < filled) fill_st else empty_st, row_off, col_ptr, max_col);

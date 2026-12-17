@@ -134,8 +134,10 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
             }
         }
     }
-    // Unknown terminal bg falls back to the dark palette on the default canvas.
+    // Before the reply, preserve the terminal foreground and background.
     const unknown = theme.systemTokens(false, null);
+    try std.testing.expectEqual(vaxis.Color.default, unknown.fg_primary);
+    try std.testing.expect(unknown.selectionStyle().reverse);
     try std.testing.expectEqual(vaxis.Color.default, unknown.bg_canvas);
     try std.testing.expectEqual(vaxis.Color.default, unknown.bg_surface);
     // Explicit dark/light keep painting their Warm Obsidian / Alabaster Ink canvas.
@@ -3249,11 +3251,11 @@ const ContrastReport = struct {
     detail: std.ArrayList(u8) = .empty,
 };
 
-/// Checks all text tokens against every surface a workbench screen can paint them on.
+/// Check text after the same terminal conversion used to present the frame.
 /// `canvas` is the real terminal background when the theme leaves the canvas to the terminal.
 fn contrastOf(gpa: std.mem.Allocator, rep: *ContrastReport, name: []const u8, t: theme.ThemeTokens, canvas: [3]u8) !void {
     const fgs = .{ "fg_primary", "fg_secondary", "fg_muted", "fg_subtle_text", "accent", "accent_alt", "link", "ok", "warn", "err", "code_keyword", "code_string", "code_number", "code_comment" };
-    const bgs = .{ "bg_canvas", "bg_input", "selection_bg", "bg_overlay" };
+    const bgs = .{ "bg_canvas", "bg_input", "selection_bg", "bg_overlay", "bg_surface", "bg_card", "bg_card_header" };
     inline for (fgs) |fgn| {
         inline for (bgs) |bgn| {
             const fg = @field(t, fgn);
@@ -3280,6 +3282,12 @@ fn contrastOf(gpa: std.mem.Allocator, rep: *ContrastReport, name: []const u8, t:
     // overlay card headers (`bg_card_header`) used by subagent cards, read-only badges, pills and modals.
     const SoftPair = struct { fg: []const u8, bg: []const u8 };
     const soft_pairs = [_]SoftPair{
+        .{ .fg = "fg_primary", .bg = "bg_diff_add_word" },
+        .{ .fg = "fg_primary", .bg = "bg_diff_del_word" },
+        .{ .fg = "fg_primary", .bg = "bg_diff_add" },
+        .{ .fg = "fg_primary", .bg = "bg_diff_del" },
+        .{ .fg = "ok", .bg = "bg_diff_add" },
+        .{ .fg = "err", .bg = "bg_diff_del" },
         .{ .fg = "fg_primary", .bg = "bg_err_soft" },
         .{ .fg = "fg_secondary", .bg = "bg_err_soft" },
         .{ .fg = "fg_muted", .bg = "bg_err_soft" },
@@ -3333,44 +3341,138 @@ fn xtermRgb(color: vaxis.Color) [3]u8 {
     return .{ cube[n / 36], cube[(n / 6) % 6], cube[n % 6] };
 }
 
-test "Atom One palettes preserve contrast and distinct surfaces in xterm-256" {
-    const gpa = std.testing.allocator;
-    var rep: ContrastReport = .{};
-    defer rep.detail.deinit(gpa);
-    for ([_]theme.ThemeMode{ .atom_one_light, .atom_one_dark }) |m| {
-        var t = theme.namedWorkbenchTokens(m);
+fn checkPalette(rep: *ContrastReport, state: *state_mod.TuiAppState, mode: theme.ThemeMode, terminal: ?[3]u8) !void {
+    var t = state.tokensFor(mode);
+    if (state.indexed_colors) {
         inline for (@typeInfo(theme.ThemeTokens).@"struct".field_names) |name| {
             const field = &@field(t, name);
             if (@TypeOf(field.*) == vaxis.Color and field.* == .rgb) field.* = .{ .rgb = xtermRgb(field.*) };
         }
-        try std.testing.expect(!t.bg_canvas.eql(t.bg_input));
-        try std.testing.expect(!t.bg_overlay.eql(t.bg_backdrop));
-        try std.testing.expect(!t.bg_overlay.eql(t.selection_bg));
-        try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
     }
-    if (rep.below_aa > 0) std.debug.print("{s}", .{rep.detail.items});
+    var buf: [80]u8 = undefined;
+    const label = try std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{
+        @tagName(mode), if (state.focus_layout) "workbench" else "classic", if (state.indexed_colors) "256" else "rgb",
+    });
+    try contrastOf(std.testing.allocator, rep, label, t, terminal orelse t.bg_canvas.rgb);
+    if (mode != .system) {
+        try std.testing.expect(!t.bg_canvas.eql(t.bg_input));
+        try std.testing.expect(t.ok.rgb[1] > t.ok.rgb[0]);
+        try std.testing.expect(t.err.rgb[0] > t.err.rgb[1]);
+        if (state.focus_layout) {
+            try std.testing.expect(!t.bg_overlay.eql(t.bg_backdrop));
+            try std.testing.expect(!t.bg_overlay.eql(t.selection_bg));
+        } else try std.testing.expect(!t.bg_card.eql(t.selection_bg));
+    }
+}
+
+test "palette contract: all terminal text pairs survive layout and xterm-256 conversion" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    var rep: ContrastReport = .{};
+    defer rep.detail.deinit(std.testing.allocator);
+    for ([_]bool{ true, false }) |focus| {
+        h.state.focus_layout = focus;
+        for ([_]bool{ false, true }) |indexed| {
+            h.state.indexed_colors = indexed;
+            for (h.state.panel.field(.theme).options) |name| {
+                const mode = theme.ThemeMode.fromStr(name).?;
+                if (mode != .system) {
+                    try checkPalette(&rep, &h.state, mode, null);
+                    continue;
+                }
+                for ([_]u24{ 0, 0x1E1E2E, 0x2E3440, 0xFFFFFF, 0xF8F8F8, 0xFAF7F2, 0x707070, 0x757575, 0x767676, 0x7A7A7A, 0x808080 }) |value| {
+                    const bg = vaxis.Color.rgbFromUint(value).rgb;
+                    h.state.chrome.system_bg = bg;
+                    h.state.chrome.system_light = theme.isLightBackground(bg);
+                    h.state.refreshSystemTokensCache();
+                    try checkPalette(&rep, &h.state, mode, bg);
+                }
+            }
+        }
+    }
+    try std.testing.expect(rep.pairs > 0);
+    if (rep.below_aa > 0) std.debug.print("\nUX-CONTRAST pairs={d} below_4.5={d} min={d:.2}\n{s}", .{ rep.pairs, rep.below_aa, rep.min_ratio, rep.detail.items });
     try std.testing.expectEqual(0, rep.below_aa);
 }
 
-test "UX metrics: contrast of workbench text tokens on canvas, input, selection and overlay surfaces" {
+test "palette contract: selection uses the configured surface" {
+    for ([_]u24{ 0x2E3440, 0xF8F8F8 }) |value| {
+        const bg = vaxis.Color.rgbFromUint(value).rgb;
+        const t = theme.systemTokens(theme.isLightBackground(bg), bg);
+        try std.testing.expectEqual(t.selection_bg, t.selectionStyle().bg);
+        try std.testing.expectEqual(t.fg_primary, t.selectionStyle().fg);
+    }
+    try std.testing.expect(theme.themeTokens(.no_color).selectionStyle().reverse);
+}
+
+// The renderer has already converted the entire frame to terminal colors.
+// Check roles independently so a foreground used as a fill also fails.
+fn checkFrame(h: *Harness) !void {
+    const t = h.state.tokens();
+    const fields = @typeInfo(theme.ThemeTokens).@"struct".field_names;
+    var ink: [fields.len]vaxis.Color = undefined;
+    var fills: [fields.len]vaxis.Color = undefined;
+    var inks: usize = 0;
+    var backgrounds: usize = 0;
+    inline for (fields) |name| {
+        const raw = @field(t, name);
+        if (@TypeOf(raw) == vaxis.Color) {
+            const c = if (h.state.indexed_colors) theme.indexedColor(raw) else raw;
+            if (comptime std.mem.startsWith(u8, name, "bg_") or std.mem.eql(u8, name, "selection_bg")) {
+                fills[backgrounds] = c;
+                backgrounds += 1;
+            } else {
+                ink[inks] = c;
+                inks += 1;
+            }
+        }
+    }
+    for (h.vx.screen.buf, 0..) |cell, idx| {
+        const st = cell.style;
+        const blank = cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " ");
+        const fg_ok = (blank and st.fg == .default) or for (ink[0..inks]) |c| {
+            if (c.eql(st.fg)) break true;
+        } else false;
+        const bg_ok = for (fills[0..backgrounds]) |c| {
+            if (c.eql(st.bg)) break true;
+        } else false;
+        if (!fg_ok or !bg_ok or (t.mode != .no_color and (st.reverse or st.dim))) {
+            std.debug.print("\n{s} indexed={} cell {d} '{s}' fg={any} bg={any}\n", .{ @tagName(t.mode), h.state.indexed_colors, idx, cell.char.grapheme, st.fg, st.bg });
+            return error.ColorOutsideTheme;
+        }
+    }
+}
+
+test "palette contract: transcript and settings frames stay inside the resolved theme" {
     const gpa = std.testing.allocator;
-    var rep: ContrastReport = .{};
-    defer rep.detail.deinit(gpa);
-    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .atom_one_light, .atom_one_dark }) |m| {
-        const t = theme.namedWorkbenchTokens(m);
-        try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
+    var h = try Harness.init(gpa, std.testing.io, 96, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.shimmer_enabled = false;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.chrome.system_bg = .{ 46, 52, 64 };
+    h.state.refreshSystemTokensCache();
+    try h.state.md.appendUserMessage(gpa, "检查入口");
+    try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "src/main.zig");
+    try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/main.zig", false, "ok");
+    try h.state.md.feedText(gpa, "## Result\n\n- `src/main.zig`\n\n```zig\nconst n = 3;\n```\n");
+    try h.state.md.flushPending(gpa);
+    for ([_]bool{ false, true }) |indexed| {
+        h.state.indexed_colors = indexed;
+        for (std.enums.values(theme.ThemeMode)) |mode| {
+            h.state.theme_mode = mode;
+            try h.render();
+            try checkFrame(&h);
+            try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+            try h.render();
+            try std.testing.expect(h.state.modal_rect.active);
+            try checkFrame(&h);
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try h.render();
+            try std.testing.expect(!h.state.modal_rect.active);
+            try checkFrame(&h);
+        }
     }
-    // `system` follows the terminal: check typical dark, light, warm and mid-gray terminals.
-    for ([_][3]u8{ .{ 0, 0, 0 }, .{ 0x1E, 0x1E, 0x2E }, .{ 255, 255, 255 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x70, 0x70, 0x70 }, .{ 0x75, 0x75, 0x75 }, .{ 0x7A, 0x7A, 0x7A }, .{ 0x80, 0x80, 0x80 } }) |bg| {
-        const t = theme.systemTokens(theme.isLightBackground(bg), bg).forWorkbench();
-        var nm: [16]u8 = undefined;
-        const label = try std.fmt.bufPrint(&nm, "system#{x:0>2}{x:0>2}{x:0>2}", .{ bg[0], bg[1], bg[2] });
-        try contrastOf(gpa, &rep, label, t, bg);
-    }
-    // Budget reached 0: every shipped text colour clears 4.5:1 on every surface it can land on.
-    const budget_below_aa: u32 = 0;
-    if (rep.below_aa > 0) std.debug.print("\nUX-CONTRAST pairs={d} below_4.5={d} min={d:.2}\n{s}", .{ rep.pairs, rep.below_aa, rep.min_ratio, rep.detail.items });
-    try std.testing.expect(rep.below_aa <= budget_below_aa);
 }
 
 // ════════════════ UX metric: visual stability while streaming ════════════════

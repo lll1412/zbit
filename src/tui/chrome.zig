@@ -96,7 +96,7 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
     if (plan.left_badge.len > 0) {
         const all_done = total > 0 and done == total;
         const badge_st: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .reverse = true, .bold = true }
+            tokens.selectionStyle()
         else
             .{
                 .fg = if (all_done) tokens.ok else tokens.fg_primary,
@@ -116,7 +116,7 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
     }
     if (plan.right.len > 0) {
         const q_st: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .reverse = true, .bold = true }
+            tokens.selectionStyle()
         else
             .{ .fg = tokens.warn, .bg = tokens.bg_warn_soft, .bold = true };
         _ = strip_win.printSegment(.{ .text = plan.right, .style = q_st }, .{ .col_offset = plan.right_col });
@@ -243,12 +243,7 @@ fn drawGradientLine(
         const ch = text[i..next_i];
         const gw = win.gwidth(ch);
         if (!std.mem.eql(u8, ch, " ")) {
-            const fg = if (tokens.mode == .no_color)
-                tokens.fg_primary
-            else if (total_cols > 2 and vis_idx * 2 < total_cols)
-                theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (total_cols + 1) / 2)
-            else
-                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx -| (total_cols / 2), total_cols -| (total_cols / 2));
+            const fg = tokens.logoColor(vis_idx, total_cols);
             _ = win.printSegment(.{
                 .text = ch,
                 .style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = true },
@@ -643,7 +638,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             const pcol = h_col + @as(u16, @intCast(utf8DisplayWidth(brand_hdr))) + 1;
             if (pcol < x0 + area_w) {
                 const pst: vaxis.Style = if (tokens.mode == .no_color)
-                    .{ .reverse = true }
+                    tokens.selectionStyle()
                 else
                     .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = try truncateUtf8ToWidth(fa, ver_pill, (x0 + area_w) -| pcol), .style = pst }, .{ .row_offset = urow, .col_offset = pcol });
@@ -685,7 +680,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             if (meta_w <= area_w) {
                 const mcol: u16 = x0 + @as(u16, @intCast((@as(usize, area_w) -| meta_w) / 2));
                 const pst: vaxis.Style = if (tokens.mode == .no_color)
-                    .{ .reverse = true }
+                    tokens.selectionStyle()
                 else
                     .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = ver_pill, .style = pst }, .{ .row_offset = row, .col_offset = mcol });
@@ -710,7 +705,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             const hcol: u16 = x0 + @as(u16, @intCast((@as(usize, area_w) -| hdr_w) / 2));
             drawGradientLine(body, row, hcol, brand_hdr, utf8DisplayWidth(brand_hdr), tokens);
             const pst: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true }
+                tokens.selectionStyle()
             else
                 .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
             _ = body.printSegment(.{
@@ -1079,10 +1074,7 @@ fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color:
         if (std.mem.eql(u8, ch, " ")) {
             try writer.writeByte(' ');
         } else {
-            const fg = if (vis_idx * 2 < zbit_logo_cols)
-                theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (zbit_logo_cols + 1) / 2)
-            else
-                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx -| (zbit_logo_cols / 2), zbit_logo_cols -| (zbit_logo_cols / 2));
+            const fg = tokens.logoColor(vis_idx, zbit_logo_cols);
             switch (fg) {
                 .rgb => |rgb| {
                     if (prev_rgb == null or !std.meta.eql(prev_rgb.?, rgb)) {

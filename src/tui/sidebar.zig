@@ -164,7 +164,7 @@ pub fn renderSessionHeader(
     const right_reserve: usize = if (show_right) right_w + pad + 1 else pad;
 
     const diamond_fg = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
-        theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 12)
+        tokens.pulse(.sidebar, state.shimmer_phase)
     else
         tokens.accent;
 
@@ -186,7 +186,7 @@ pub fn renderSessionHeader(
     if (state.child_view.active and col + 4 < left_limit) {
         const ro_badge = state.language().text(" [READ-ONLY] ", " [只读查看] ");
         const ro_st: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .reverse = true, .bold = true }
+            tokens.selectionStyle()
         else
             .{ .fg = tokens.warn, .bg = tokens.bg_warn_soft, .bold = true };
         const ro_shown = try truncateUtf8ToWidth(fa, ro_badge, left_limit - col);
@@ -417,7 +417,7 @@ pub fn renderSidebar(
     const top_strip = side_win.child(.{ .x_off = 0, .y_off = 0, .width = side_win.width, .height = 1 });
     top_strip.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = top_bg } });
     const side_diamond_fg = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
-        theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 12)
+        tokens.pulse(.sidebar, state.shimmer_phase)
     else
         tokens.accent;
     _ = top_strip.printSegment(.{
@@ -490,7 +490,7 @@ pub fn renderSidebar(
             state.shimmer_phase
         else
             null;
-        const glint_fg = theme.mixRgbColor(ctx_color, tokens.fg_primary, 2, 5);
+        const glint_fg = tokens.barGlint(ctx_color);
         drawGraphicalBar(side_win, row, x0, bar_cols, eff_ctx_pct, ctx_color, tokens.border, tokens.bg_surface, glint_fg, bar_glint);
         const pct_lbl = try fa.print("{d}%", .{eff_ctx_pct});
         drawRightAligned(side_win, row, x0, inner_w, pct_lbl, .{ .fg = ctx_color, .bg = tokens.bg_surface, .bold = true });
@@ -514,7 +514,7 @@ pub fn renderSidebar(
             state.shimmer_phase +% 4
         else
             null;
-        const kv_glint_fg = theme.mixRgbColor(tokens.accent, tokens.fg_primary, 2, 5);
+        const kv_glint_fg = tokens.barGlint(tokens.accent);
         if (state.focus_layout) {
             _ = side_win.printSegment(.{ .text = "Cache hit", .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface } }, .{ .row_offset = row, .col_offset = x0 });
         } else drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent, tokens.border, tokens.bg_surface, kv_glint_fg, bar_glint);
@@ -560,7 +560,7 @@ pub fn renderSidebar(
                 state.shimmer_phase +% 2
             else
                 null;
-            const plan_glint_fg = theme.mixRgbColor(bar_fg, tokens.fg_primary, 2, 5);
+            const plan_glint_fg = tokens.barGlint(bar_fg);
             drawGraphicalBar(side_win, row, x0, bar_cols, plan_pct, bar_fg, tokens.border, tokens.bg_surface, plan_glint_fg, bar_glint);
             const pp_lbl = try fa.print("{d}%", .{plan_pct});
             drawRightAligned(side_win, row, x0, inner_w, pp_lbl, .{ .fg = bar_fg, .bg = tokens.bg_surface, .bold = true });

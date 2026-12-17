@@ -637,7 +637,7 @@ fn opStyles(t: theme.ThemeTokens, op: Op) OpStyles {
         .gutter = .{ .fg = t.fg_muted, .bg = canvas },
         .sep = .{ .fg = t.border, .bg = canvas },
         .marker = .{ .fg = t.fg_muted, .bg = canvas },
-        .hl = .{ .fg = t.fg_primary, .bg = canvas, .reverse = true },
+        .hl = .{ .fg = t.fg_primary, .bg = canvas },
     };
     if (op == .ctx) return s;
 
@@ -651,10 +651,7 @@ fn opStyles(t: theme.ThemeTokens, op: Op) OpStyles {
     s.gutter = .{ .fg = hi, .bg = effective_bg };
     s.sep = .{ .fg = t.border, .bg = effective_bg };
     s.marker = .{ .fg = hi, .bg = effective_bg, .bold = true };
-    s.hl = if (has_wash and word_bg != .default and !std.meta.eql(word_bg, effective_bg))
-        .{ .fg = t.fg_primary, .bg = word_bg, .bold = true }
-    else
-        .{ .fg = t.fg_primary, .bg = effective_bg, .reverse = true, .bold = true };
+    s.hl = t.diffWordStyle(effective_bg, word_bg);
     return s;
 }
 
@@ -901,7 +898,7 @@ fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize, 
 
 fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row, hscroll: usize, show_overflow: bool) void {
     const g: usize = lay.gutter;
-    const dim: vaxis.Style = .{ .fg = t.fg_muted, .bg = t.bg_canvas, .dim = true };
+    const dim = t.mutedStyle(t.bg_canvas);
     switch (row) {
         .file_header => |fh| drawFileHeader(win, t, fh),
         .hunk => |text| {
@@ -1175,6 +1172,19 @@ test "draw unified clips and tints with gutter divider, word wash, hunk & file h
     try std.testing.expect(std.meta.eql(hunk_cell.style.bg, t.bg_card_header));
     // Scroll beyond the end draws nothing.
     try std.testing.expectEqual(@as(usize, 0), draw(testWin(&screen), t, lay, 99));
+}
+
+test "palette contract: terminal background preserves diff word colors without inversion" {
+    for ([_][3]u8{ .{ 46, 52, 64 }, .{ 248, 248, 248 } }) |bg| {
+        const t = theme.systemTokens(theme.isLightBackground(bg), bg).forWorkbench();
+        for ([_]Op{ .add, .del }) |op| {
+            const style = opStyles(t, op);
+            try std.testing.expect(!style.hl.reverse);
+            try std.testing.expectEqual(vaxis.Color.default, style.line.bg);
+            try std.testing.expectEqual(if (op == .add) t.bg_diff_add_word else t.bg_diff_del_word, style.hl.bg);
+        }
+    }
+    try std.testing.expect(opStyles(theme.themeTokens(.no_color), .add).hl.reverse);
 }
 
 test "draw file header bar and intra-line word wash tokens" {

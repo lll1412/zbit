@@ -3556,18 +3556,18 @@ pub const TuiAppState = struct {
     pub fn refreshSystemTokensCache(self: *TuiAppState) void {
         self.cached_system_light = self.chrome.system_light;
         self.cached_system_bg = self.chrome.system_bg;
-        self.cached_system_tokens = theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        self.cached_system_tokens = theme.terminalTokens(self.chrome.system_light, self.chrome.system_bg, self.indexed_colors);
     }
 
     pub fn systemPalette(self: *const TuiAppState) theme.ThemeTokens {
         if (self.cached_system_tokens) |tok| {
-            if (self.cached_system_light == self.chrome.system_light and
+            if (tok.indexed == self.indexed_colors and self.cached_system_light == self.chrome.system_light and
                 std.meta.eql(self.cached_system_bg, self.chrome.system_bg))
             {
                 return tok;
             }
         }
-        return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        return theme.terminalTokens(self.chrome.system_light, self.chrome.system_bg, self.indexed_colors);
     }
 
     pub fn usesTerminalBackground(self: *const TuiAppState) bool {
@@ -3578,7 +3578,7 @@ pub const TuiAppState = struct {
         return self.tokensFor(self.theme_mode);
     }
 
-    /// Swatches, live previews and the final screen share one resolved palette.
+    /// Live previews and the final screen share one resolved palette.
     pub fn tokensFor(self: *const TuiAppState, mode: ThemeMode) theme.ThemeTokens {
         if (self.no_color or mode == .no_color) return theme.themeTokens(.no_color);
         // Until OSC 11 answers, inherit both terminal colors. Guessing dark
@@ -3588,7 +3588,7 @@ pub const TuiAppState = struct {
             const palette = self.systemPalette();
             return if (self.focus_layout) palette.forWorkbench() else palette;
         }
-        return if (self.focus_layout) theme.namedWorkbenchTokens(mode) else theme.themeTokens(mode);
+        return theme.namedTokens(mode, self.focus_layout, self.indexed_colors);
     }
 
     /// Begins or updates a live theme preview in `Ctrl+P` without persisting to config.

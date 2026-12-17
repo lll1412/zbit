@@ -62,7 +62,6 @@ const isWhitespace = theme.isWhitespace;
 const formatCompactTokens = theme.formatCompactTokens;
 const formatDurationCompact = theme.formatDurationCompact;
 const formatProgressBar = theme.formatProgressBar;
-const mixRgbColor = theme.mixRgbColor;
 const codepointDisplayWidth = theme.codepointDisplayWidth;
 const utf8DisplayWidth = theme.utf8DisplayWidth;
 const wrapTextToWidth = theme.wrapTextToWidth;
@@ -381,7 +380,7 @@ test "MarkdownStreamState handles incremental headings, lists, code fences, thin
     try std.testing.expectEqual(CodeTokenKind.comment, toks[n - 1].kind);
 }
 
-test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradientRgb, effortColor, permColor/permSoftBg, activeTabStyle, and NO_COLOR" {
+test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, logoColor, effortColor, permColor/permSoftBg, selectionStyle, and NO_COLOR" {
     const dark = themeTokens(.dark);
     try std.testing.expect(vaxis.Color.eql(dark.bg_canvas, vaxis.Color.rgbFromUint(0x141312)));
     try std.testing.expect(vaxis.Color.eql(dark.bg_input, vaxis.Color.rgbFromUint(0x282522)));
@@ -393,15 +392,15 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
     try std.testing.expect(!vaxis.Color.eql(dark.bg_input, dark.bg_surface));
     try std.testing.expect(!vaxis.Color.eql(dark.code_keyword, dark.fg_primary));
     try std.testing.expect(!vaxis.Color.eql(dark.link, dark.fg_primary));
-    try std.testing.expect(dark.thinkingStyle().dim and dark.thinkingStyle().italic);
+    try std.testing.expect(!dark.thinkingStyle(dark.bg_canvas).dim and dark.thinkingStyle(dark.bg_canvas).italic);
 
     const light = themeTokens(.light);
     try std.testing.expect(vaxis.Color.eql(light.bg_canvas, vaxis.Color.rgbFromUint(0xF5F2EB)));
     try std.testing.expect(vaxis.Color.eql(light.bg_card, vaxis.Color.rgbFromUint(0xFDFCF9)));
-    try std.testing.expect(vaxis.Color.eql(light.bg_input, vaxis.Color.rgbFromUint(0xFFFFFF)));
+    try std.testing.expect(vaxis.Color.eql(light.bg_input, vaxis.Color.rgbFromUint(0xEAE5DA)));
     try std.testing.expect(vaxis.Color.eql(light.bg_card_header, vaxis.Color.rgbFromUint(0xE4DED2)));
-    try std.testing.expect(vaxis.Color.eql(light.accent, vaxis.Color.rgbFromUint(0xC25E34)));
-    try std.testing.expect(vaxis.Color.eql(light.accent_alt, vaxis.Color.rgbFromUint(0x466599)));
+    try std.testing.expect(vaxis.Color.eql(light.accent, vaxis.Color.rgbFromUint(0x9A4414)));
+    try std.testing.expect(vaxis.Color.eql(light.accent_alt, vaxis.Color.rgbFromUint(0x416090)));
     try std.testing.expect(!vaxis.Color.eql(light.bg_card, light.bg_canvas));
     try std.testing.expect(!vaxis.Color.eql(light.bg_input, light.bg_surface));
     try std.testing.expect(!vaxis.Color.eql(light.code_keyword, light.fg_primary));
@@ -412,11 +411,11 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
     try std.testing.expect(vaxis.Color.eql(themeTokens(.atom_one_light).bg_canvas, vaxis.Color.rgbFromUint(0xFAFAFA)));
     try std.testing.expect(vaxis.Color.eql(themeTokens(.atom_one_dark).bg_canvas, vaxis.Color.rgbFromUint(0x282C34)));
 
-    // Helpers: gradientRgb, effortColor, permColor, permSoftBg, activeTabStyle
-    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.fg_primary, dark.fg_muted, 0, 5), dark.fg_primary));
-    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.fg_primary, dark.fg_muted, 4, 5), dark.fg_muted));
-    const mid = theme.gradientRgb(dark.fg_primary, dark.fg_muted, 2, 5);
-    try std.testing.expect(!vaxis.Color.eql(mid, dark.fg_primary) and !vaxis.Color.eql(mid, dark.fg_muted));
+    // Helpers: logoColor, effortColor, permColor, permSoftBg, selectionStyle
+    try std.testing.expect(vaxis.Color.eql(dark.logoColor(0, 9), dark.fg_primary));
+    try std.testing.expect(vaxis.Color.eql(dark.logoColor(8, 9), dark.accent_alt));
+    const mid = dark.logoColor(2, 9);
+    try std.testing.expect(!vaxis.Color.eql(mid, dark.fg_primary) and !vaxis.Color.eql(mid, dark.accent));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("off"), dark.effort_off));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("low"), dark.effort_low));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("medium"), dark.effort_med));
@@ -428,10 +427,10 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
     try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("full-access"), dark.bg_err_soft));
     try std.testing.expect(vaxis.Color.eql(dark.permColor("ask"), dark.fg_secondary));
     try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("ask"), dark.bg_card_header));
-    try std.testing.expect(vaxis.Color.eql(dark.activeTabStyle().bg, dark.fg_primary));
-    try std.testing.expect(vaxis.Color.eql(dark.activeTabStyle().fg, dark.bg_canvas));
-    try std.testing.expect(vaxis.Color.eql(light.activeTabStyle().bg, light.fg_primary));
-    try std.testing.expect(vaxis.Color.eql(light.activeTabStyle().fg, light.bg_canvas));
+    try std.testing.expect(vaxis.Color.eql(dark.selectionStyle().bg, dark.selection_bg));
+    try std.testing.expect(vaxis.Color.eql(dark.selectionStyle().fg, dark.fg_primary));
+    try std.testing.expect(vaxis.Color.eql(light.selectionStyle().bg, light.selection_bg));
+    try std.testing.expect(vaxis.Color.eql(light.selectionStyle().fg, light.fg_primary));
 
     const nc = themeTokens(resolveTheme(.dark, true));
     try std.testing.expectEqual(ThemeMode.no_color, nc.mode);
@@ -444,7 +443,7 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
     try std.testing.expect(vaxis.Color.eql(nc.effort_xhigh, .default));
     try std.testing.expect(vaxis.Color.eql(nc.code_keyword, .default));
     try std.testing.expect(vaxis.Color.eql(nc.link, .default));
-    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(nc.accent, nc.accent_alt, 1, 3), .default));
+    try std.testing.expect(vaxis.Color.eql(nc.logoColor(1, 3), .default));
 }
 
 test "21 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
@@ -3508,8 +3507,8 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     // 1. Soft-rounded Tab bar sits inside rounded border, active tab uses monochrome inverted pill, shadow row sits above ╭
     const tab_row = (try findRowContaining(gpa, &h.vx.screen, "1 config")).?;
     const active_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "1 config")).?;
-    try std.testing.expectEqual(tokens.activeTabStyle().bg, active_cell.style.bg);
-    try std.testing.expectEqual(tokens.activeTabStyle().fg, active_cell.style.fg);
+    try std.testing.expectEqual(tokens.selectionStyle().bg, active_cell.style.bg);
+    try std.testing.expectEqual(tokens.selectionStyle().fg, active_cell.style.fg);
     try std.testing.expect(active_cell.style.bold);
     const inactive_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "2 context")).?;
     try std.testing.expectEqual(tokens.bg_card_header, inactive_cell.style.bg);
