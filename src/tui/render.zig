@@ -500,7 +500,13 @@ fn liveWorkbenchStep(
     vr: VisualRow,
 ) !?LiveStep {
     if (vr.vkind == .turn_progress) return try turnStep(fa, state, md, vr.turn_num);
-    if (md.metricsFor(vr.turn_num)) |m| if (m.hasProgress()) return null;
+    if (md.metricsFor(vr.turn_num)) |m| if (m.hasProgress()) {
+        // Details remain available during a stop or an approval. Only the
+        // turn's progress row announces the current operation.
+        if (vr.vkind == .thinking_header and vr.is_active)
+            return .{ .label = state.language().text("Reasoning", "思考过程"), .symbol = Glyph.dot };
+        return null;
+    };
     if (vr.turn_num != cache.total_turns or (vr.progress_line == null and !vr.is_active)) return null;
     // Usage can close a thought one event before a tool starts. Keep this
     // header live until the next visible operation, prose, or turn completion.
@@ -908,6 +914,7 @@ fn renderTimelineToolCard(
     body: vaxis.Window,
     tokens: ThemeTokens,
     state: *const TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
     vr: VisualRow,
     row: u16,
     card_x: u16,
@@ -961,7 +968,8 @@ fn renderTimelineToolCard(
 
     const meta = vr.tool_meta orelse state_mod.ToolRowMeta{ .tool_name = vr.text };
     if (state.focus_layout) {
-        const icon = if (meta.cancelled) Glyph.stopped else if (vr.level == 0 and !vr.in_group) state.activityMark() else if (vr.level == 2) Glyph.failed else md_mod.toolSemanticIcon(meta.tool_name);
+        const has_progress = if (md.metricsFor(vr.turn_num)) |m| m.hasProgress() else false;
+        const icon = if (meta.cancelled) Glyph.stopped else if (vr.level == 0 and !vr.in_group and !has_progress) state.activityMark() else if (vr.level == 2) Glyph.failed else md_mod.toolSemanticIcon(meta.tool_name);
         const fg = if (meta.cancelled) tokens.warn else if (vr.level == 1) toolCategoryIconColor(meta.tool_name, vr.level, tokens) else state_fg;
         _ = row_win.printSegment(.{ .text = icon, .style = .{ .fg = fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
         col +|= Layout.timeline_col_offset;
@@ -1908,7 +1916,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         }
                     }
                 },
-                .tool_header => try renderTimelineToolCard(fa, body, tokens, state, vr, row, marker_x, marked_w),
+                .tool_header => try renderTimelineToolCard(fa, body, tokens, state, tl_md, vr, row, marker_x, marked_w),
                 .subagent_card => try renderTimelineSubagentCard(fa, body, tokens, state, vr, row, marker_x, marked_w),
                 .subagent_detail => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });

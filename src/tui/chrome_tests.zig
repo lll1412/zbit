@@ -2454,6 +2454,39 @@ test "workbench uses one moving marker for the active thought" {
     }
 }
 
+test "everything keeps one activity indicator during thought, tool and stop" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |tool| {
+        var h = try Harness.init(a, std.testing.io, 100, 32);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs.detail = theme.TimelineDetail.fromPreset(.everything);
+        try st.md.appendUserMessage(a, "Question");
+        st.beginMetrics();
+        st.is_running = true;
+        if (tool) {
+            try st.md.appendToolStartWithTarget(a, "c1", "bash", "echo example");
+        } else {
+            try st.md.feedThinking(a, "Inspecting");
+        }
+        for (0..3) |frame| {
+            if (!tool and frame == 1) try st.md.feedThinking(a, "\nnext line");
+            if (frame == 2) try press(&h, .{ .codepoint = vaxis.Key.escape });
+            st.shimmer_phase = @intCast(frame);
+            try h.render();
+            var marks: usize = 0;
+            for (h.vx.screen.buf) |cell| {
+                if (std.mem.eql(u8, cell.char.grapheme, st.activityMark())) marks += 1;
+            }
+            try std.testing.expectEqual(1, marks);
+            try std.testing.expect(try h.screenHas(if (tool) "echo example" else "Inspecting"));
+            try std.testing.expectEqual(frame == 2, try h.screenHas("正在停止"));
+            try std.testing.expectEqual(!tool and frame != 2, try h.screenHas("思考中"));
+        }
+    }
+}
+
 test "workbench code frame and sidebar keep fixed edges with wide text and no gutter" {
     const gpa = std.testing.allocator;
     for ([_]u16{ 36, 80, 120, 121, 152 }) |cols| {
@@ -5416,16 +5449,17 @@ test "keyboard inspection during the first disclosure frame selects a visible ro
     try std.testing.expectEqualStrings("draft", st.composer.items);
 }
 
-test "global disclosure keeps an already open second turn focused above a draft" {
+test "global disclosure keeps the second turn focused above a draft across motion and sticky banners" {
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |smooth| {
+    const Case = enum { already_open, already_open_smooth, sticky, moving };
+    for ([_]Case{ .already_open, .already_open_smooth, .sticky, .moving }) |scenario| {
         var h = try Harness.init(a, std.testing.io, 84, 24);
         defer h.deinit();
         const st = &h.state;
         st.focus_layout = true;
         st.timeline_prefs = TuiAppState.focus_defaults;
         st.md.clock_override_ms = 100;
-        st.pacer.smooth = smooth;
+        st.pacer.smooth = scenario == .already_open_smooth or scenario == .moving;
         try st.md.appendUserMessage(a, "first");
         st.beginMetrics();
         for (0..60) |_| try st.md.feedThinking(a, "line\n");
@@ -5442,13 +5476,35 @@ test "global disclosure keeps an already open second turn focused above a draft"
         var row = last.row;
         while (row < h.vx.screen.height and h.state.visible_hits[row - h.state.visible_hit_top_y].fold_key == null) row += 1;
         try std.testing.expect(row > header.row and row < h.vx.screen.height);
-        try clickAt(&h, header.col, row);
-        st.md.clock_override_ms = 300;
+        const second = st.visible_hits[row - st.visible_hit_top_y].fold_key.?;
+        switch (scenario) {
+            .sticky => {
+                // At 18 rows the second disclosure is on the final content row.
+                try h.vx.resize(a, &h.out.writer, .{ .cols = 84, .rows = 18, .x_pixel = 0, .y_pixel = 0 });
+                st.auto_scroll = false;
+                st.timeline_vp.scroll_offset = 0;
+            },
+            .moving => try clickAt(&h, header.col, header.row),
+            else => {
+                try clickAt(&h, header.col, row);
+                st.md.clock_override_ms = 300;
+            },
+        }
         try h.render();
+        if (scenario == .sticky) try std.testing.expect(st.visible_hits[st.last_body_rows - 1].fold_key == second);
+        if (scenario == .moving) try std.testing.expect(st.row_cache.hidden_rows > 0);
         try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
         try h.render();
         const key = st.focus_key.?;
-        try std.testing.expect(st.foldOverride(key) == false);
+        try std.testing.expectEqual(second, key);
+        if (scenario == .already_open or scenario == .already_open_smooth) try std.testing.expect(st.foldOverride(key) == false);
+        if (scenario == .moving) {
+            for ([_]i64{ 125, 200, 300 }) |now| {
+                st.md.clock_override_ms = now;
+                try h.render();
+                try std.testing.expect(st.focus_key == key);
+            }
+        }
         for ([_]i64{ 400, 600, 800 }) |now| {
             st.md.clock_override_ms = now;
             try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });

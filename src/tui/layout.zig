@@ -3342,7 +3342,10 @@ pub fn restoreScrollAnchorFor(
     }
 
     const target_row = best_row orelse turn_first_row orelse @min(vp.scroll_offset, max_off);
-    vp.scroll_offset = @min(target_row -| anch.screen_row, max_off);
+    // A sticky prompt can take the last slot between two frames. Keep the
+    // anchored row inside the new body even when the old slot no longer fits.
+    const screen_row = @min(anch.screen_row, vis_body_h -| 1);
+    vp.scroll_offset = @min(target_row -| screen_row, max_off);
 }
 
 // ── Block focus (Alt+Up/Down) and Ctrl+O ─────────────────────────────────────
@@ -3357,6 +3360,20 @@ fn ensureRowVisible(state: *TuiAppState, idx: usize) void {
         state.timeline_vp.scroll_offset = idx -| 1;
     } else if (idx >= off + h) {
         state.timeline_vp.scroll_offset = idx + 1 -| h;
+    }
+    if (state.focus_layout) {
+        // Alt+Up/Down can switch targets while another disclosure is still
+        // moving. Follow the selected source row through the remaining frames.
+        const cache = &state.row_cache;
+        cache.follow_after_fold = false;
+        const vr = cacheVisualRowAt(cache, idx);
+        state.scroll_anchor = .{
+            .turn_id = visualRowAuthoritativeTurnId(cache, vr),
+            .block_id = vr.source_id,
+            .source_offset = vr.source_offset,
+            .screen_row = @intCast(idx - state.timeline_vp.scroll_offset),
+        };
+        state.preserve_scroll_anchor_once = true;
     }
 }
 
