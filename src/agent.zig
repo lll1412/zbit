@@ -9508,6 +9508,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
     defer aw.deinit();
     const w = &aw.writer;
     const ts = mem_mod.traceNowMs(self.io);
+    var is_turn_done = false;
     switch (payload) {
         .tool_start => |ts_ev| {
             w.print("{{\"type\":\"tool_start\",\"ts_ms\":{d},\"seq\":{d},\"call_id\":", .{ ts, seq }) catch return;
@@ -9559,6 +9560,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             w.print("{{\"type\":\"cache_regression\",\"ts_ms\":{d},\"seq\":{d}", .{ ts, seq }) catch return;
         },
         .done => |d| {
+            is_turn_done = true;
             w.print("{{\"type\":\"turn_done\",\"ts_ms\":{d},\"seq\":{d},\"turn_id\":{d},\"ok\":{s},\"err_msg\":", .{
                 ts,
                 seq,
@@ -9572,6 +9574,18 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
     traceWriteLineageFields(self, w) catch return;
     w.writeByte('}') catch return;
     mem_mod.writeTraceJsonLine(self.io, aw.written());
+    if (is_turn_done) {
+        if (mem_mod.readSelfRssKb(self.io)) |rss_kb| {
+            aw.clearRetainingCapacity();
+            w.print("{{\"type\":\"memory_sample\",\"ts_ms\":{d},\"rss_kb\":{d}", .{
+                mem_mod.traceNowMs(self.io),
+                rss_kb,
+            }) catch return;
+            traceWriteLineageFields(self, w) catch return;
+            w.writeByte('}') catch return;
+            mem_mod.tryEmitTraceJsonLine(self.io, .ui, aw.written());
+        }
+    }
 }
 
 fn ensureTraceL0ToolsSummaryLocked(self: *Session) []const u8 {

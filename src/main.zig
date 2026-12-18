@@ -1038,6 +1038,7 @@ const TraceRuntime = struct {
         if (self.finished) return;
         self.finished = true;
         if (mem_mod.isTraceEnabled()) {
+            mem_mod.emitTraceMemorySample(io);
             var exit_buf: [160]u8 = undefined;
             if (std.fmt.bufPrint(&exit_buf, "{{\"type\":\"process_exit\",\"ts_ms\":{d},\"dropped_events\":{d}}}", .{
                 mem_mod.traceNowMs(io),
@@ -1077,11 +1078,20 @@ fn drainTraceBatchToDisk(io: std.Io) usize {
 }
 
 fn traceWriterTask(io: std.Io, stop_flag: *std.atomic.Value(bool)) void {
+    const sample_interval_ns: i96 = 2 * std.time.ns_per_s;
+    mem_mod.emitTraceMemorySample(io);
+    var last_sample_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
     while (true) {
         if (drainTraceBatchToDisk(io) > 0) continue;
         if (stop_flag.load(.acquire)) {
             _ = mem_mod.flushTrace(io);
             return;
+        }
+        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        if (now_ns - last_sample_ns >= sample_interval_ns) {
+            mem_mod.emitTraceMemorySample(io);
+            last_sample_ns = now_ns;
+            continue;
         }
         mem_mod.resetTraceWake();
         if (mem_mod.traceQueueLen(io) > 0 or stop_flag.load(.acquire)) continue;
@@ -6870,6 +6880,10 @@ test "auto trace dir resolution prefers owned writable insights dir else 0700 ho
     const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(64 * 1024));
     defer gpa.free(got);
     try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"ui_action\"") != null);
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"memory_sample\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, got, "\"rss_kb\":") != null);
+    }
     try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"process_exit\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "\"dropped_events\":0") != null);
 }
