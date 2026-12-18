@@ -1551,6 +1551,11 @@ test "Tab preserves the selected palette action alongside custom commands of the
         try std.testing.expect(menu.len >= 2);
         try std.testing.expect(menu.items[h.state.slash_popup_vp.selected].action != .custom);
         try press(&h, .{ .codepoint = vaxis.Key.tab });
+        const stash: vaxis.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
+        try press(&h, stash);
+        try state_mod.insertSanitizedText(a, &h.state, "x");
+        try press(&h, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
+        try press(&h, stash);
         try h.render();
         try std.testing.expect(state_mod.isSlashPopupOpen(&h.state));
         try press(&h, .{ .codepoint = vaxis.Key.enter });
@@ -5114,6 +5119,10 @@ test "a later turn can fail before start without reopening the completed respons
         \\{"type":"turn_started","prompt":"first","turn_id":7}
     );
     try st.md.feedReply(a, "完成");
+    const follow_up = "请读 @missing.txt 然后总结";
+    try st.md.appendUserMessage(a, follow_up);
+    st.beginMetrics();
+    try st.pushHistory(a, follow_up);
     try uxEvent(&h,
         \\{"type":"done","ok":true,"turn_id":7}
     );
@@ -5128,6 +5137,8 @@ test "a later turn can fail before start without reopening the completed respons
     try std.testing.expect(st.md.currentMetrics().?.outcome == .completed and !st.is_running);
     try std.testing.expectEqual(count, st.md.lines.items.len);
     try std.testing.expectEqual(8, st.md.last_done_turn);
+    try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings(follow_up, st.composer.items);
 }
 
 test "a steer retains the call count and displays the target actually used by the hook" {
@@ -5175,6 +5186,31 @@ test "a steer retains the call count and displays the target actually used by th
     try press(&h, cycle);
     try h.render();
     try std.testing.expect(st.global_detail_fold == .inherit and try h.screenHas("after.txt"));
+    // Keep all three focus targets on screen. Inspection starts with the last
+    // visible entry, which need not be the last turn in a shorter viewport.
+    try h.vx.resize(a, &h.out.writer, .{ .rows = 54, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    try st.md.appendUserMessage(a, "another");
+    st.beginMetrics();
+    try st.md.feedReply(a, "another reply");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    try press(&h, cycle);
+    st.md.clock_override_ms = 500;
+    try h.render();
+    const up: vaxis.Key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } };
+    const down: vaxis.Key = .{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } };
+    try press(&h, up);
+    const next_turn = st.focus_key.?;
+    try std.testing.expectEqual(st.md.lines.items[st.md.last_turn_start_li].stable_id, next_turn & 0x0000_FFFF_FFFF_FFFF);
+    try press(&h, up);
+    const shared = st.focus_key.?;
+    try std.testing.expect(shared != next_turn);
+    try press(&h, up);
+    try std.testing.expectEqual(4, st.focus_key.? >> 48);
+    try press(&h, down);
+    try std.testing.expect(st.focus_key == shared);
+    try press(&h, down);
+    try std.testing.expect(st.focus_key == next_turn);
 }
 
 test "a committed tool preceding a steer survives interrupt and keeps the new prompt anchored" {

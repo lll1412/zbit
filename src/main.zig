@@ -1426,9 +1426,9 @@ fn reportCorruptWal(io: std.Io, writer: ?*std.Io.Writer, target: []const u8) u8 
 // actually closed, including a switch made from the in-app /resume picker.
 const last_tui_session = ".last-tui-session";
 
-// A failed first attachment can consume a turn id before turn_accepted.
-// Only consult the index for empty histories: a rewind to zero is resumable.
-fn indexedEmptySession(io: std.Io, alloc: std.mem.Allocator, sessions_dir: []const u8, path: []const u8) bool {
+// Neither a consumed turn id nor a system note proves a turn was accepted.
+// Without a known accepted turn, check the index (rewind to zero is resumable).
+fn indexedSession(io: std.Io, alloc: std.mem.Allocator, sessions_dir: []const u8, path: []const u8) bool {
     const items = store_mod.listSessionsInDir(io, alloc, sessions_dir) catch return false;
     defer store_mod.freeSessionSummaries(alloc, items);
     for (items) |item| {
@@ -3540,7 +3540,8 @@ fn execInteractiveTuiWithTrace(
         session.next_turn_id == 1 and
         session.active_wal_path.len > 0;
     exit_summary.session_saved = !will_remove_empty and session.active_wal_path.len > 0 and
-        (session.history.items.len != 0 or indexedEmptySession(io, gpa, sessions_dir, session.active_wal_path));
+        (session.last_turn_unclosed or session.last_turn_end_status != null or
+            indexedSession(io, gpa, sessions_dir, session.active_wal_path));
     if (exit_summary.session_saved) {
         rememberTuiSession(io, sessions_dir, session.active_wal_path) catch {};
         const wal_base = std.fs.path.basename(session.active_wal_path);
@@ -6624,12 +6625,14 @@ test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial I
         var explicit = try resolveWorkspaceResumeTarget(gpa, io, sdir, dotted, .none);
         defer explicit.deinit(gpa);
         try rememberTuiSession(io, sdir, explicit.matched.path);
-        try std.testing.expect(indexedEmptySession(io, gpa, sdir, explicit.matched.path));
+        try std.testing.expect(indexedSession(io, gpa, sdir, explicit.matched.path));
         const failed = try std.fs.path.join(gpa, &.{ sdir, "s_1700000300_1_333.wal" });
         defer gpa.free(failed);
         var empty = try store_mod.WalWriter.open(io, failed);
         defer empty.deinit(io);
-        try std.testing.expect(!indexedEmptySession(io, gpa, sdir, failed));
+        try std.testing.expect(!indexedSession(io, gpa, sdir, failed));
+        _ = try empty.appendFsync(io, gpa, .{ .seq = 1, .kind = .session_meta, .payload_json = "{}" });
+        try std.testing.expect(!indexedSession(io, gpa, sdir, failed));
         var r_visited = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
         defer r_visited.deinit(gpa);
         try std.testing.expectEqualStrings(p1, r_visited.matched.path);

@@ -2051,15 +2051,18 @@ fn appendTurnRows(
                 if (row_cache.roomy and u_li > li) try visual_rows.append(ca, .{ .vkind = .user_padding, .turn_num = t.turn_num });
                 if (progress) |key| {
                     const folded = progressFolded(state, key);
+                    const continues = if (md.metricsFor(t.turn_num + 1)) |next| next.continues_previous else false;
                     try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
                     try visual_rows.append(ca, .{
                         .vkind = .turn_progress,
                         .turn_num = t.turn_num,
                         .source_id = makeFoldKey(2, lineStableId(&md.lines.items[t.start_li], t.start_li)),
                         .fold_key = key,
+                        // One keyboard stop per disclosure. Earlier prompts in
+                        // a steered turn share the last prompt's toggle.
+                        .no_focus = continues,
                         .fold_is_folded = folded,
                     });
-                    const continues = if (md.metricsFor(t.turn_num + 1)) |next| next.continues_previous else false;
                     if (!folded and !continues) try visual_rows.append(ca, .{ .vkind = .turn_tools, .turn_num = t.turn_num, .in_group = true });
                 }
                 // A user line outside the turn's leading block (inconsistent turn index) must not stall layout.

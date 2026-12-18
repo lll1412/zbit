@@ -2041,6 +2041,7 @@ pub const TuiAppState = struct {
     // Paste markers and accepted references belong to the text, not to the editor.
     pub const Draft = struct {
         text: std.ArrayList(u8) = .empty,
+        completed_action: ?[]const u8 = null,
         cursor: usize = 0,
         pastes: std.ArrayList([]u8) = .empty,
         spans: std.ArrayList(comp.TokenSpan) = .empty,
@@ -2055,6 +2056,7 @@ pub const TuiAppState = struct {
 
         pub fn exchange(self: *Draft, app: *TuiAppState) void {
             std.mem.swap(std.ArrayList(u8), &self.text, &app.composer);
+            std.mem.swap(?[]const u8, &self.completed_action, &app.completed_action);
             std.mem.swap(usize, &self.cursor, &app.cursor);
             std.mem.swap(std.ArrayList([]u8), &self.pastes, &app.pastes);
             std.mem.swap(std.ArrayList(comp.TokenSpan), &self.spans, &app.accepted_at_spans);

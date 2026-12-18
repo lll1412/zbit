@@ -1227,6 +1227,13 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
 
 // A completed reply may still have text queued for smooth rendering. Drain
 // the earlier stream and commit its receipt before inserting a local notice.
+fn rememberRetry(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    if (state.historyLen() == 0) return;
+    const prompt = try l0.dupe(u8, state.historyAt(state.historyLen() - 1));
+    state.clearRetry(l0);
+    state.retry_prompt = prompt;
+}
+
 fn showTurnFailure(l0: std.mem.Allocator, state: *TuiAppState, message: []const u8) !void {
     const reason = attachmentMessage(state, if (message.len > 0) message else "turn failed");
     state.setNotice(reason);
@@ -3039,6 +3046,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             // Report it once without reopening the sealed reply.
                             const tid = jsonU64(p, "turn_id") orelse return;
                             if (is_finish and tid > state.md.last_done_turn and jsonBool(p, "ok") == false) {
+                                if (m.continues_previous) try rememberRetry(l0, state);
                                 try showTurnFailure(l0, state, jsonStr(p, "err_msg") orelse "");
                                 state.md.last_done_turn = tid;
                                 state.chrome.requestNotify(.turn_error);
@@ -3610,10 +3618,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     // instead of stranding them invisibly in an idle session (unless a /new session switch is pending).
                     if (epoch_matches and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
                 }
-                if (outcome == .failed and epoch_matches and state.historyLen() > 0) {
-                    state.clearRetry(l0);
-                    state.retry_prompt = try l0.dupe(u8, state.historyAt(state.historyLen() - 1));
-                }
+                if (outcome == .failed and epoch_matches) try rememberRetry(l0, state);
                 if (!ok and err_msg.len > 0) {
                     try showTurnFailure(l0, state, err_msg);
                 } else if (!ok) {
