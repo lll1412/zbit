@@ -3024,9 +3024,14 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 if (m.last_accounted_seq != null and seq <= m.last_accounted_seq.?) return;
                                 m.last_accounted_seq = seq;
                             } else if (state.turn_interrupt_requested and is_tool_end) {
-                                // Older unsequenced peers can repeat the same final result.
+                                // Older peers can repeat a final result. Identical parallel
+                                // calls still need one completion per outstanding header.
                                 const signature = std.hash.Wyhash.hash(0, raw_json);
-                                if (m.last_unsequenced_end == signature) return;
+                                if (m.last_unsequenced_end == signature and !state.md.awaitingToolResult(
+                                    jsonStr(p, "call_id") orelse "",
+                                    jsonStr(p, "name") orelse "tool",
+                                    jsonStr(p, "args_summary") orelse "",
+                                )) return;
                                 m.last_unsequenced_end = signature;
                             } else m.last_unsequenced_end = null;
                         }

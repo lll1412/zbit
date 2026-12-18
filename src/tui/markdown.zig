@@ -804,7 +804,7 @@ pub const MarkdownStreamState = struct {
     // IDs identify calls within a provider step, but distinct tool indices
     // can share one ID. Match only active headers, preferring the same target.
     // The server emits identical calls in dispatch order.
-    fn takeActiveTool(self: *MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) ?usize {
+    fn activeToolIndex(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) ?usize {
         const cid = call_id[0..@min(call_id.len, 64)];
         var selected: ?usize = null;
         for (self.active_tools.items, 0..) |entry, i| {
@@ -818,7 +818,17 @@ pub const MarkdownStreamState = struct {
                 break;
             }
         }
-        const index = selected orelse return null;
+        return selected;
+    }
+
+    pub fn awaitingToolResult(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) bool {
+        const index = self.activeToolIndex(call_id, name, target) orelse return false;
+        const line = &self.lines.items[self.active_tools.items[index].line_idx];
+        return target.len == 0 or line.tool_target.len == 0 or std.mem.eql(u8, target, line.tool_target);
+    }
+
+    fn takeActiveTool(self: *MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) ?usize {
+        const index = self.activeToolIndex(call_id, name, target) orelse return null;
         return self.active_tools.orderedRemove(index).line_idx;
     }
 

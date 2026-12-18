@@ -1427,12 +1427,20 @@ fn reportCorruptWal(io: std.Io, writer: ?*std.Io.Writer, target: []const u8) u8 
 const last_tui_session = ".last-tui-session";
 
 fn rememberTuiSession(io: std.Io, sessions_dir: []const u8, path: []const u8) !void {
-    const parent = std.Io.Dir.path.dirname(path) orelse return;
-    if (!std.mem.eql(u8, parent, std.mem.trimEnd(u8, sessions_dir, "/"))) return;
+    const parent = std.Io.Dir.path.dirname(path) orelse ".";
     const name = std.Io.Dir.path.basename(path);
     if (!std.mem.endsWith(u8, name, ".wal")) return;
     var dir = try std.Io.Dir.cwd().openDir(io, sessions_dir, .{});
     defer dir.close(io);
+    // An explicit --resume path can be relative or contain ./ or ../.
+    // Compare the actual directories; never save the caller's path.
+    if (!std.mem.eql(u8, parent, std.mem.trimEnd(u8, sessions_dir, "/"))) {
+        var other = std.Io.Dir.cwd().openDir(io, parent, .{}) catch return;
+        defer other.close(io);
+        var a: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (!std.mem.eql(u8, a[0..try dir.realPath(io, &a)], b[0..try other.realPath(io, &b)])) return;
+    }
     var file = try dir.createFileAtomic(io, last_tui_session, .{ .replace = true, .permissions = .fromMode(0o600) });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, name);
@@ -6598,7 +6606,12 @@ test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial I
         try std.testing.expectEqualStrings("s_1700000200_1_222", r_cont.matched.id);
 
         // Reading an old conversation and closing it must not affect headless runs.
-        try rememberTuiSession(io, sdir, p1);
+        try rememberTuiSession(io, sdir, p2);
+        const dotted = try gpa.print("{s}/./{s}", .{ sdir, std.Io.Dir.path.basename(p1) });
+        defer gpa.free(dotted);
+        var explicit = try resolveWorkspaceResumeTarget(gpa, io, sdir, dotted, .none);
+        defer explicit.deinit(gpa);
+        try rememberTuiSession(io, sdir, explicit.matched.path);
         var r_visited = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
         defer r_visited.deinit(gpa);
         try std.testing.expectEqualStrings(p1, r_visited.matched.path);
@@ -6610,6 +6623,9 @@ test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial I
         try std.testing.expectEqualStrings(p2, r_explicit.matched.path);
 
         try rememberTuiSession(io, sdir, "unrelated/session.wal");
+        const outside = try gpa.print("{s}/../{s}", .{ sdir, std.Io.Dir.path.basename(p2) });
+        defer gpa.free(outside);
+        try rememberTuiSession(io, sdir, outside);
         var r_local = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
         defer r_local.deinit(gpa);
         try std.testing.expectEqualStrings(p1, r_local.matched.path);

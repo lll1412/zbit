@@ -14167,7 +14167,30 @@ fn serializeToolCallsArrayRedacted(l0: std.mem.Allocator, calls: []const Collect
     return w.toOwnedSlice();
 }
 
+test "empty assistant receipts stay in the transcript and out of model input" {
+    const a = std.testing.allocator;
+    var segments = mem_mod.SegmentStore.init();
+    defer segments.deinit(a);
+    var role = "assistant".*;
+    var summary = "{\"elapsed_ms\":350}".*;
+    var entry: HistoryEntry = .{ .turn_id = 7, .step_idx = 1, .kind = .assistant, .role = &role, .content = &.{} };
+    try appendSerializedHistoryEntry(&segments, a, &entry);
+    try std.testing.expectEqual(0, segments.total_bytes);
+    var reply = "answer".*;
+    entry.content = &reply;
+    try appendSerializedHistoryEntry(&segments, a, &entry);
+    const before = segments.total_bytes;
+    try std.testing.expect(before > 0);
+    entry.content = &.{};
+    entry.display_json = &summary;
+    try appendSerializedHistoryEntry(&segments, a, &entry);
+    try std.testing.expectEqual(before, segments.total_bytes);
+}
+
 fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.Allocator, entry: *const HistoryEntry) !void {
+    // An empty stop can own a display receipt, but content:null is only
+    // valid with tool calls. Apply this before writing even a separator.
+    if (entry.kind == .assistant and entry.content.len == 0 and entry.tool_calls_json.len == 0) return;
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
     if (segments.total_bytes > 0) try w.writer.writeByte(',');

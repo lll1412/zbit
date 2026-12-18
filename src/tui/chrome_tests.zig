@@ -4844,6 +4844,33 @@ test "parallel calls sharing an ID bind results to the right target" {
     try std.testing.expectEqual(0, md.active_tool_count);
 }
 
+test "identical unsequenced results complete both parallel calls once during a stop" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    for (0..2) |_| try uxEvent(&h,
+        \\{"type":"tool_start","name":"read","call_id":"w","args_summary":"same"}
+    );
+    h.state.turn_interrupt_requested = true;
+    for (0..3) |_| try uxEvent(&h,
+        \\{"type":"tool_end","name":"read","call_id":"w","args_summary":"same","content":"same"}
+    );
+    try std.testing.expectEqual(0, h.state.md.active_tool_count);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
+    );
+    var completed: usize = 0;
+    for (h.state.md.lines.items) |line| {
+        try std.testing.expect(line.kind != .tool_err);
+        if (line.kind == .tool_ok) completed += 1;
+    }
+    try std.testing.expectEqual(2, completed);
+}
+
 test "a local interruption still consumes its server acknowledgement and releases the composer" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);
