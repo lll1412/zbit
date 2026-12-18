@@ -8783,7 +8783,9 @@ fn freeSessionLineage(l0: std.mem.Allocator, lin: SessionLineage) void {
 
 fn sessionCancelWakeCb(ctx: *anyopaque, epoch: u64) void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    self.net_cancel.triggerEpoch(self.io, epoch);
+    if (epoch > self.cancel_scope.cancelledThrough()) {
+        self.net_cancel.triggerSingle(self.io, epoch);
+    } else self.net_cancel.triggerEpoch(self.io, epoch);
     self.jobs.wakeWaiters();
     wakeMailboxWaiters(self);
     if (self.shared) |sr| {
@@ -20798,6 +20800,7 @@ test "bound steers expire on turn exit even when interrupted before the next ste
     defer sess.deinit();
     sess.active_turn_id = 42;
     sess.turn_active_for_steer = true;
+    const older_follow_up = sess.cancel_scope.issueEpoch(io);
     const token = sess.cancel_scope.beginEpoch(io, 0);
     defer sess.cancel_scope.clearActiveEpoch(io, token.epoch);
     try std.testing.expect(try sess.steerIfActive(42, "one", "never start later"));
@@ -20807,12 +20810,21 @@ test "bound steers expire on turn exit even when interrupted before the next ste
     try std.testing.expect(!token.isCancelled());
     try std.testing.expect(sess.interruptMatchingTurn(42));
     try std.testing.expect(token.isCancelled());
+    try std.testing.expect(sess.net_cancel.isCancelledFor(token.epoch));
+    try std.testing.expect(!sess.cancel_scope.isCancelledFor(older_follow_up));
+    try std.testing.expect(!sess.net_cancel.isCancelledFor(older_follow_up));
     try std.testing.expect(!try sess.steerIfActive(42, "stopping", "keep in draft"));
     try std.testing.expectEqual(3, sess.steer_queue.items.len);
     sess.finishSteerWindow(42);
     try std.testing.expectEqual(1, sess.steer_queue.items.len);
     try std.testing.expectEqualStrings("independent", sess.steer_queue.items[0].text);
     try std.testing.expect(!try sess.steerIfActive(42, "late", "stale"));
+    sess.cancel_scope.clearActiveEpoch(io, token.epoch);
+    const next = sess.cancel_scope.beginEpoch(io, older_follow_up);
+    defer sess.cancel_scope.clearActiveEpoch(io, next.epoch);
+    sess.net_cancel.prepareEpoch(io, next.epoch);
+    try std.testing.expect(!next.isCancelled() and !sess.interrupted.load(.acquire));
+    try std.testing.expect(!sess.net_cancel.isCancelledFor(next.epoch));
 }
 
 test "steer injects <user_steer> into L1 tail on next step without altering in-flight step 0" {

@@ -3074,6 +3074,10 @@ fn submitSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState
 }
 
 fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !bool {
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+        state.setNotice(state.language().text("Enter a message first", "请先输入消息"));
+        return false;
+    }
     if (state.requireProvider()) return false;
     if (state.req_attachment != null and !state.attachment_preview) {
         state.setNotice(state.language().text("Importing image, try again shortly", "图片正在导入，请稍后发送"));

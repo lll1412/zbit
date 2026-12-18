@@ -1328,6 +1328,7 @@ pub fn restorePausedQueue(l0: std.mem.Allocator, state: *TuiAppState) !void {
 fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: bool) !void {
     if (!state.is_running) {
         state.awaiting_turn_start = false;
+        state.turn_interrupt_requested = false;
         state.preceding_turn = null;
         state.req_turn_inject = null;
         state.steer_draft_pending = state.pending_steers.items.items.len > 0;
@@ -3126,6 +3127,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             const is_accounting = is_tool_end or std.mem.eql(u8, ev_type, "tool_start") or std.mem.eql(u8, ev_type, "turn_stats");
             const is_stream_ev = is_accounting or std.mem.eql(u8, ev_type, "text_delta") or
                 std.mem.eql(u8, ev_type, "reasoning_delta") or std.mem.eql(u8, ev_type, "attempt_discarded");
+            var session_only = false;
             if (!is_child_ev and (is_start or is_finish or is_stream_ev)) {
                 // A late start must not bind an optimistic prompt to another
                 // session's turn id, or change the current branch generation.
@@ -3139,19 +3141,30 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         // is busy. Earlier turns cannot claim our local draft
                         // or finish it with a pre-start validation error.
                         const other = if (jsonStr(p, "client_op_id")) |op| !std.mem.eql(u8, op, &state.pending_op) else false;
-                        if (is_start and other) state.preceding_turn = tid;
-                        if ((is_finish and other) or state.preceding_turn == tid) {
-                            if (is_finish) {
-                                state.md.last_done_turn = @max(state.md.last_done_turn, tid);
-                                state.preceding_turn = null;
-                            }
+                        if (is_start and other) {
+                            if (state.preceding_turn != tid) state.preceding_seq = null;
+                            state.preceding_turn = tid;
+                            return;
+                        }
+                        if (is_finish and (other or state.preceding_turn == tid)) {
+                            state.md.last_done_turn = @max(state.md.last_done_turn, tid);
+                            state.preceding_turn = null;
                             return;
                         }
                     }
                 }
-                if (is_stream_ev and state.awaiting_turn_start and state.preceding_turn != null) return;
+                if (is_stream_ev and state.awaiting_turn_start and state.preceding_turn != null) {
+                    // File changes and token totals are shared by the whole
+                    // session, even while its reply belongs to another client.
+                    if (!is_tool_end and !std.mem.eql(u8, ev_type, "turn_stats")) return;
+                    if (jsonU64(p, "seq")) |seq| {
+                        if (state.preceding_seq != null and seq <= state.preceding_seq.?) return;
+                        state.preceding_seq = seq;
+                    }
+                    session_only = true;
+                }
             }
-            if (!is_child_ev and (is_finish or is_stream_ev)) {
+            if (!is_child_ev and !session_only and (is_finish or is_stream_ev)) {
                 if (state.md.currentMetrics()) |m| {
                     if (m.hasProgress()) {
                         // An interrupt is a request. Until the authoritative
@@ -3287,6 +3300,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     // injection result arrives. Do not attach it to this turn.
                     if (state.pending_steers.items.items.len > 0 or state.queue_auto_paused)
                         try pauseAfterFailure(l0, state, true);
+                    state.turn_interrupt_requested = false;
                     state.queue_auto_paused = false;
                     try flushStreamPacer(l0, state);
                     try state.md.appendUserMessage(l0, prompt);
@@ -3510,11 +3524,13 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.immediate_render_needed = true;
                     }
                 } else {
-                    try flushStreamPacer(l0, state);
                     state.immediate_render_needed = true;
-                    if (state.md.currentMetrics()) |m| if (end_info.duration_ms) |duration| {
-                        m.tool_ms = (m.tool_ms orelse 0) +| duration;
-                    };
+                    if (!session_only) {
+                        try flushStreamPacer(l0, state);
+                        if (state.md.currentMetrics()) |m| if (end_info.duration_ms) |duration| {
+                            m.tool_ms = (m.tool_ms orelse 0) +| duration;
+                        };
+                    }
                     if (md_mod.isShellToolName(name) or
                         (!is_err and (std.mem.eql(u8, name, "edit") or
                             std.mem.eql(u8, name, "write") or
@@ -3543,7 +3559,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             };
                         };
                     }
-                    try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
+                    if (!session_only) try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
                 }
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 const prompt_tok: u64 = if (p.get("prompt_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
@@ -3578,6 +3594,18 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     return;
                 }
 
+                const eff_cached = @min(prompt_tok, @max(cached_tok, cache_n));
+                const reported = if (p.get("cache_reported")) |v| v == .bool and v.bool else p.get("cached_tokens") != null or p.get("cache_n") != null;
+                state.session_total_prompt_tokens +|= prompt_tok;
+                if (reported) {
+                    state.session_cache_inputs +|= prompt_tok;
+                    state.session_total_cached_tokens +|= eff_cached;
+                }
+                state.session_total_completion_tokens +|= comp_tok;
+                if (session_only) {
+                    state.immediate_render_needed = true;
+                    return;
+                }
                 // Record actual usage now without dumping the final text burst.
                 // Thinking must already exist when attaching its token count.
                 try state.pacer.flushThinking(l0, &state.md);
@@ -3595,16 +3623,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (state.md.currentMetrics()) |m| m.reasoning = (m.reasoning orelse 0) +| @as(u64, @intCast(rv.integer));
                 };
 
-                const eff_cached = @min(prompt_tok, @max(cached_tok, cache_n));
-                state.cache_reported = if (p.get("cache_reported")) |v| v == .bool and v.bool else p.get("cached_tokens") != null or p.get("cache_n") != null;
+                state.cache_reported = reported;
                 state.prompt_estimated = if (p.get("prompt_estimated")) |v| v == .bool and v.bool else false;
                 const estimated_output = if (p.get("completion_estimated")) |v| v == .bool and v.bool else false;
-                state.session_total_prompt_tokens += prompt_tok;
-                if (state.cache_reported) {
-                    state.session_cache_inputs += prompt_tok;
-                    state.session_total_cached_tokens += eff_cached;
-                }
-                state.session_total_completion_tokens += comp_tok;
                 if (prompt_tok > 0) {
                     state.prompt_tokens = prompt_tok;
                     state.cached_tokens = eff_cached;

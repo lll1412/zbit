@@ -5687,6 +5687,21 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         try uxEvent(&h,
             \\{"type":"text_delta","text":"foreign"}
         );
+        const before = st.path_generation;
+        try uxEvent(&h,
+            \\{"type":"tool_end","seq":10,"turn_id":2,"name":"write","call_id":"w","duration_ms":500,"display":{"kind":"diff","path":"other.txt"}}
+        );
+        const stats =
+            \\{"type":"turn_stats","seq":11,"turn_id":2,"prompt_tokens":35,"cached_tokens":15,"completion_tokens":19}
+        ;
+        try uxEvent(&h, stats);
+        try uxEvent(&h, stats);
+        try std.testing.expect(st.path_generation > before and st.chrome.modified_files.items.len == 1);
+        try std.testing.expectEqual(35, st.session_total_prompt_tokens);
+        try std.testing.expectEqual(15, st.session_total_cached_tokens);
+        try std.testing.expectEqual(19, st.session_total_completion_tokens);
+        try std.testing.expectEqual(0, st.completion_tokens);
+        try std.testing.expect(st.md.currentMetrics().?.tool_ms == null);
         if (stop) try press(&h, .{ .codepoint = vaxis.Key.escape });
         try uxEvent(&h,
             \\{"type":"done","turn_id":2,"ok":true}
@@ -5765,6 +5780,28 @@ test "steer recovery: failed resume releases ordinary follow-up after a late pos
     try busyResponse(&h, st.req_session_resume.?);
     try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
     try std.testing.expect(st.queue.items.items.len == 0 and !st.switching_session);
+}
+
+test "steer recovery: a rejected send clears deferred stop before an attached turn starts" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    const st = &h.state;
+    try rpc.sendPromptRpc(a, &h.client, "rejected", st);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.turn_interrupt_requested);
+    try busyResponse(&h, st.req_turn_send.?);
+    try std.testing.expect(!st.turn_interrupt_requested and !st.awaiting_turn_start and !st.is_running);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"external","turn_id":5}
+    );
+    try st.composer.appendSlice(a, "now");
+    st.cursor = 3;
+    try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try std.testing.expect(st.req_turn_inject != null and !st.turn_interrupt_requested);
 }
 
 test "a disconnect while waiting for steer acknowledgement keeps a sealed reply" {

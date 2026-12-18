@@ -21,6 +21,7 @@ pub const CancelSignal = struct {
     write_fd: std.posix.fd_t = -1,
     active_sock_fd: std.posix.fd_t = -1,
     cancelled_through: std.atomic.Value(u64) = .init(0),
+    cancelled_single: std.atomic.Value(u64) = .init(0),
 
     pub fn init(io: std.Io) !CancelSignal {
         const fds = try createNonBlockingPipe(io);
@@ -52,6 +53,14 @@ pub const CancelSignal = struct {
         self.wakeLocked();
     }
 
+    /// Wake the active request without cancelling earlier queued epochs.
+    pub fn triggerSingle(self: *CancelSignal, io: std.Io, epoch: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.cancelled_single.store(epoch, .release);
+        self.wakeLocked();
+    }
+
     /// 触发当前信号的简化入口（用于独立单次请求取消）。
     pub fn trigger(self: *CancelSignal, io: std.Io) void {
         self.mutex.lockUncancelable(io);
@@ -69,19 +78,19 @@ pub const CancelSignal = struct {
     pub fn prepareEpoch(self: *CancelSignal, io: std.Io, epoch: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.cancelled_through.load(.acquire) >= epoch) return;
+        if (self.isCancelledFor(epoch)) return;
         self.drainPipeLocked();
     }
 
     pub fn isCancelledFor(self: *const CancelSignal, epoch: u64) bool {
-        return self.cancelled_through.load(.acquire) >= epoch;
+        return self.cancelled_through.load(.acquire) >= epoch or self.cancelled_single.load(.acquire) == epoch;
     }
 
     /// 绑定当前尝试的底层 socket fd（`borrowed_in_cb` 至 `detachSocket` 为止）；若已取消则返回 `error.Interrupted`。
     pub fn attachSocket(self: *CancelSignal, io: std.Io, epoch: u64, sock_fd: std.posix.fd_t) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.cancelled_through.load(.acquire) >= epoch) return error.Interrupted;
+        if (self.isCancelledFor(epoch)) return error.Interrupted;
         self.active_sock_fd = sock_fd;
     }
 

@@ -1756,6 +1756,7 @@ pub const TuiAppState = struct {
     awaiting_turn_start: bool = false,
     pending_op: [28]u8 = @splat(0),
     preceding_turn: ?u64 = null,
+    preceding_seq: ?u64 = null,
     steer_draft_pending: bool = false,
     deferred_initial_prompt: ?[]u8 = null,
     session_epoch: u64 = 1,
@@ -4764,6 +4765,7 @@ pub fn collectSlashArgOptions(
 /// drops pending modals and appends the disconnect notice to the transcript. `state` is mutated in place.
 pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.is_running = false;
+    state.turn_interrupt_requested = false;
     state.req_session_resume = null;
     state.switching_session = false;
     state.active_turn_epoch = null;

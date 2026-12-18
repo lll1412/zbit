@@ -453,6 +453,9 @@ pub const CancelScope = struct {
     next_epoch: u64 = 0,
     active_epoch: u64 = 0,
     cancelled_through: std.atomic.Value(u64) = .init(0),
+    // A normal turn can overtake an older queued follow-up. A targeted
+    // interrupt must not advance the whole-queue cancellation boundary.
+    cancelled_single: std.atomic.Value(u64) = .init(0),
     /// borrowed_in_cb: optional legacy atomic cancel flag kept synchronized under `mutex`.
     compat_flag: ?*std.atomic.Value(bool) = null,
     /// borrowed_in_cb: optional wakeup callback invoked under `mutex` on cancel.
@@ -494,7 +497,7 @@ pub const CancelScope = struct {
         };
         if (eff_epoch > self.next_epoch) self.next_epoch = eff_epoch;
         self.active_epoch = eff_epoch;
-        const already_cancelled = self.cancelled_through.load(.acquire) >= eff_epoch;
+        const already_cancelled = self.isCancelledFor(eff_epoch);
         if (self.compat_flag) |cf| cf.store(already_cancelled, .release);
         return .{ .scope = self, .epoch = eff_epoch };
     }
@@ -585,7 +588,9 @@ pub const CancelScope = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (epoch == 0 or self.active_epoch != epoch) return false;
-        self.cancelLocked(io, epoch);
+        self.cancelled_single.store(epoch, .release);
+        if (self.compat_flag) |cf| cf.store(true, .release);
+        self.wakeLocked(io, epoch);
         return true;
     }
 
@@ -601,6 +606,10 @@ pub const CancelScope = struct {
                 cf.store(true, .release);
             }
         }
+        self.wakeLocked(io, target);
+    }
+
+    fn wakeLocked(self: *CancelScope, io: std.Io, target: u64) void {
         if (self.wake_cb) |cb| {
             if (self.wake_ctx) |ctx| cb(ctx, target);
         }
@@ -609,7 +618,7 @@ pub const CancelScope = struct {
 
     pub fn isCancelledFor(self: *const CancelScope, epoch: u64) bool {
         if (epoch == 0) return false;
-        return self.cancelled_through.load(.acquire) >= epoch;
+        return self.cancelled_through.load(.acquire) >= epoch or self.cancelled_single.load(.acquire) == epoch;
     }
 
     pub fn wakeWaiters(self: *CancelScope, io: std.Io) void {
