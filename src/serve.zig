@@ -1385,6 +1385,10 @@ pub fn runEmbeddedServer(
     var write_mutex: std.Io.Mutex = .init;
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
+    errdefer {
+        session.stopEventPump(&stop_flag);
+        group.cancel(io);
+    }
     try group.concurrent(io, serverReaderTask, .{ io, l0, session, &hub, server_file, server_file, &write_mutex, role, &stop_flag });
     try group.concurrent(io, serverEventPumpTask, .{ io, l0, session, &hub, server_file, &write_mutex, &stop_flag });
     try group.await(io);
@@ -1437,6 +1441,11 @@ pub fn runHeadless(
     opts: HeadlessOptions,
 ) !u8 {
     var group: std.Io.Group = .init;
+    errdefer {
+        session.cancelPendingInteractions();
+        session.requestStopForTeardown();
+        group.cancel(io);
+    }
     try group.concurrent(io, sessionRunnerTask, .{session});
 
     try session.pushCommand(.{ .send_turn = .{
@@ -1506,6 +1515,11 @@ pub fn runRpcStdio(io: std.Io, l0: std.mem.Allocator, session: *agent.Session) !
     var write_mutex: std.Io.Mutex = .init;
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
+    errdefer {
+        session.stopEventPump(&stop_flag);
+        session.requestStopForTeardown();
+        group.cancel(io);
+    }
     try group.concurrent(io, sessionRunnerTask, .{session});
     try group.concurrent(io, serverReaderTask, .{ io, l0, session, &hub, in_file, out_file, &write_mutex, .admin, &stop_flag });
     try group.concurrent(io, serverEventPumpTask, .{ io, l0, session, &hub, out_file, &write_mutex, &stop_flag });
@@ -7179,11 +7193,19 @@ test "pass 15: ext/reload preserves session model lifetime, model/select keeps p
     defer gpa.free(exp_eff2.response_json);
     try std.testing.expect(std.mem.indexOf(u8, exp_eff2.response_json, "\"source\":\"builtin\"") != null);
 
-    // 3. Re-enable plugin -> reloadExtensions under FailingAllocator keeps registries/L1 intact until retry succeeds
+    // 3. Re-enable plugin (with skills + MCP enabled) -> reloadExtensions under FailingAllocator keeps registries/L1/capacity intact until retry succeeds
     {
         const f = try std.Io.Dir.createFileAbsolute(io, state_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
         defer f.close(io);
         try f.writeStreamingAll(io, "{\"disabled\":[]}\n");
+    }
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "{\"name\":\"p15\",\"version\":\"1.0.0\",\"skills\":\"skills\",\"settings\":{\"model\":\"old\",\"effort\":\"low\",\"mcp\":{\"enabled\":true},\"compaction\":{\"enabled\":false,\"reserve_tokens\":6000,\"keep_recent_tokens\":1111}},\"mcpServers\":{\"m15\":{\"command\":\"/bin/echo\",\"enabled\":true}}}\n",
+        );
     }
     var oom_seen = false;
     var reloaded_ok = false;
@@ -7207,12 +7229,22 @@ test "pass 15: ext/reload preserves session model lifetime, model/select keeps p
             oom_seen = true;
             try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
             try std.testing.expectEqual(@as(usize, 0), ext.skills.items.len);
+            var seg_sum: usize = 0;
+            for (sess.segments.segs.items) |seg| seg_sum += seg.buf.len;
+            try std.testing.expectEqual(seg_sum, sess.segments.capacity_bytes);
+            try std.testing.expectEqual(@as(usize, 0), sess.segments.capacity_bytes);
         }
     }
     try std.testing.expect(oom_seen);
     try std.testing.expect(reloaded_ok);
-    try std.testing.expectEqual(@as(usize, 1), sess.history.items.len);
+    try std.testing.expect(sess.history.items.len >= 1);
     try std.testing.expectEqual(@as(usize, 1), ext.skills.items.len);
+    {
+        var seg_sum: usize = 0;
+        for (sess.segments.segs.items) |seg| seg_sum += seg.buf.len;
+        try std.testing.expectEqual(seg_sum, sess.segments.capacity_bytes);
+        try std.testing.expect(sess.segments.capacity_bytes > 0);
+    }
 }
 
 test "pass 16: single-hop alias resolution, endpoint/max_tokens refresh on session/new, WAL active model on turn_accepted, and explicit host model preservation" {

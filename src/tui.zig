@@ -121,6 +121,8 @@ pub fn runWithOptions(
         },
     });
     vx.setPasteAllocator(l0);
+    // Clear TUI telemetry after vx.deinit and state.deinit release all tracked TUI memory.
+    defer clearTuiMemoryTelemetry();
     defer vx.deinit(l0, tty.writer());
     defer resetMousePointer(&vx, tty.writer());
 
@@ -844,6 +846,11 @@ const FrameProbe = struct {
 fn nsSince(a: std.Io.Timestamp, b: std.Io.Timestamp) u64 {
     const d = b.nanoseconds - a.nanoseconds;
     return if (d > 0) @intCast(d) else 0;
+}
+
+fn clearTuiMemoryTelemetry() void {
+    const tel = mem_mod.activeTelemetry() orelse return;
+    tel.clearTuiSnapshot();
 }
 
 fn publishTuiMemoryTelemetry(io: std.Io, state: *const TuiAppState, last_pub_ns: *i96, now_ns: i96) void {
@@ -1925,6 +1932,7 @@ test "TUI resize, paste, child transcript, telemetry publication, and shutdown p
         var env_map: std.process.Environ.Map = .init(tui_alloc);
         defer env_map.deinit();
 
+        defer clearTuiMemoryTelemetry();
         var vx = try vaxis.init(io, tui_alloc, &env_map, .{});
         var out: std.Io.Writer.Allocating = .init(tui_alloc);
         defer out.deinit();
@@ -1968,6 +1976,9 @@ test "TUI resize, paste, child transcript, telemetry publication, and shutdown p
 
     try std.testing.expectEqual(@as(usize, 0), tui_tracker.liveBytes());
     try std.testing.expectEqual(@as(usize, 0), root_tracker.liveBytes());
+    const after_view = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(@as(usize, 0), after_view.tui_bytes);
+    try std.testing.expect(!after_view.tui_detail_valid);
 }
 
 test {

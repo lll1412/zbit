@@ -681,6 +681,7 @@ pub const Registry = struct {
     next_external_id: u32 = 1,
     defs: std.ArrayList(ExternalToolDef) = .empty,
     tools_json_buf: []u8 = &.{},
+    telemetry_lock: u8 = 0,
     telemetry: ?*mem_mod.MemoryTelemetry = null,
     published_tools_json_bytes: usize = 0,
 
@@ -821,11 +822,26 @@ pub const Registry = struct {
         };
     }
 
+    fn lockTelemetryState(self: *Registry) void {
+        while (@cmpxchgWeak(u8, &self.telemetry_lock, 0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlockTelemetryState(self: *Registry) void {
+        @atomicStore(u8, &self.telemetry_lock, 0, .release);
+    }
+
     pub fn deinit(self: *Registry) void {
-        if (self.telemetry) |tel| {
-            if (self.published_tools_json_bytes > 0) {
-                tel.subRegistryToolsBytes(self.published_tools_json_bytes);
-                self.published_tools_json_bytes = 0;
+        self.lockTelemetryState();
+        const tel_opt = self.telemetry;
+        const pub_bytes = self.published_tools_json_bytes;
+        self.published_tools_json_bytes = 0;
+        self.telemetry = null;
+        self.unlockTelemetryState();
+        if (tel_opt) |tel| {
+            if (pub_bytes > 0) {
+                tel.subRegistryToolsBytes(pub_bytes);
             }
         }
         self.defs.deinit(self.l0);
@@ -833,9 +849,11 @@ pub const Registry = struct {
     }
 
     pub fn attachTelemetry(self: *Registry, telemetry: *mem_mod.MemoryTelemetry) void {
+        self.lockTelemetryState();
+        defer self.unlockTelemetryState();
         if (self.telemetry != null) return;
         self.telemetry = telemetry;
-        if (self.tools_json_buf.len > 0 and self.published_tools_json_bytes == 0) {
+        if (self.frozen and self.tools_json_buf.len > 0 and self.published_tools_json_bytes == 0) {
             telemetry.addRegistryToolsBytes(self.tools_json_buf.len);
             self.published_tools_json_bytes = self.tools_json_buf.len;
         }
@@ -885,6 +903,8 @@ pub const Registry = struct {
         }
         try w.writer.writeByte(']');
         self.tools_json_buf = try w.toOwnedSlice();
+        self.lockTelemetryState();
+        defer self.unlockTelemetryState();
         self.frozen = true;
         if (self.telemetry) |tel| {
             if (self.published_tools_json_bytes == 0 and self.tools_json_buf.len > 0) {

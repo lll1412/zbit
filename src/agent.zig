@@ -1778,6 +1778,7 @@ pub const Session = struct {
         }
 
         // 仅在 WAL 持久化成功后才移除 unknown_meta 与 unknown_calls
+        markSessionMemoryDirty(self);
         {
             self.history_mutex.lockUncancelable(self.io);
             defer self.history_mutex.unlock(self.io);
@@ -1811,6 +1812,7 @@ pub const Session = struct {
         );
         defer l0.free(note_tag);
         try self.appendL1TailNote(note_tag);
+        publishSessionMemorySnapshot(self);
         return true;
     }
 
@@ -2331,6 +2333,7 @@ pub const Session = struct {
                 continue;
             }
 
+            markSessionMemoryDirty(self);
             {
                 self.history_mutex.lockUncancelable(self.io);
                 defer self.history_mutex.unlock(self.io);
@@ -2602,6 +2605,7 @@ pub const Session = struct {
         try appendWalWithPayload(self, .compaction_checkpoint, self.next_turn_id, 0, 0, "", wal_payload);
 
         // 6. 全部校验与落盘成功后再原子替换旧 SegmentStore / history
+        markSessionMemoryDirty(self);
         var old_segments: mem_mod.SegmentStore = undefined;
         var old_history: std.ArrayList(HistoryEntry) = undefined;
         {
@@ -4998,18 +5002,22 @@ pub const Session = struct {
         const content_d = try l0.dupe(u8, note);
         errdefer if (!owned_in_history) l0.free(content_d);
 
-        self.history_mutex.lockUncancelable(self.io);
-        defer self.history_mutex.unlock(self.io);
-        try self.history.append(l0, .{
-            .turn_id = self.next_turn_id,
-            .step_idx = 0,
-            .kind = .system_note,
-            .role = role_d,
-            .content = content_d,
-            .est_tokens = estimateTokens(note),
-        });
-        owned_in_history = true;
-        try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+        markSessionMemoryDirty(self);
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            try self.history.append(l0, .{
+                .turn_id = self.next_turn_id,
+                .step_idx = 0,
+                .kind = .system_note,
+                .role = role_d,
+                .content = content_d,
+                .est_tokens = estimateTokens(note),
+            });
+            owned_in_history = true;
+            try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+        }
+        publishSessionMemorySnapshot(self);
     }
 
     /// 向 L1 追加一条普通用户消息（供回放、探针与测试使用）。
@@ -5930,6 +5938,21 @@ pub const Session = struct {
             self.pending_question_answer = self.allocs.l0.dupe(u8, "[cancelled]") catch null;
         }
         self.interact_cond.broadcast(self.io);
+    }
+
+    pub fn requestStopForTeardown(self: *Session) void {
+        const l0 = self.allocs.l0;
+        var targets = snapshotChildCancelTargets(self, .whole_tree);
+        defer freeChildCancelTargets(l0, &targets);
+        self.cancel_scope.cancel(self.io);
+        self.cancelPendingInteractions();
+        wakeMailboxWaiters(self);
+        cancelSnapshottedChildTargets(self, targets.items);
+        self.mutex.lockUncancelable(self.io);
+        self.discardQueuedCommands();
+        self.closed = true;
+        self.cmd_cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
     }
 
     pub fn resolveApproval(
@@ -7664,6 +7687,7 @@ fn commitStagedWalHydration(
     var old_rewound_prompt: []u8 = &.{};
     var old_unknown_calls: std.ArrayList([]const u8) = .empty;
 
+    markSessionMemoryDirty(self);
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -9242,6 +9266,8 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
         }
         if (!emitted_done) {
             emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
+            publishSessionMemorySnapshot(self);
+            emitSessionMemorySample(self, .turn_post_reset, attempted_turn_id);
         }
     };
 }
@@ -9715,7 +9741,8 @@ fn markSessionMemoryDirty(self: *Session) void {
 
 fn publishSessionMemorySnapshot(self: *Session) void {
     const tel = self.registered_telemetry orelse return;
-    const snap = computeSessionMemorySnapshot(self);
+    var snap = computeSessionMemorySnapshot(self);
+    snap.keep_dirty = self.turn_active.load(.acquire);
     tel.publishSession(self.mem_slot, snap);
 }
 
@@ -13306,8 +13333,17 @@ fn executeTurnWithInput(
 ) !void {
     try self.state_op_mutex.lock(self.io);
     defer self.state_op_mutex.unlock(self.io);
+    var attempted_turn_id_for_sample: ?u64 = null;
+    var terminal_sample_emitted = false;
+    defer {
+        self.turn_active.store(false, .release);
+        publishSessionMemorySnapshot(self);
+        if (!terminal_sample_emitted and emitted_done.*) {
+            emitSessionMemorySample(self, .turn_post_reset, attempted_turn_id_for_sample);
+        }
+    }
     self.turn_active.store(true, .release);
-    defer self.turn_active.store(false, .release);
+    markSessionMemoryDirty(self);
 
     const l0 = self.allocs.l0;
     if (input_meta.is_envelope and input_meta.message_id.len > 0) {
@@ -13336,6 +13372,7 @@ fn executeTurnWithInput(
 
     const turn_id = self.next_turn_id;
     self.next_turn_id += 1;
+    attempted_turn_id_for_sample = turn_id;
     if (attempted_turn_id_out) |p_tid| p_tid.* = turn_id;
 
     {
@@ -13426,7 +13463,6 @@ fn executeTurnWithInput(
 
     self.l2_step_peak_bytes = self.turn_arena.queryCapacity();
     self.l2_last_reset_ok = null;
-    markSessionMemoryDirty(self);
 
     const init_cfg = blk: {
         self.lockConfig();
@@ -13463,12 +13499,12 @@ fn executeTurnWithInput(
             self.turn_active_for_steer = false;
             self.mailbox_mutex.unlock(self.io);
         }
-        publishSessionMemorySnapshot(self);
-        if (emitted_done.*) emitSessionMemorySample(self, .turn_post_reset, turn_id);
         return err;
     };
+    self.turn_active.store(false, .release);
     publishSessionMemorySnapshot(self);
     emitSessionMemorySample(self, .turn_post_reset, turn_id);
+    terminal_sample_emitted = true;
 }
 
 fn executeTurnLoop(
@@ -14276,6 +14312,7 @@ fn repairHistoryToolPairing(self: *Session) !void {
 
     var old_history: std.ArrayList(HistoryEntry) = .empty;
     var old_segments = mem_mod.SegmentStore.init();
+    markSessionMemoryDirty(self);
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -17743,8 +17780,9 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
         old_fps.deinit(alloc);
     }
     if (self.mcp) |old_mgr| {
+        try old_fps.ensureTotalCapacity(alloc, old_mgr.registry.servers.items.len);
         for (old_mgr.registry.servers.items) |*s| {
-            try old_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
+            old_fps.appendAssumeCapacity(try computeMcpServerFingerprint(alloc, s));
         }
     }
 
@@ -17777,8 +17815,9 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
                 return err;
             };
             staged_mcp = mgr_ptr;
+            try new_fps.ensureTotalCapacity(alloc, mgr_ptr.registry.servers.items.len);
             for (mgr_ptr.registry.servers.items) |*s| {
-                try new_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
+                new_fps.appendAssumeCapacity(try computeMcpServerFingerprint(alloc, s));
             }
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -17808,6 +17847,7 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
 
     // Stage serialized L1 note entries & segment bytes BEFORE mutating extension/MCP runtime state
     if (owned_skills_note != null or mcp_delta.len > 0) {
+        markSessionMemoryDirty(self);
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
         const extra_notes: usize = @as(usize, @intFromBool(owned_skills_note != null)) + @as(usize, @intFromBool(mcp_delta.len > 0));
@@ -17816,6 +17856,7 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
         const saved_segs_len = self.segments.segs.items.len;
         const saved_last_len: usize = if (saved_segs_len > 0) self.segments.segs.items[saved_segs_len - 1].len else 0;
         const saved_total = self.segments.total_bytes;
+        const saved_capacity = self.segments.capacity_bytes;
         var note1_opt: ?HistoryEntry = null;
         var note2_opt: ?HistoryEntry = null;
         errdefer {
@@ -17825,6 +17866,7 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
             self.segments.segs.shrinkRetainingCapacity(saved_segs_len);
             if (saved_segs_len > 0) self.segments.segs.items[saved_segs_len - 1].len = saved_last_len;
             self.segments.total_bytes = saved_total;
+            self.segments.capacity_bytes = saved_capacity;
         }
         if (owned_skills_note) |sn| {
             note1_opt = try prepareTailNote(l0, &self.segments, self.next_turn_id, sn);
@@ -17856,6 +17898,9 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
         self.reg.profile != .minimal and
         !self.reg.contains("mcp_search");
     updateMcpStatusSnapshotLocked(self, next_mcp_enabled);
+    if (owned_skills_note != null or mcp_delta.len > 0) {
+        publishSessionMemorySnapshot(self);
+    }
 
     return .{
         .delta = out_delta,
@@ -30623,6 +30668,7 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
         .ok = true,
         .err_msg = "",
     } });
+    emitSessionMemorySample(child_sess, .turn_post_reset, 1);
 
     // Append 3 tool_result history entries for bash (100B, 8000B, 200B) to verify max_single_*
     {
@@ -30692,6 +30738,7 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     var l0_root2_count: usize = 0;
     var l0_child_count: usize = 0;
     var saw_child_done = false;
+    var saw_child_memory_sample = false;
     var saw_root_llm = false;
     var lines = std.mem.splitScalar(u8, raw_trace, '\n');
     while (lines.next()) |line| {
@@ -30734,6 +30781,10 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
             if (std.mem.eql(u8, sid, "sub_1_abcd")) l0_child_count += 1;
         } else if (std.mem.eql(u8, ev_type, "turn_done") and std.mem.eql(u8, sid, "sub_1_abcd")) {
             saw_child_done = true;
+        } else if (std.mem.eql(u8, ev_type, "memory_sample") and std.mem.eql(u8, sid, "sub_1_abcd")) {
+            saw_child_memory_sample = true;
+            try std.testing.expectEqualStrings("turn_post_reset", obj.get("phase").?.string);
+            try std.testing.expectEqual(@as(i64, 1), obj.get("turn_id").?.integer);
         } else if (std.mem.eql(u8, ev_type, "llm_request") and std.mem.eql(u8, sid, "s_root")) {
             const hs = obj.get("history_summary").?.object;
             const items = hs.get("items").?.array.items;
@@ -30757,6 +30808,7 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     try std.testing.expectEqual(@as(usize, 1), l0_root2_count);
     try std.testing.expectEqual(@as(usize, 1), l0_child_count);
     try std.testing.expect(saw_child_done);
+    try std.testing.expect(saw_child_memory_sample);
     try std.testing.expect(saw_root_llm);
     try std.testing.expect(root_sess.trace_l0_tools_cached);
     try std.testing.expect(root_sess.trace_l0_tools_count > 0);
@@ -32526,4 +32578,144 @@ test "memory attribution concurrent child creation and destruction produce no da
     const v_after = tel.captureSnapshot(mem_mod.traceNowMs(io));
     try std.testing.expectEqual(@as(usize, 0), v_after.session_count);
     try std.testing.expectEqual(mem_mod.AttributionStatus.complete, v_after.attribution_status);
+}
+
+test "memory attribution concurrent sessions sharing one previously frozen Registry count tools JSON once" {
+    const io = std.testing.io;
+    var root_tracker = mem_mod.TrackingAllocator.init(std.testing.allocator);
+    const gpa = root_tracker.allocator();
+
+    var tel = mem_mod.MemoryTelemetry.init(io, .other, &root_tracker, null, null);
+    const allocs = mem_mod.Allocators.initWithTelemetry(gpa, &tel);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+
+    // Pre-freeze a shared Registry BEFORE telemetry attachment
+    var shared_reg = try tools.Registry.init(gpa, false);
+    defer shared_reg.deinit();
+    _ = try shared_reg.freeze();
+    const expected_tools_bytes = shared_reg.tools_json_buf.len;
+    try std.testing.expect(expected_tools_bytes > 0);
+
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+
+    const Ctx = struct {
+        allocs: *const mem_mod.Allocators,
+        io: std.Io,
+        ws_abs: []const u8,
+        ext: *ext_mod.ExtManager,
+        reg: *tools.Registry,
+        mgr: *SessionManager,
+    };
+    const ctx: Ctx = .{
+        .allocs = &allocs,
+        .io = io,
+        .ws_abs = ws_abs,
+        .ext = &ext,
+        .reg = &shared_reg,
+        .mgr = mgr,
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, struct {
+            fn run(c: *const Ctx) void {
+                const s = Session.create(c.allocs, c.io, .{
+                    .cwd = c.ws_abs,
+                    .shared_resources = &c.mgr.shared,
+                    .model = "mock-shared-reg",
+                }, c.ext, c.reg) catch unreachable;
+                s.deinit();
+            }
+        }.run, .{&ctx});
+    }
+    for (threads) |th| th.join();
+
+    // Even after 4 concurrent Session.create attachments and destroys, shared_reg is still alive and counted EXACTLY once
+    const v_alive = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(expected_tools_bytes, v_alive.l0_registry_tools_bytes);
+
+    shared_reg.deinit();
+    shared_reg = try tools.Registry.init(gpa, true);
+    const v_freed = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(@as(usize, 0), v_freed.l0_registry_tools_bytes);
+}
+
+test "memory attribution preserves active-turn dirty state across intermediate publishes and refreshes on reconcile" {
+    const io = std.testing.io;
+    var root_tracker = mem_mod.TrackingAllocator.init(std.testing.allocator);
+    const gpa = root_tracker.allocator();
+
+    var tel = mem_mod.MemoryTelemetry.init(io, .other, &root_tracker, null, null);
+    const allocs = mem_mod.Allocators.initWithTelemetry(gpa, &tel);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .model = "mock-dirty",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. Mid-turn intermediate publish keeps dirty=1 -> captureSnapshot reports .stale
+    sess.turn_active.store(true, .release);
+    markSessionMemoryDirty(sess);
+    try sess.appendUserMessage("mid-turn note");
+    const v_stale = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(mem_mod.AttributionStatus.stale, v_stale.attribution_status);
+    try std.testing.expect(v_stale.history_conv_bytes > 0);
+
+    // 2. Turn completion clears turn_active and republishes -> .complete
+    sess.turn_active.store(false, .release);
+    publishSessionMemorySnapshot(sess);
+    const v_done = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(mem_mod.AttributionStatus.complete, v_done.attribution_status);
+
+    // 3. Reconcile refreshes snapshot cleanly
+    try sess.unknown_calls.append(gpa, try gpa.dupe(u8, "call_rec_1"));
+    const prev_conv = tel.captureSnapshot(mem_mod.traceNowMs(io)).history_conv_bytes;
+    try std.testing.expect(try sess.reconcileUnknownCall("call_rec_1", "resolved externally"));
+    const v_rec = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(mem_mod.AttributionStatus.complete, v_rec.attribution_status);
+    try std.testing.expect(v_rec.history_conv_bytes > prev_conv);
+
+    // 4. Failed pre-loop executeTurnSafeWithInput emits turn_done AND turn_post_reset memory_sample
+    const wal_p = try std.fs.path.join(gpa, &.{ ws_abs, "fail.wal" });
+    defer gpa.free(wal_p);
+    var w_fail = try store.WalWriter.open(io, wal_p);
+    w_fail.poisoned = true;
+    sess.wal = w_fail;
+
+    const trace_path = try std.fs.path.join(gpa, &.{ ws_abs, "preloop_fail.jsonl" });
+    defer gpa.free(trace_path);
+    try std.testing.expect(mem_mod.initTraceFile(io, trace_path, .fromMode(0o600)));
+    defer mem_mod.deinitTrace(io);
+
+    executeTurnSafeWithInput(sess, "failing pre-loop turn", 0, .{});
+    const v_after_fail = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(mem_mod.AttributionStatus.complete, v_after_fail.attribution_status);
+
+    mem_mod.deinitTrace(io);
+    const trace_got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(64 * 1024));
+    defer gpa.free(trace_got);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"type\":\"turn_done\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"type\":\"memory_sample\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"phase\":\"turn_post_reset\"") != null);
 }

@@ -766,6 +766,19 @@ pub fn evalDarwinVmSample(kr: i32, count: u32, fields: DarwinVmFields) ?OsMemory
     };
 }
 
+pub const darwin_basic_min_count: u32 = 4;
+
+/// Evaluates Darwin `MACH.TASK.BASIC.INFO` kernel return code, returned natural_t count, and resident_size.
+pub fn evalDarwinBasicSample(kr: i32, count: u32, resident_size: u64) ?OsMemorySample {
+    if (kr != 0 or count < darwin_basic_min_count or resident_size == 0) return null;
+    const basic_rss = resident_size / 1024;
+    if (basic_rss == 0) return null;
+    return .{
+        .source = .darwin_basic,
+        .rss_kb = basic_rss,
+    };
+}
+
 /// 读取当前进程 OS 物理内存采样（Linux 解析 `/proc/self/status`，macOS 优先 `TASK.VM.INFO` rev1 并回退 `MACH.TASK.BASIC.INFO`）。
 pub fn readOsMemorySample(io: std.Io) ?OsMemorySample {
     if (comptime builtin.os.tag == .linux) {
@@ -779,6 +792,10 @@ pub fn readOsMemorySample(io: std.Io) ?OsMemorySample {
         comptime {
             if (rev0_count != darwin_rev0_count or rev1_count != darwin_rev1_count) {
                 @compileError("unexpected task_vm_info_data_t revision layout");
+            }
+            const basic_min: u32 = @offsetOf(std.c.mach_task_basic_info, "user_time") / @sizeOf(std.c.natural_t);
+            if (basic_min != darwin_basic_min_count) {
+                @compileError("unexpected mach_task_basic_info layout");
             }
         }
         var vm_info: VmInfo = std.mem.zeroes(VmInfo);
@@ -807,13 +824,7 @@ pub fn readOsMemorySample(io: std.Io) ?OsMemorySample {
             @ptrCast(&basic_info),
             &basic_count,
         );
-        if (basic_kr != 0 or basic_info.resident_size == 0) return null;
-        const basic_rss = basic_info.resident_size / 1024;
-        if (basic_rss == 0) return null;
-        return .{
-            .source = .darwin_basic,
-            .rss_kb = @intCast(basic_rss),
-        };
+        return evalDarwinBasicSample(basic_kr, basic_count, basic_info.resident_size);
     } else {
         return null;
     }
@@ -864,6 +875,7 @@ pub const SessionMemorySnapshot = struct {
     l2_arena_bytes: usize = 0,
     l2_step_peak_bytes: usize = 0,
     l2_reset_ok: ?bool = null,
+    keep_dirty: bool = false,
 };
 
 pub const TuiMemorySnapshot = struct {
@@ -1089,6 +1101,7 @@ pub const MemoryTelemetry = struct {
         };
         if (idx >= MAX_SESSION_SLOTS) return;
         const slot = &self.slots[idx];
+        if (!isValidSlotHandle(slot, handle)) return;
         const prev_seq = @atomicLoad(u64, &slot.seq, .acquire);
         const odd = if ((prev_seq & 1) == 0) prev_seq +% 1 else prev_seq;
         @atomicStore(u64, &slot.seq, odd, .release);
@@ -1119,19 +1132,22 @@ pub const MemoryTelemetry = struct {
     pub fn markSessionDirty(self: *MemoryTelemetry, handle: SessionHandle) void {
         const idx = handle.slot_index orelse return;
         if (idx >= MAX_SESSION_SLOTS) return;
-        @atomicStore(u8, &self.slots[idx].dirty, 1, .release);
+        const slot = &self.slots[idx];
+        if (!isValidSlotHandle(slot, handle)) return;
+        @atomicStore(u8, &slot.dirty, 1, .release);
     }
 
     pub fn publishSession(self: *MemoryTelemetry, handle: SessionHandle, snap: SessionMemorySnapshot) void {
         const idx = handle.slot_index orelse return;
         if (idx >= MAX_SESSION_SLOTS) return;
         const slot = &self.slots[idx];
+        if (!isValidSlotHandle(slot, handle)) return;
         const prev_seq = @atomicLoad(u64, &slot.seq, .acquire);
         const odd = if ((prev_seq & 1) == 0) prev_seq +% 1 else prev_seq;
         @atomicStore(u64, &slot.seq, odd, .release);
 
         @atomicStore(u8, &slot.active, 1, .release);
-        @atomicStore(u8, &slot.dirty, 0, .release);
+        @atomicStore(u8, &slot.dirty, if (snap.keep_dirty) 1 else 0, .release);
         @atomicStore(u64, &slot.session_epoch, snap.session_epoch, .release);
         @atomicStore(i64, &slot.snapshot_ts_ms, snap.snapshot_ts_ms, .release);
         @atomicStore(u64, &slot.snapshot_seq, snap.snapshot_seq, .release);
@@ -1167,7 +1183,22 @@ pub const MemoryTelemetry = struct {
         @atomicStore(u64, &self.tui_seq, odd +% 1, .release);
     }
 
-    pub fn captureSnapshot(self: *const MemoryTelemetry, now_ms: i64) ProcessMemoryView {
+    pub fn clearTuiSnapshot(self: *MemoryTelemetry) void {
+        const prev_seq = @atomicLoad(u64, &self.tui_seq, .acquire);
+        const odd = if ((prev_seq & 1) == 0) prev_seq +% 1 else prev_seq;
+        @atomicStore(u64, &self.tui_seq, odd, .release);
+
+        @atomicStore(u8, &self.tui_published, 0, .release);
+        @atomicStore(i64, &self.tui_snapshot_ts_ms, 0, .release);
+        @atomicStore(usize, &self.tui_row_cache_capacity_bytes, 0, .release);
+        @atomicStore(usize, &self.tui_frame_arena_capacity_bytes, 0, .release);
+        @atomicStore(usize, &self.tui_markdown_owned_bytes, 0, .release);
+        @atomicStore(usize, &self.tui_pending_stream_bytes, 0, .release);
+
+        @atomicStore(u64, &self.tui_seq, odd +% 1, .release);
+    }
+
+    fn captureSnapshotOnce(self: *const MemoryTelemetry, now_ms: i64) struct { view: ProcessMemoryView, consistent: bool } {
         var view: ProcessMemoryView = .{
             .allocator_kind = self.allocator_kind,
             .zig_live_bytes = if (self.root_counter) |rc| rc.liveBytes() else null,
@@ -1181,7 +1212,7 @@ pub const MemoryTelemetry = struct {
 
         if (view.zig_live_bytes == null) {
             view.attribution_status = .unavailable;
-            return view;
+            return .{ .view = view, .consistent = true };
         }
 
         const overflow_sessions = @atomicLoad(u32, &self.overflow_active_sessions, .acquire);
@@ -1226,16 +1257,16 @@ pub const MemoryTelemetry = struct {
                         if (snap_ts > 0) {
                             oldest_ts = if (oldest_ts) |cur_old| @min(cur_old, snap_ts) else snap_ts;
                         }
-                        view.l0_current_prompt_bytes += l0_cur;
-                        view.l0_retired_prompt_bytes += l0_ret;
-                        view.l1_segments_bytes += l1_cap;
-                        view.l1_used_bytes += l1_used;
-                        view.history_conv_bytes += h_conv;
-                        view.history_tool_result_bytes += h_tool;
-                        view.history_tool_content_bytes += h_tcontent;
-                        view.history_tool_display_bytes += h_tdisp;
-                        view.history_index_bytes += h_idx;
-                        view.l2_arena_bytes += l2_cap;
+                        view.l0_current_prompt_bytes +|= l0_cur;
+                        view.l0_retired_prompt_bytes +|= l0_ret;
+                        view.l1_segments_bytes +|= l1_cap;
+                        view.l1_used_bytes +|= l1_used;
+                        view.history_conv_bytes +|= h_conv;
+                        view.history_tool_result_bytes +|= h_tool;
+                        view.history_tool_content_bytes +|= h_tcontent;
+                        view.history_tool_display_bytes +|= h_tdisp;
+                        view.history_index_bytes +|= h_idx;
+                        view.l2_arena_bytes +|= l2_cap;
                         if (l2_peak > 0) {
                             saw_l2_peak = true;
                             if (l2_peak > max_l2_peak) max_l2_peak = l2_peak;
@@ -1260,6 +1291,7 @@ pub const MemoryTelemetry = struct {
         if (any_reset_reported) view.l2_reset_ok = all_reset_ok;
 
         // Read coherent TUI detail snapshot if published
+        var tui_ok = false;
         var tui_attempt: usize = 0;
         while (tui_attempt < 4) : (tui_attempt += 1) {
             const ts1 = @atomicLoad(u64, &self.tui_seq, .acquire);
@@ -1271,6 +1303,7 @@ pub const MemoryTelemetry = struct {
             const pend_bytes = @atomicLoad(usize, &self.tui_pending_stream_bytes, .acquire);
             const ts2 = @atomicLoad(u64, &self.tui_seq, .acquire);
             if (ts1 == ts2) {
+                tui_ok = true;
                 if (pub_flag != 0) {
                     view.tui_detail_valid = true;
                     view.tui_row_cache_capacity_bytes = rc_cap;
@@ -1281,9 +1314,16 @@ pub const MemoryTelemetry = struct {
                 break;
             }
         }
+        if (!tui_ok) partial = true;
 
         if (oldest_ts) |old_ms| {
             view.snapshot_age_ms = if (now_ms > old_ms) @intCast(now_ms - old_ms) else 0;
+        }
+
+        const parts_sum_opt = checkedPartsSum(view);
+        const cross_source_ok = if (parts_sum_opt) |p_sum| p_sum <= view.zig_live_bytes.? else false;
+        if (!cross_source_ok) {
+            partial = true;
         }
 
         if (partial) {
@@ -1293,7 +1333,43 @@ pub const MemoryTelemetry = struct {
         } else {
             view.attribution_status = .complete;
         }
-        return view;
+        return .{ .view = view, .consistent = cross_source_ok and !partial };
+    }
+
+    pub fn captureSnapshot(self: *const MemoryTelemetry, now_ms: i64) ProcessMemoryView {
+        var attempt: usize = 0;
+        var res = self.captureSnapshotOnce(now_ms);
+        while (!res.consistent and attempt < 3) : (attempt += 1) {
+            res = self.captureSnapshotOnce(now_ms);
+        }
+        return res.view;
+    }
+
+    pub fn formatSampleLine(
+        self: *MemoryTelemetry,
+        io: std.Io,
+        out_buf: *[TRACE_SLOT_BYTES]u8,
+        phase: SamplePhase,
+        trigger: ?SessionTriggerInfo,
+    ) ?[]const u8 {
+        const os_sample = readOsMemorySample(io);
+        const ts_ms = traceNowMs(io);
+        const seq = self.nextSampleSeq();
+        const view = self.captureSnapshot(ts_ms);
+        const line = formatMemorySampleV2Buf(
+            out_buf,
+            ts_ms,
+            &self.run_id,
+            seq,
+            phase,
+            os_sample,
+            view,
+            trigger,
+        );
+        if (line == null) {
+            recordTraceDrop(.ui);
+        }
+        return line;
     }
 
     pub fn emitMemorySample(
@@ -1303,21 +1379,8 @@ pub const MemoryTelemetry = struct {
         trigger: ?SessionTriggerInfo,
     ) void {
         if (!isTraceEnabled()) return;
-        const os_sample = readOsMemorySample(io);
-        const ts_ms = traceNowMs(io);
-        const seq = self.nextSampleSeq();
-        const view = self.captureSnapshot(ts_ms);
         var buf: [TRACE_SLOT_BYTES]u8 = undefined;
-        const line = formatMemorySampleV2Buf(
-            &buf,
-            ts_ms,
-            &self.run_id,
-            seq,
-            phase,
-            os_sample,
-            view,
-            trigger,
-        ) orelse return;
+        const line = self.formatSampleLine(io, &buf, phase, trigger) orelse return;
         tryEmitTraceJsonLine(io, .ui, line);
     }
 };
@@ -1344,13 +1407,13 @@ pub fn formatMemorySampleV2Buf(
     view: ProcessMemoryView,
     trigger: ?SessionTriggerInfo,
 ) ?[]const u8 {
-    if (writeMemorySampleV2Internal(out_buf, ts_ms, run_id, sample_seq, phase, os_sample, view, trigger, true, true)) |line| {
+    if (writeMemorySampleV2Internal(out_buf, ts_ms, run_id, sample_seq, phase, os_sample, view, trigger, .full)) |line| {
         return line;
     }
-    if (writeMemorySampleV2Internal(out_buf, ts_ms, run_id, sample_seq, phase, os_sample, view, trigger, false, false)) |line| {
+    if (writeMemorySampleV2Internal(out_buf, ts_ms, run_id, sample_seq, phase, os_sample, view, trigger, .compact)) |line| {
         return line;
     }
-    return writeMemorySampleV2Internal(out_buf, ts_ms, run_id, sample_seq, phase, os_sample, view, trigger, false, true);
+    return writeMemorySampleV2Internal(out_buf, ts_ms, run_id, sample_seq, phase, os_sample, view, trigger, .minimal);
 }
 
 /// 采样当前进程内存状态并以 `.ui` 优先级非阻塞写入 L1 追踪队列（输出 `memory_sample` v2，向后兼容 v1）。
@@ -1378,11 +1441,135 @@ pub fn emitTraceMemorySample(io: std.Io) void {
             .attribution_status = .unavailable,
         },
         null,
-    ) orelse return;
+    ) orelse {
+        recordTraceDrop(.ui);
+        return;
+    };
     tryEmitTraceJsonLine(io, .ui, line);
 }
 
 // ════════════════ § 2 内部辅助与测试 ════════════════
+
+const FormatTier = enum {
+    full,
+    compact,
+    minimal,
+};
+
+fn isValidSlotHandle(slot: *const SessionSlot, handle: SessionHandle) bool {
+    return @atomicLoad(u8, &slot.claimed, .acquire) != 0 and
+        @atomicLoad(u64, &slot.generation, .acquire) == handle.generation and
+        @atomicLoad(u64, &slot.owner_id, .acquire) == handle.owner_id;
+}
+
+fn checkedPartsSum(view: ProcessMemoryView) ?usize {
+    const items = [_]usize{
+        view.l0_current_prompt_bytes,
+        view.l0_retired_prompt_bytes,
+        view.l0_registry_tools_bytes,
+        view.l0_prefix_cache_bytes,
+        view.l1_segments_bytes,
+        view.history_conv_bytes,
+        view.history_tool_result_bytes,
+        view.history_index_bytes,
+        view.l2_arena_bytes,
+        view.tui_bytes,
+    };
+    var total: usize = 0;
+    for (items) |v| {
+        total = std.math.add(usize, total, v) catch return null;
+    }
+    return total;
+}
+
+fn utf8ReplacementEscapeLen(s: []const u8, idx: usize) struct { step: usize, cp_slice: []const u8 } {
+    const seq_len = std.unicode.utf8ByteSequenceLength(s[idx]) catch return .{ .step = 1, .cp_slice = "\xef\xbf\xbd" };
+    if (idx + seq_len > s.len) return .{ .step = 1, .cp_slice = "\xef\xbf\xbd" };
+    const candidate = s[idx .. idx + seq_len];
+    _ = std.unicode.utf8Decode(candidate) catch return .{ .step = 1, .cp_slice = "\xef\xbf\xbd" };
+    return .{ .step = seq_len, .cp_slice = candidate };
+}
+
+fn escapeSingleCodepoint(cp_slice: []const u8, buf: *[16]u8) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    std.json.Stringify.encodeJsonString(cp_slice, .{}, &w) catch return "\\ufffd";
+    const written = w.buffered();
+    if (written.len >= 2) return written[1 .. written.len - 1];
+    return "\\ufffd";
+}
+
+fn writeBoundedJsonString(
+    w: *std.Io.Writer,
+    raw: []const u8,
+    max_escaped_bytes: usize,
+    keep_tail: bool,
+) !bool {
+    const trunc_marker = "...[truncated]";
+    if (raw.len * 6 <= max_escaped_bytes and std.unicode.utf8ValidateSlice(raw)) {
+        try std.json.Stringify.encodeJsonString(raw, .{}, w);
+        return false;
+    }
+
+    var total_escaped: usize = 0;
+    var cp_buf: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const dec = utf8ReplacementEscapeLen(raw, i);
+        const esc = escapeSingleCodepoint(dec.cp_slice, &cp_buf);
+        total_escaped += esc.len;
+        i += dec.step;
+    }
+
+    if (total_escaped <= max_escaped_bytes) {
+        try w.writeByte('"');
+        i = 0;
+        while (i < raw.len) {
+            const dec = utf8ReplacementEscapeLen(raw, i);
+            const esc = escapeSingleCodepoint(dec.cp_slice, &cp_buf);
+            try w.writeAll(esc);
+            i += dec.step;
+        }
+        try w.writeByte('"');
+        return false;
+    }
+
+    const budget = max_escaped_bytes -| trunc_marker.len;
+    try w.writeByte('"');
+    if (!keep_tail) {
+        var used: usize = 0;
+        i = 0;
+        while (i < raw.len) {
+            const dec = utf8ReplacementEscapeLen(raw, i);
+            const esc = escapeSingleCodepoint(dec.cp_slice, &cp_buf);
+            if (used + esc.len > budget) break;
+            try w.writeAll(esc);
+            used += esc.len;
+            i += dec.step;
+        }
+        try w.writeAll(trunc_marker);
+    } else {
+        // Skip prefix codepoints until the remaining suffix fits within `budget`.
+        var drop_escaped: usize = 0;
+        const need_drop = total_escaped - budget;
+        var start_idx: usize = 0;
+        while (start_idx < raw.len and drop_escaped < need_drop) {
+            const dec = utf8ReplacementEscapeLen(raw, start_idx);
+            const esc = escapeSingleCodepoint(dec.cp_slice, &cp_buf);
+            drop_escaped += esc.len;
+            start_idx += dec.step;
+        }
+        try w.writeAll(trunc_marker);
+        i = start_idx;
+        while (i < raw.len) {
+            const dec = utf8ReplacementEscapeLen(raw, i);
+            const esc = escapeSingleCodepoint(dec.cp_slice, &cp_buf);
+            try w.writeAll(esc);
+            i += dec.step;
+        }
+    }
+    try w.writeByte('"');
+    return true;
+}
 
 fn readLinuxStatusFromFd(fd: std.posix.fd_t) ?OsMemorySample {
     var buf: [8192]u8 = undefined;
@@ -1407,6 +1594,9 @@ fn parseLinuxStatusKbValue(raw_rest: []const u8) ?u64 {
     const sp = std.mem.indexOfAny(u8, trimmed, " \t") orelse return null;
     const num_str = trimmed[0..sp];
     if (num_str.len == 0) return null;
+    for (num_str) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+    }
     const unit_str = std.mem.trim(u8, trimmed[sp..], " \t\r");
     if (!std.mem.eql(u8, unit_str, "kB")) return null;
     return std.fmt.parseInt(u64, num_str, 10) catch null;
@@ -1463,10 +1653,10 @@ fn writeMemorySampleV2Internal(
     os_sample: ?OsMemorySample,
     view: ProcessMemoryView,
     trigger: ?SessionTriggerInfo,
-    include_extras: bool,
-    include_full_wal_path: bool,
+    tier: FormatTier,
 ) ?[]const u8 {
     var w = std.Io.Writer.fixed(out_buf);
+    var any_truncated = (tier != .full);
     w.print("{{\"type\":\"memory_sample\",\"v\":2,\"ts_ms\":{d},\"run_id\":\"{s}\",\"sample_seq\":{d},\"scope\":\"process\",\"phase\":\"{s}\"", .{
         ts_ms,
         run_id[0..],
@@ -1476,36 +1666,47 @@ fn writeMemorySampleV2Internal(
 
     if (os_sample) |os| {
         w.print(",\"source\":\"{s}\",\"rss_kb\":{d}", .{ @tagName(os.source), os.rss_kb }) catch return null;
-        if (os.rss_anon_kb) |v| w.print(",\"rss_anon_kb\":{d}", .{v}) catch return null;
-        if (os.rss_file_kb) |v| w.print(",\"rss_file_kb\":{d}", .{v}) catch return null;
-        if (os.rss_shmem_kb) |v| w.print(",\"rss_shmem_kb\":{d}", .{v}) catch return null;
-        if (os.darwin_internal_kb) |v| w.print(",\"darwin_internal_kb\":{d}", .{v}) catch return null;
-        if (os.darwin_external_kb) |v| w.print(",\"darwin_external_kb\":{d}", .{v}) catch return null;
-        if (os.compressed_kb) |v| w.print(",\"compressed_kb\":{d}", .{v}) catch return null;
-        if (os.phys_footprint_kb) |v| w.print(",\"phys_footprint_kb\":{d}", .{v}) catch return null;
+        if (tier != .minimal) {
+            if (os.rss_anon_kb) |v| w.print(",\"rss_anon_kb\":{d}", .{v}) catch return null;
+            if (os.rss_file_kb) |v| w.print(",\"rss_file_kb\":{d}", .{v}) catch return null;
+            if (os.rss_shmem_kb) |v| w.print(",\"rss_shmem_kb\":{d}", .{v}) catch return null;
+            if (os.darwin_internal_kb) |v| w.print(",\"darwin_internal_kb\":{d}", .{v}) catch return null;
+            if (os.darwin_external_kb) |v| w.print(",\"darwin_external_kb\":{d}", .{v}) catch return null;
+            if (os.compressed_kb) |v| w.print(",\"compressed_kb\":{d}", .{v}) catch return null;
+            if (os.phys_footprint_kb) |v| w.print(",\"phys_footprint_kb\":{d}", .{v}) catch return null;
+        }
     }
 
     if (trigger) |tr| {
         const lin = tr.lineage;
+        const id_cap: usize = switch (tier) {
+            .full => 256,
+            .compact => 96,
+            .minimal => 48,
+        };
+        const role_cap: usize = switch (tier) {
+            .full => 128,
+            .compact => 48,
+            .minimal => 32,
+        };
+        const wal_cap: usize = switch (tier) {
+            .full => 512,
+            .compact => 128,
+            .minimal => 64,
+        };
         w.writeAll(",\"session_id\":") catch return null;
-        std.json.Stringify.encodeJsonString(lin.session_id, .{}, &w) catch return null;
+        if (writeBoundedJsonString(&w, lin.session_id, id_cap, false) catch return null) any_truncated = true;
         w.writeAll(",\"parent_session_id\":") catch return null;
-        std.json.Stringify.encodeJsonString(lin.parent_session_id, .{}, &w) catch return null;
+        if (writeBoundedJsonString(&w, lin.parent_session_id, id_cap, false) catch return null) any_truncated = true;
         w.writeAll(",\"root_session_id\":") catch return null;
-        std.json.Stringify.encodeJsonString(lin.root_session_id, .{}, &w) catch return null;
+        if (writeBoundedJsonString(&w, lin.root_session_id, id_cap, false) catch return null) any_truncated = true;
         w.writeAll(",\"role\":") catch return null;
-        std.json.Stringify.encodeJsonString(lin.role, .{}, &w) catch return null;
+        if (writeBoundedJsonString(&w, lin.role, role_cap, false) catch return null) any_truncated = true;
         w.print(",\"depth\":{d},\"is_child\":{s},\"wal_path\":", .{
             lin.depth,
             if (lin.is_child) "true" else "false",
         }) catch return null;
-        const wal_slice = if (include_full_wal_path)
-            lin.wal_path
-        else if (lin.wal_path.len > 256)
-            lin.wal_path[lin.wal_path.len - 256 ..]
-        else
-            lin.wal_path;
-        std.json.Stringify.encodeJsonString(wal_slice, .{}, &w) catch return null;
+        if (writeBoundedJsonString(&w, lin.wal_path, wal_cap, true) catch return null) any_truncated = true;
         if (lin.owner_id) |oid| w.print(",\"owner_id\":{d}", .{oid}) catch return null;
         if (lin.session_epoch) |ep| w.print(",\"session_epoch\":{d}", .{ep}) catch return null;
         if (lin.branch_generation) |bg| w.print(",\"branch_generation\":{d}", .{bg}) catch return null;
@@ -1524,9 +1725,9 @@ fn writeMemorySampleV2Internal(
         view.snapshot_age_ms,
     }) catch return null;
 
-    if (view.attribution_status != .unavailable) {
-        const l0_total = view.l0_current_prompt_bytes + view.l0_retired_prompt_bytes +
-            view.l0_registry_tools_bytes + view.l0_prefix_cache_bytes;
+    if (view.attribution_status != .unavailable and tier != .minimal) {
+        const l0_total = view.l0_current_prompt_bytes +| view.l0_retired_prompt_bytes +|
+            view.l0_registry_tools_bytes +| view.l0_prefix_cache_bytes;
         w.print(",\"parts\":{{\"l0_bytes\":{d},\"l1_segments_bytes\":{d},\"history_conv_bytes\":{d},\"history_tool_result_bytes\":{d},\"history_index_bytes\":{d},\"l2_arena_bytes\":{d},\"tui_bytes\":{d}}}", .{
             l0_total,
             view.l1_segments_bytes,
@@ -1537,10 +1738,10 @@ fn writeMemorySampleV2Internal(
             view.tui_bytes,
         }) catch return null;
 
-        if (include_extras) {
+        if (tier == .full) {
             if (trigger) |tr| {
                 if (tr.owner_parts) |op| {
-                    const op_l0 = op.l0_current_prompt_bytes + op.l0_retired_prompt_bytes;
+                    const op_l0 = op.l0_current_prompt_bytes +| op.l0_retired_prompt_bytes;
                     w.print(",\"owner_parts\":{{\"l0_bytes\":{d},\"l1_segments_bytes\":{d},\"history_conv_bytes\":{d},\"history_tool_result_bytes\":{d},\"history_index_bytes\":{d},\"l2_arena_bytes\":{d}}}", .{
                         op_l0,
                         op.l1_segments_bytes,
@@ -1585,6 +1786,10 @@ fn writeMemorySampleV2Internal(
             }
             w.writeByte('}') catch return null;
         }
+    }
+
+    if (any_truncated) {
+        w.writeAll(",\"truncated\":true") catch return null;
     }
 
     w.writeByte('}') catch return null;
@@ -1878,6 +2083,17 @@ test "Linux status parser handles zero components, missing fields, malformed fie
     try std.testing.expectEqual(@as(?u64, null), s2.rss_file_kb);
     try std.testing.expectEqual(@as(?u64, null), s2.rss_shmem_kb);
 
+    const signed_and_underscored =
+        "VmRSS:\t  2048 kB\n" ++
+        "RssAnon:\t  +100 kB\n" ++
+        "RssFile:\t  1_00 kB\n" ++
+        "RssShmem:\t  -50 kB\n";
+    const s_bad = parseLinuxStatusMemory(signed_and_underscored).?;
+    try std.testing.expectEqual(@as(u64, 2048), s_bad.rss_kb);
+    try std.testing.expectEqual(@as(?u64, null), s_bad.rss_anon_kb);
+    try std.testing.expectEqual(@as(?u64, null), s_bad.rss_file_kb);
+    try std.testing.expectEqual(@as(?u64, null), s_bad.rss_shmem_kb);
+
     if (comptime builtin.os.tag == .linux) {
         var fds: [2]std.posix.fd_t = undefined;
         const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true });
@@ -1955,13 +2171,22 @@ test "Darwin task_vm_info revision 0, revision 1, and BASIC fallback handling" {
         .phys_footprint = 0,
     }));
 
+    // BASIC fallback count validation
+    try std.testing.expectEqual(@as(?OsMemorySample, null), evalDarwinBasicSample(1, darwin_basic_min_count, 4096 * 1024));
+    try std.testing.expectEqual(@as(?OsMemorySample, null), evalDarwinBasicSample(0, darwin_basic_min_count - 1, 4096 * 1024));
+    try std.testing.expectEqual(@as(?OsMemorySample, null), evalDarwinBasicSample(0, darwin_basic_min_count, 0));
+    const basic_ok = evalDarwinBasicSample(0, darwin_basic_min_count, 8192 * 1024).?;
+    try std.testing.expectEqual(OsSampleSource.darwin_basic, basic_ok.source);
+    try std.testing.expectEqual(@as(u64, 8192), basic_ok.rss_kb);
+
     if (comptime builtin.os.tag == .macos) {
         const os_sample = readOsMemorySample(std.testing.io) orelse return error.TestUnexpectedResult;
         try std.testing.expect(os_sample.rss_kb > 0);
         try std.testing.expect(os_sample.source == .darwin_vm or os_sample.source == .darwin_basic);
         if (os_sample.source == .darwin_vm) {
             try std.testing.expect(os_sample.darwin_internal_kb != null);
-            try std.testing.expect(os_sample.phys_footprint_kb != null);
+            try std.testing.expect(os_sample.darwin_external_kb != null);
+            try std.testing.expect(os_sample.compressed_kb != null);
         }
     }
 }
@@ -2006,6 +2231,11 @@ test "MemoryTelemetry v2 serialization fits within inline slot and uses zero hot
     var tui_tracker = TrackingAllocator.init(root_tracker.allocator());
 
     var tel = MemoryTelemetry.init(io, .safe_page, &root_tracker, &backing_tracker, &tui_tracker);
+    const live_root_buf = try root_tracker.allocator().alloc(u8, 6 * 1024 * 1024);
+    defer root_tracker.allocator().free(live_root_buf);
+    const live_tui_buf = try tui_tracker.allocator().alloc(u8, 128 * 1024);
+    defer tui_tracker.allocator().free(live_tui_buf);
+
     tel.addRegistryToolsBytes(12345);
     tel.addPrefixCacheBytes(23456);
     tel.publishTuiSnapshot(io, .{
@@ -2143,4 +2373,131 @@ test "MemoryTelemetry 128-slot saturation reports partial and recovers to comple
     for (handles) |h| tel.unregisterSession(h);
     const v_empty = tel.captureSnapshot(traceNowMs(io));
     try std.testing.expectEqual(@as(usize, 0), v_empty.session_count);
+}
+
+test "MemoryTelemetry rejects P > Z as partial while preserving raw values and rejects stale reused handles" {
+    const io = std.testing.io;
+    var root_tracker = TrackingAllocator.init(std.testing.allocator);
+    var tel = MemoryTelemetry.init(io, .other, &root_tracker, null, null);
+
+    // 1. P > Z must downgrade to .partial (never .complete) and keep raw counts
+    const h1 = tel.registerSession();
+    tel.publishSession(h1, .{
+        .snapshot_ts_ms = traceNowMs(io),
+        .l0_current_prompt_bytes = 4096,
+        .l1_segments_bytes = 1048576,
+    });
+    const v_inconsistent = tel.captureSnapshot(traceNowMs(io));
+    try std.testing.expectEqual(AttributionStatus.partial, v_inconsistent.attribution_status);
+    try std.testing.expectEqual(@as(usize, 0), v_inconsistent.zig_live_bytes.?);
+    try std.testing.expectEqual(@as(usize, 1048576), v_inconsistent.l1_segments_bytes);
+
+    // 2. Slot reuse: stale handle from h1 cannot mark dirty, overwrite, or unregister h2
+    tel.unregisterSession(h1);
+    const buf = try root_tracker.allocator().alloc(u8, 2 * 1024 * 1024);
+    defer root_tracker.allocator().free(buf);
+
+    const h2 = tel.registerSession();
+    try std.testing.expectEqual(h1.slot_index, h2.slot_index);
+    try std.testing.expect(h2.generation > h1.generation);
+    tel.publishSession(h2, .{
+        .snapshot_ts_ms = traceNowMs(io),
+        .l0_current_prompt_bytes = 1234,
+    });
+
+    // Stale h1 operations must all be ignored
+    tel.markSessionDirty(h1);
+    tel.publishSession(h1, .{ .l0_current_prompt_bytes = 999999 });
+    tel.unregisterSession(h1);
+
+    const v_h2 = tel.captureSnapshot(traceNowMs(io));
+    try std.testing.expectEqual(AttributionStatus.complete, v_h2.attribution_status);
+    try std.testing.expectEqual(@as(usize, 1), v_h2.session_count);
+    try std.testing.expectEqual(@as(usize, 1234), v_h2.l0_current_prompt_bytes);
+
+    tel.unregisterSession(h2);
+}
+
+test "MemoryTelemetry bounded formatting safely truncates multibyte UTF-8, control chars, and 4KB+ lineage fields" {
+    const io = std.testing.io;
+    var root_tracker = TrackingAllocator.init(std.testing.allocator);
+    const buf = try root_tracker.allocator().alloc(u8, 2 * 1024 * 1024);
+    defer root_tracker.allocator().free(buf);
+
+    var tel = MemoryTelemetry.init(io, .safe_page, &root_tracker, &root_tracker, null);
+    const h = tel.registerSession();
+    defer tel.unregisterSession(h);
+
+    // Construct pathological 4KB+ multibyte UTF-8 + control character lineage fields
+    var utf8_wal: [1800]u8 = undefined;
+    var wi: usize = 0;
+    const utf8_unit = "/用户工作区\x01\"\\测试";
+    while (wi + utf8_unit.len <= utf8_wal.len) : (wi += utf8_unit.len) {
+        @memcpy(utf8_wal[wi .. wi + utf8_unit.len], utf8_unit);
+    }
+    @memset(utf8_wal[wi..], 'a');
+
+    var huge_id: [1500]u8 = undefined;
+    var hi: usize = 0;
+    const id_unit = "会话\x02id_";
+    while (hi + id_unit.len <= huge_id.len) : (hi += id_unit.len) {
+        @memcpy(huge_id[hi .. hi + id_unit.len], id_unit);
+    }
+    @memset(huge_id[hi..], 'x');
+
+    var out_buf: [TRACE_SLOT_BYTES]u8 = undefined;
+    const line = formatMemorySampleV2Buf(
+        &out_buf,
+        std.math.maxInt(i64),
+        &tel.run_id,
+        std.math.maxInt(u64),
+        .turn_post_reset,
+        .{
+            .source = .linux_status,
+            .rss_kb = std.math.maxInt(u64),
+            .rss_anon_kb = std.math.maxInt(u64),
+            .rss_file_kb = std.math.maxInt(u64),
+            .rss_shmem_kb = std.math.maxInt(u64),
+        },
+        .{
+            .allocator_kind = .safe_page,
+            .zig_live_bytes = std.math.maxInt(usize),
+            .zig_peak_bytes = std.math.maxInt(usize),
+            .zig_backing_bytes = std.math.maxInt(usize),
+            .trace_overflow_live_bytes = std.math.maxInt(usize),
+            .attribution_status = .complete,
+            .session_count = std.math.maxInt(usize),
+            .snapshot_age_ms = std.math.maxInt(u64),
+            .l0_current_prompt_bytes = 1000,
+            .l1_segments_bytes = 1048576,
+        },
+        .{
+            .lineage = .{
+                .session_id = &huge_id,
+                .parent_session_id = &huge_id,
+                .root_session_id = &huge_id,
+                .role = &huge_id,
+                .depth = 65535,
+                .is_child = true,
+                .wal_path = &utf8_wal,
+                .owner_id = std.math.maxInt(u64),
+                .session_epoch = std.math.maxInt(u64),
+                .branch_generation = std.math.maxInt(u32),
+                .turn_id = std.math.maxInt(u64),
+            },
+        },
+    ).?;
+
+    try std.testing.expect(line.len <= TRACE_SLOT_BYTES);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+    try std.testing.expect(std.mem.indexOf(u8, line, "...[truncated]") != null);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("memory_sample", obj.get("type").?.string);
+    try std.testing.expectEqual(@as(i64, 2), obj.get("v").?.integer);
+    try std.testing.expect(std.mem.endsWith(u8, obj.get("session_id").?.string, "...[truncated]"));
+    try std.testing.expect(std.mem.startsWith(u8, obj.get("wal_path").?.string, "...[truncated]"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(obj.get("wal_path").?.string));
 }

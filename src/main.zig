@@ -1126,19 +1126,32 @@ fn traceWriterTask(
     traceWriterLoop(io, stop_flag, telemetry, 2 * std.time.ns_per_s);
 }
 
+fn writeDirectTelemetrySample(io: std.Io, telemetry: ?*mem_mod.MemoryTelemetry, phase: mem_mod.SamplePhase) void {
+    if (telemetry) |tel| {
+        var buf: [mem_mod.TRACE_SLOT_BYTES]u8 = undefined;
+        if (tel.formatSampleLine(io, &buf, phase, null)) |line| {
+            mem_mod.writeTraceBatchToFile(io, &.{line});
+        }
+    } else {
+        mem_mod.emitTraceMemorySample(io);
+    }
+}
+
 fn traceWriterLoop(
     io: std.Io,
     stop_flag: *std.atomic.Value(bool),
     telemetry: ?*mem_mod.MemoryTelemetry,
     sample_interval_ns: i96,
 ) void {
-    emitTraceSampleWithTelemetry(io, telemetry, .startup);
+    writeDirectTelemetrySample(io, telemetry, .startup);
     var last_sample_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
     while (true) {
-        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
-        if (now_ns - last_sample_ns >= sample_interval_ns) {
-            emitTraceSampleWithTelemetry(io, telemetry, .periodic);
-            last_sample_ns = now_ns;
+        if (!stop_flag.load(.acquire)) {
+            const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            if (now_ns - last_sample_ns >= sample_interval_ns) {
+                writeDirectTelemetrySample(io, telemetry, .periodic);
+                last_sample_ns = now_ns;
+            }
         }
         if (drainTraceBatchToDisk(io) > 0) continue;
         if (stop_flag.load(.acquire)) {
@@ -3416,6 +3429,7 @@ fn execInteractiveTuiWithTrace(
         gpa;
     const pair = try net_mod.UnixSocketPair.create();
     var client = serve_mod.Client.connectFd(tui_alloc, io, pair.client_fd);
+    var client_closed = false;
     var group: std.Io.Group = .init;
     var server_started = false;
     errdefer {
@@ -3423,9 +3437,14 @@ fn execInteractiveTuiWithTrace(
             const sf: std.Io.File = .{ .handle = pair.server_fd, .flags = .{ .nonblocking = false } };
             sf.close(io);
         }
-        client.deinit();
-        session.pushCommand(.close) catch {};
-        group.await(io) catch {};
+        if (!client_closed) {
+            client.deinit();
+            client_closed = true;
+        }
+        if (session.pushCommand(.close)) |_| {} else |_| {
+            session.requestStopForTeardown();
+        }
+        group.cancel(io);
     }
     try group.concurrent(io, sessionRunEntry, .{session});
     try group.concurrent(io, embeddedServerEntry, .{ io, gpa, session, pair.server_fd });
@@ -3445,6 +3464,7 @@ fn execInteractiveTuiWithTrace(
         .startup_notice = startup_notice_opt,
     });
     client.deinit();
+    client_closed = true;
     try group.await(io);
 
     // Populate authoritative persisted session state before `session.deinit()` runs.
@@ -7682,22 +7702,26 @@ test "sustained trace traffic does not starve periodic memory sampling and SafeA
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, traceWriterLoop, .{ io, &stop_flag, &tel, @as(i96, 25 * std.time.ns_per_ms) });
 
-    // Continuously push trace events for ~150ms so drainTraceBatchToDisk stays busy
+    // Continuously push flood events without sleeping to saturate the 256-slot trace queue
     const start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
     var seq: usize = 0;
-    while (std.Io.Timestamp.now(io, .awake).nanoseconds - start_ns < 150 * std.time.ns_per_ms) : (seq += 1) {
-        var line_buf: [64]u8 = undefined;
-        const line = std.fmt.bufPrint(&line_buf, "{{\"type\":\"flood\",\"i\":{d}}}", .{seq}) catch unreachable;
-        mem_mod.tryEmitTraceJsonLine(io, .critical, line);
-        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    while (std.Io.Timestamp.now(io, .awake).nanoseconds - start_ns < 90 * std.time.ns_per_ms) {
+        var burst: usize = 0;
+        while (burst < 320) : (burst += 1) {
+            var line_buf: [64]u8 = undefined;
+            const line = std.fmt.bufPrint(&line_buf, "{{\"type\":\"flood\",\"i\":{d}}}", .{seq}) catch unreachable;
+            mem_mod.tryEmitTraceJsonLine(io, .critical, line);
+            seq += 1;
+        }
     }
 
     stop_flag.store(true, .release);
     mem_mod.wakeTraceWriter(io);
     grp.await(io) catch {};
+    try std.testing.expect(mem_mod.traceDroppedCount() > 0);
     mem_mod.deinitTrace(io);
 
-    const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(2 * 1024 * 1024));
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(32 * 1024 * 1024));
     defer gpa.free(got);
 
     var startup_count: usize = 0;
