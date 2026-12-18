@@ -680,6 +680,8 @@ pub const TurnMetrics = struct {
     action: Action = .processing,
     // The local optimistic turn number may differ after a branch change.
     server_turn: ?u64 = null,
+    // A steer has its own user bubble but shares the turn's disclosure.
+    continues_previous: bool = false,
     // Ordered event identity survives a steer. Tool call IDs can be reused.
     last_accounted_seq: ?u64 = null,
     last_unsequenced_end: ?u64 = null,

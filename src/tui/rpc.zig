@@ -1227,6 +1227,15 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
 
 // A completed reply may still have text queued for smooth rendering. Drain
 // the earlier stream and commit its receipt before inserting a local notice.
+fn showTurnFailure(l0: std.mem.Allocator, state: *TuiAppState, message: []const u8) !void {
+    const reason = attachmentMessage(state, if (message.len > 0) message else "turn failed");
+    state.setNotice(reason);
+    const err_line = try formatTranscriptErrorAlloc(l0, state.language(), null, reason, friendlyErrorLong(state.language(), message));
+    defer l0.free(err_line);
+    try appendLocalMessage(l0, state, err_line);
+    state.immediate_render_needed = true;
+}
+
 fn appendLocalMessage(l0: std.mem.Allocator, state: *TuiAppState, text: []const u8) !void {
     try flushStreamPacer(l0, state);
     try state.md.feedText(l0, text);
@@ -3024,7 +3033,18 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (m.hasProgress()) {
                         // An interrupt is a request. Until the authoritative
                         // done, queued text, tools and usage still belong here.
-                        if (m.outcome != null or state.pacer.finish == .completed) return;
+                        if (m.outcome != null or state.pacer.finish == .completed) {
+                            // A late steer can become a separate request. Its
+                            // reference validation may fail before turn_started.
+                            // Report it once without reopening the sealed reply.
+                            const tid = jsonU64(p, "turn_id") orelse return;
+                            if (is_finish and tid > state.md.last_done_turn and jsonBool(p, "ok") == false) {
+                                try showTurnFailure(l0, state, jsonStr(p, "err_msg") orelse "");
+                                state.md.last_done_turn = tid;
+                                state.chrome.requestNotify(.turn_error);
+                            }
+                            return;
+                        }
                         if (jsonU64(p, "turn_id")) |tid| {
                             if (m.server_turn != null and m.server_turn.? != tid) return;
                         }
@@ -3595,11 +3615,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.retry_prompt = try l0.dupe(u8, state.historyAt(state.historyLen() - 1));
                 }
                 if (!ok and err_msg.len > 0) {
-                    const reason = attachmentMessage(state, err_msg);
-                    state.setNotice(reason);
-                    const err_line = try formatTranscriptErrorAlloc(l0, state.language(), null, reason, friendlyErrorLong(state.language(), err_msg));
-                    defer l0.free(err_line);
-                    try appendLocalMessage(l0, state, err_line);
+                    try showTurnFailure(l0, state, err_msg);
                 } else if (!ok) {
                     state.setNotice("turn failed");
                 } else {

@@ -10552,7 +10552,7 @@ fn extractToolDisplayTarget(
             const line = std.mem.trim(u8, cmd, " \t\r\n");
             if (line.len > 72 and std.mem.startsWith(u8, line, "cd ")) {
                 if (std.mem.indexOf(u8, line, " && ")) |sep| {
-                    if (sep > 24 and std.mem.indexOfAny(u8, line[3..sep], ";&|$()<>" ++ "\x60\r\n") == null) {
+                    if (sep > 24 and std.mem.indexOfAny(u8, line[3..sep], " \t#;&|$()<>\\'\"\x60\r\n") == null) {
                         const preview = try alloc.print("cd …{s}", .{line[sep..]});
                         defer alloc.free(preview);
                         return collapseInlineWhitespaceTruncated(alloc, preview, 72);
@@ -21635,6 +21635,11 @@ test "extractToolDisplayTarget formats workspace-relative paths and collapses ba
     const long_cd = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"cd /workspace/a-long-folder/another-long-folder/project/fixtures/src && sed -n 1p example.txt\"}");
     defer gpa.free(long_cd);
     try std.testing.expectEqualStrings("cd … && sed -n 1p example.txt", long_cd);
+    const quoted = try extractToolDisplayTarget(io, gpa, ws_abs, "bash",
+        \\{"command":"cd '/workspace/very-long-directory && archive' && printf 'this is a sufficiently long command'"}
+    );
+    defer gpa.free(quoted);
+    try std.testing.expect(std.mem.startsWith(u8, quoted, "cd '/workspace/very-long-directory && archive'"));
     const chained = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"cd /workspace && echo step-one && echo this-line-is-long-enough-to-truncate-at-the-end\"}");
     defer gpa.free(chained);
     try std.testing.expect(std.mem.startsWith(u8, chained, "cd /workspace && echo step-one") and chained.len <= 72);

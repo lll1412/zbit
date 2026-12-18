@@ -1931,6 +1931,7 @@ pub const TuiAppState = struct {
         note: []const u8 = "",
     } = null,
     custom_commands: std.ArrayList(CustomCommandItem) = .empty,
+    completed_action: ?[]const u8 = null,
     loaded_rules: std.ArrayList(RuleHookSummary) = .empty,
     ctx_telemetry: ContextTelemetry = .{},
     selected_provider_idx: usize = 0,
@@ -2872,6 +2873,7 @@ pub const TuiAppState = struct {
     }
 
     pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.completed_action = null;
         self.composer.clearRetainingCapacity();
         self.composer_view_top = 0;
         self.composer_view_left = 0;
@@ -3668,6 +3670,7 @@ pub const TuiAppState = struct {
             if (self.is_running and self.md.turn_metrics.items.len > 1) {
                 const prev = self.md.turn_metrics.items[self.md.turn_metrics.items.len - 2];
                 if (prev.outcome == null and prev.started_ms != null) {
+                    m.continues_previous = true;
                     m.server_turn = prev.server_turn;
                     m.last_accounted_seq = prev.last_accounted_seq;
                     m.last_unsequenced_end = prev.last_unsequenced_end;
@@ -4459,6 +4462,7 @@ pub const CommandMenu = struct {
         const limit = menu.len + 32;
         for (state.custom_commands.items, 0..) |cc, index| {
             if (menu.len == limit) break;
+            if (completedAction(state, cc.name)) continue;
             if (!state.focus_layout and q.len > 0 and std.mem.indexOf(u8, cc.name, q) == null) continue;
             menu.add(.{ .action = .{ .custom = index }, .name = cc.name, .label = if (cc.description.len > 0) cc.description else lang.text("Custom command", "自定义命令") }, q, "");
         }
@@ -4471,12 +4475,20 @@ pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
     return isSlashMenuDraft(state);
 }
 
+fn completedAction(state: *const TuiAppState, name: []const u8) bool {
+    const selected = state.completed_action orelse return false;
+    const text = state.composer.items;
+    return state.focus_layout and std.mem.eql(u8, name, selected) and text.len == name.len + 2 and
+        text[0] == '/' and text[text.len - 1] == ' ' and std.mem.eql(u8, name, text[1 .. text.len - 1]);
+}
+
 pub fn isSlashMenuDraft(state: *const TuiAppState) bool {
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     const text = state.composer.items;
     if (std.mem.indexOfScalar(u8, text, '\n') != null) return false;
     if (state.focus_layout and std.mem.indexOfScalar(u8, text[1..], '/') != null) return false;
     if (std.mem.indexOfScalar(u8, text, ' ')) |space| {
+        if (completedAction(state, text[1..space])) return true;
         if (!state.focus_layout or comp.resolveSlashCommand(text) != null or state.findCustomCommand(text[1..space]) != null) return false;
         // Keep failed shortcut searches local even when they contain spaces.
     }

@@ -1534,6 +1534,37 @@ test "slash results keep one ASCII order across locales, actions, custom command
     }
 }
 
+test "Tab preserves the selected palette action alongside custom commands of the same name" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 100, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const payload = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"commands":[{"name":"diff","template":"custom diff"},{"name":"queue","template":"custom queue"},{"name":"stash","template":"custom stash"}]}
+    , .{});
+    defer payload.deinit();
+    try rpc.applyExtListPayload(a, &h.state, payload.value.object);
+    for ([_][]const u8{ "/diff", "/queue", "/stash" }) |name| {
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        const menu = state_mod.CommandMenu.collect(&h.state);
+        try std.testing.expect(menu.len >= 2);
+        try std.testing.expect(menu.items[h.state.slash_popup_vp.selected].action != .custom);
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try h.render();
+        try std.testing.expect(state_mod.isSlashPopupOpen(&h.state));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expect(!h.state.is_running and h.state.req_turn_send == null);
+        try std.testing.expectEqual(0, h.state.composer.items.len);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.down });
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+        h.state.clearComposerDraft(a);
+    }
+}
+
 test "Tab fills the selected command and Enter activates it, including palette shortcuts" {
     var h = try Harness.init(std.testing.allocator, std.testing.io, 100, 30);
     defer h.deinit();
@@ -5073,6 +5104,32 @@ test "a local interruption still consumes its server acknowledgement and release
     try std.testing.expect(!try h.screenHas("回复完成"));
 }
 
+test "a later turn can fail before start without reopening the completed response" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 34);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.md.feedReply(a, "完成");
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    const failed =
+        \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference"}
+    ;
+    try uxEvent(&h, failed);
+    const count = st.md.lines.items.len;
+    try uxEvent(&h, failed);
+    try h.render();
+    try std.testing.expect(try h.screenHas("无法读取引用文件"));
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .completed and !st.is_running);
+    try std.testing.expectEqual(count, st.md.lines.items.len);
+    try std.testing.expectEqual(8, st.md.last_done_turn);
+}
+
 test "a steer retains the call count and displays the target actually used by the hook" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);
@@ -5099,6 +5156,25 @@ test "a steer retains the call count and displays the target actually used by th
     try h.render();
     try std.testing.expect(try h.screenHas("已读取 after.txt"));
     try std.testing.expectEqual(1, st.md.currentMetrics().?.tool_count);
+    try st.md.feedReply(a, "answer");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    st.is_running = false;
+    try h.render();
+    try std.testing.expect(!try h.screenHas("after.txt"));
+    const final = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, final.col, final.row);
+    st.md.clock_override_ms = 300;
+    try h.render();
+    try std.testing.expect(try h.screenHas("工具调用 1 次") and try h.screenHas("after.txt"));
+    // An interrupted tail restored from history may lack a summary.
+    try st.md.appendUserMessage(a, "interrupted");
+    try h.render();
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    try press(&h, cycle);
+    try h.render();
+    try press(&h, cycle);
+    try h.render();
+    try std.testing.expect(st.global_detail_fold == .inherit and try h.screenHas("after.txt"));
 }
 
 test "a committed tool preceding a steer survives interrupt and keeps the new prompt anchored" {

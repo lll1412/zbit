@@ -1518,11 +1518,22 @@ fn startWorkbenchBlock(
 
 // The prompt owns the disclosure key, even when a thought turns into a
 // parallel tool batch or a retry discards the first activity.
+fn firstPrompt(md: *const md_mod.MarkdownStreamState, number: usize) usize {
+    var first = number;
+    while (first > 1) : (first -= 1) {
+        const m = md.metricsFor(first) orelse break;
+        if (!m.continues_previous) break;
+    }
+    return first;
+}
+
 fn progressKey(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, t: TurnSlice) ?u64 {
     if (!state.focus_layout or t.start_li >= t.user_end_li) return null;
     const m = md.metricsFor(t.turn_num) orelse return null;
     if (!m.hasProgress()) return null;
-    return makeFoldKey(2, lineStableId(&md.lines.items[t.start_li], t.start_li));
+    const first = firstPrompt(md, t.turn_num);
+    const start = if (first == t.turn_num) t.start_li else md.turn_starts.items[first - 1];
+    return makeFoldKey(2, lineStableId(&md.lines.items[start], start));
 }
 
 fn progressFolded(state: *const TuiAppState, key: u64) bool {
@@ -2044,11 +2055,12 @@ fn appendTurnRows(
                     try visual_rows.append(ca, .{
                         .vkind = .turn_progress,
                         .turn_num = t.turn_num,
-                        .source_id = key,
+                        .source_id = makeFoldKey(2, lineStableId(&md.lines.items[t.start_li], t.start_li)),
                         .fold_key = key,
                         .fold_is_folded = folded,
                     });
-                    if (!folded) try visual_rows.append(ca, .{ .vkind = .turn_tools, .turn_num = t.turn_num, .in_group = true });
+                    const continues = if (md.metricsFor(t.turn_num + 1)) |next| next.continues_previous else false;
+                    if (!folded and !continues) try visual_rows.append(ca, .{ .vkind = .turn_tools, .turn_num = t.turn_num, .in_group = true });
                 }
                 // A user line outside the turn's leading block (inconsistent turn index) must not stall layout.
                 li = if (u_li == li) li + 1 else u_li;
@@ -3204,12 +3216,10 @@ fn rawVisualRowAt(cache: *const state_mod.VisualRowCache, idx: usize) VisualRow 
     return cache.footer_rows[rem];
 }
 
-// All hidden runs are within one turn. Later prompts move up with the
-// projected rows, including their scroll anchors and sticky headers.
+// Each prompt moves up by the number of hidden rows preceding it.
 fn visibleTurnMeta(cache: *const state_mod.VisualRowCache, meta: TurnVisualMeta) TurnVisualMeta {
     var visible = meta;
-    if (cache.hidden_runs.len != 0 and meta.first_row > cache.hidden_runs[0].raw)
-        visible.first_row -|= cache.hidden_rows;
+    visible.first_row = projectedRow(cache, meta.first_row) orelse meta.first_row;
     return visible;
 }
 
@@ -3496,10 +3506,16 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
     runs.clearRetainingCapacity();
     const motion = state.fold_motion orelse return;
     const total = cacheTotalRows(cache);
-    var i = turnMetaAt(cache, motion.turn).first_row;
+    const first_turn = firstPrompt(&state.md, motion.turn);
+    var last_turn = first_turn;
+    while (state.md.metricsFor(last_turn + 1)) |m| {
+        if (!m.continues_previous) break;
+        last_turn += 1;
+    }
+    var i = turnMetaAt(cache, first_turn).first_row;
     while (i < total) : (i += 1) {
         const row = rawVisualRowAt(cache, i);
-        if (row.turn_num != motion.turn) return;
+        if (row.turn_num != first_turn) return;
         if (row.fold_key != motion.key) continue;
         // Reveal child rows in order even when prose separates tool calls.
         // Prose and the reply receipt always stay visible.
@@ -3507,7 +3523,7 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
         i += 1;
         while (i < total) : (i += 1) {
             const child = rawVisualRowAt(cache, i);
-            if (child.turn_num != motion.turn) break;
+            if (child.turn_num > last_turn or child.turn_num < first_turn) break;
             if (!child.in_group) continue;
             if (runs.getLastOrNull()) |last| {
                 if (last.raw + last.len == i) {
@@ -3580,7 +3596,9 @@ pub fn anchorExpansion(state: *TuiAppState, clicked: ?u64) void {
 /// press. Legacy timelines retain their three-state cycle.
 pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     _ = l0;
-    const progress = if (state.md.currentMetrics()) |m| state.focus_layout and m.hasProgress() else false;
+    const progress = state.focus_layout and for (state.md.turn_metrics.items) |*m| {
+        if (m.hasProgress()) break true;
+    } else false;
     const opening = state.global_detail_fold == .inherit or (progress and state.global_detail_fold == .collapsed);
     if (opening) anchorExpansion(state, null);
     if (progress and state.global_detail_fold == .expanded) {

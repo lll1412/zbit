@@ -562,7 +562,7 @@ fn toolPreview(fa: std.mem.Allocator, win: vaxis.Window, step: LiveStep, cols: u
             // Only elide a simple directory operand. Preserve compound
             // commands, substitutions and quoted separators on narrow screens.
             if (i > 3 and win.gwidth(text[0..i]) > 5 and
-                std.mem.indexOfAny(u8, text[3..i], " \t;&|$()<>\\'\"\x60\r\n") == null)
+                std.mem.indexOfAny(u8, text[3..i], " \t#;&|$()<>\\'\"\x60\r\n") == null)
                 text = try fa.print("cd …{s}", .{text[i..]});
         }
     }

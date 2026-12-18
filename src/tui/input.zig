@@ -2958,6 +2958,12 @@ fn completeCommand(l0: std.mem.Allocator, client_opt: ?*serve.Client, state: *Tu
     try state.composer.append(l0, '/');
     try state.composer.appendSlice(l0, item.name);
     try state.composer.append(l0, ' ');
+    // These palette actions use static names and can coexist with a project
+    // command. Preserve which entry Tab completed until the draft changes.
+    switch (item.action) {
+        .diff, .queue, .stash => state.completed_action = item.name,
+        else => {},
+    }
     state.cursor = state.composer.items.len;
     selectCurrentSlashArgOption(l0, state);
     if (item.action == .builtin and item.action.builtin == .resume_cmd) if (client_opt) |client| sendSessionsListRpc(client, state);
