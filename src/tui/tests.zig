@@ -5345,6 +5345,83 @@ test "fresh ink follows a line break, leaves history alone and settles without h
     try std.testing.expect((try findCellAtText(gpa, screen, second, "戊己")).?.style.fg.eql(ink));
 }
 
+test "stream glow stays on a short reply when the receipt and child cards arrive" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |with_child| {
+        for ([_]bool{ false, true }) |finish_before_drain| {
+            var h = try TestRenderHarness.init(a, std.testing.io, 80, 28);
+            defer h.deinit();
+            const st = &h.state;
+            st.focus_layout = true;
+            st.stream_pacing_enabled = true;
+            st.md.clock_override_ms = 100;
+            const ink = st.tokens().fg_primary;
+            try rpcEvent(&h,
+                \\{"method":"event","params":{"type":"turn_started","prompt":"short","turn_id":1}}
+            );
+            if (with_child) try rpcEvent(&h,
+                \\{"method":"event","params":{"type":"subagent_started","child_session_id":"worker-1","parent_session_id":"root","role":"coder","objective":"child-work","status":"running"}}
+            );
+            try rpcEvent(&h,
+                \\{"method":"event","params":{"type":"text_delta","text":"Zyx"}}
+            );
+            const done =
+                \\{"method":"event","params":{"type":"done","ok":true,"turn_id":1,"turn_summary":{"model":"fast-model","elapsed_ms":420,"tok_per_sec":33}}}
+            ;
+            if (finish_before_drain) try rpcEvent(&h, done);
+            try std.testing.expect(try st.pacer.stepDrain(a, &st.md, false));
+            try std.testing.expect(!st.pacer.hasPending());
+            const screen = &h.vx.screen;
+            var live_row: ?u16 = null;
+            if (!finish_before_drain) {
+                try h.render();
+                live_row = (try findRowContaining(a, screen, "Zyx")).?;
+                if (with_child) try std.testing.expect(live_row.? < (try findRowContaining(a, screen, "child-work")).?);
+                st.md.clock_override_ms = 140;
+                try rpcEvent(&h, done);
+            }
+            try h.render();
+            const reply = (try findRowContaining(a, screen, "Zyx")).?;
+            if (live_row) |row| try std.testing.expectEqual(row, reply);
+            const receipt = (try findRowContaining(a, screen, "fast-model")).?;
+            try std.testing.expect(reply < receipt);
+            if (with_child) try std.testing.expect(receipt < (try findRowContaining(a, screen, "child-work")).?);
+            const meta = (try findCellAtText(a, screen, receipt, "fast-model")).?.style.fg;
+            try std.testing.expect(!(try findCellAtText(a, screen, reply, "Zyx")).?.style.fg.eql(ink));
+            try std.testing.expect(st.pacer.glow.next_ns != 0);
+            st.md.clock_override_ms = 280;
+            try h.render();
+            try std.testing.expect((try findCellAtText(a, screen, reply, "Zyx")).?.style.fg.eql(ink));
+            try std.testing.expect((try findCellAtText(a, screen, receipt, "fast-model")).?.style.fg.eql(meta));
+            try std.testing.expectEqual(0, st.pacer.glow.next_ns);
+        }
+    }
+}
+
+test "keyboard focus follows the child card below a wrapped live tail" {
+    const a = std.testing.allocator;
+    var h = try TestRenderHarness.init(a, std.testing.io, 48, 26);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    try rpcEvent(&h,
+        \\{"method":"event","params":{"type":"turn_started","prompt":"short","turn_id":1}}
+    );
+    try st.upsertSubagent(a, .{ .session_id = "c123", .role = "coder", .objective = "card target", .status = .running });
+    try st.md.feedReply(a, "partial");
+    try h.render();
+    try st.md.feedReply(a, " reply that wraps onto multiple lines before the first newline arrives");
+    try h.render();
+    try std.testing.expect(st.row_cache.tail_rows.len >= 2);
+    try std.testing.expect(layout.focusStep(st, -1));
+    const key = layout.subagentFoldKey("c123");
+    try std.testing.expectEqual(key, st.focus_key.?);
+    try std.testing.expectEqual(key, st.scroll_anchor.?.block_id);
+    try std.testing.expect(try layout.focusToggle(a, st));
+    try h.render();
+    try std.testing.expect((try findRowContaining(a, &h.vx.screen, "session c123")) != null);
+}
+
 test "a stream glow never survives manual scroll, motion opt-out or transcript reset" {
     const gpa = std.testing.allocator;
     var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 20);

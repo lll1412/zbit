@@ -1580,7 +1580,7 @@ fn appendTurnRows(
     has_active_shimmer: *bool,
     consumed_pending_thinking: *bool,
     emit_changed_files: bool,
-    emit_subagents: bool,
+    subagent_rows: ?*std.ArrayList(VisualRow),
     range: LayoutRange,
 ) !void {
     const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
@@ -2215,18 +2215,19 @@ fn appendTurnRows(
         li += 1;
     }
 
-    // Keep the receipt with the answer, including when this active turn
-    // moves to the cached transcript and gains a trailing separator.
-    if ((emit_changed_files or emit_subagents) and range.stop_li == t.end_li and receipt_li == t.end_li)
-        try appendReceipt(ca, t.turn_num, visual_rows);
-    if (emit_subagents and range.stop_li == t.end_li) {
+    // Keep the receipt and child cards after the streaming tail. For a
+    // historical turn both use the regular transcript before its separator.
+    if ((emit_changed_files or subagent_rows != null) and range.stop_li == t.end_li and receipt_li == t.end_li)
+        try appendReceipt(ca, t.turn_num, subagent_rows orelse visual_rows);
+    if (subagent_rows) |cards| {
+        if (range.stop_li != t.end_li) return;
         for (state.subagents.items) |*sub| {
             const belongs = (sub.turn_num == t.turn_num) or
                 (t.turn_num == 1 and !has_pre_turn and sub.turn_num == 0) or
                 (t.turn_num == total_turns and sub.turn_num > total_turns);
             if (belongs) {
-                if (state.focus_layout) try startWorkbenchBlock(ca, visual_rows, range.prev_vkind, t.turn_num, row_cache.roomy, .activity, lines_slice[0..t.end_li]);
-                try emitSubagentCard(ca, state, sub, t.turn_num, card_w, visual_rows, has_active_shimmer);
+                if (state.focus_layout) try startWorkbenchBlock(ca, cards, lastKind(visual_rows.items, range.prev_vkind), t.turn_num, row_cache.roomy, .activity, lines_slice[0..t.end_li]);
+                try emitSubagentCard(ca, state, sub, t.turn_num, card_w, cards, has_active_shimmer);
             }
         }
     }
@@ -2469,7 +2470,7 @@ fn advanceStableRows(
         &shimmer,
         &consumed,
         false,
-        false,
+        null,
         .{
             .start_li = from,
             .stop_li = boundary,
@@ -2637,7 +2638,7 @@ pub fn rebuildVisualRowCacheFor(
                     &p_shimmer,
                     &dummy_consumed,
                     true,
-                    is_root,
+                    if (is_root) &p_rows else null,
                     .{ .start_li = pt.start_li, .stop_li = pt.end_li },
                 );
             }
@@ -2725,7 +2726,7 @@ pub fn rebuildVisualRowCacheFor(
             &has_active_shimmer,
             &consumed_pending_thinking,
             false,
-            is_root,
+            if (is_root) &footer_list else null,
             range,
         );
 
@@ -2795,6 +2796,9 @@ pub fn rebuildVisualRowCacheFor(
 
     var last_c_fk: ?u64 = lastFocusKey(row_cache);
     try collectFocusItems(ca, visual_rows.items, 0, &focus_list, &last_c_fk);
+    // The live tail changes height between cache rebuilds. Keep footer
+    // offsets independent of that height until keyboard navigation.
+    try collectFocusItems(ca, footer_list.items, visual_rows.items.len, &focus_list, &last_c_fk);
 
     row_cache.rows = visual_rows.items;
     row_cache.footer_rows = footer_list.items;
@@ -3419,7 +3423,11 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             const k = it.key;
             // Keyboard navigation must see the same rows as hit testing and
             // painting, including the offset of rows below a moving group.
-            const raw_row = seg.base + it.row;
+            const offset = seg.base + it.row;
+            const raw_row = if (offset >= cache.prefix_rows.len + stable_len + cache.rows.len)
+                offset + cache.tail_rows.len
+            else
+                offset;
             const global_row = projectedRow(cache, raw_row) orelse continue;
             if (closingParent(state, rawVisualRowAt(cache, raw_row))) |parent| {
                 if (state.focus_key == k and parent != k) {
