@@ -7272,7 +7272,8 @@ const Conf = struct {
     }
 
     /// Applies `e`, then performs the environment follow-ups the model abstracts away
-    /// (clipboard request, the session/turns response). Returns the observed side effect.
+    /// (clipboard request, successful injection, session/turns response).
+    /// Returns the observed side effect.
     fn run(c: *Conf, e: fsm.Event) !ConfFx {
         const s = &c.h.state;
         if (!(s.panel.open or s.rewind_panel_open or s.agents_modal_open)) s.panel.config_vp.selected = 0;
@@ -7287,6 +7288,12 @@ const Conf = struct {
             try c.applyEvent(e);
         } else try c.applyEvent(e);
         c.drain();
+        // The abstract turn_inject transition models an accepted steer. The
+        // delayed, declined and failed replies have separate RPC/PTY tests.
+        if (s.req_turn_inject) |id| {
+            try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true,\"mode\":\"steer\"}}}}", .{id});
+            c.drain();
+        }
         if (s.req_session_turns != null) {
             try c.deliverTurns();
             c.drain();
