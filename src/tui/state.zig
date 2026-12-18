@@ -1757,6 +1757,7 @@ pub const TuiAppState = struct {
     pending_turn_prompt: ?[]u8 = null,
     pending_steers: RunningQueue = .{},
     awaiting_turn_start: bool = false,
+    targeted_steer: bool = false,
     pending_op: [28]u8 = @splat(0),
     preceding_turn: ?u64 = null,
     preceding_seq: ?u64 = null,

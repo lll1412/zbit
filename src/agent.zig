@@ -5619,10 +5619,15 @@ pub const Session = struct {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
         if (self.active_turn_id != turn_id) return;
-        self.turn_active_for_steer = false;
         self.active_turn_id = 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        // A parent can already have received the completion and queued
+        // the next objective. Its step-zero steering window belongs to the
+        // queued envelope, not to the turn whose defer is running now.
+        self.turn_active_for_steer = for (self.follow_up_queue.items) |item| {
+            if (item.is_envelope) break true;
+        } else false;
         var keep: usize = 0;
         for (self.steer_queue.items) |st| {
             if (st.bound_turn == turn_id) {
@@ -27776,14 +27781,20 @@ test "PR2 pre-loop child failure delivers completion and startNewSessionWal rese
 
     // Queue follow_up objective + pre-start steer BEFORE Session.run starts
     {
-        try prestart_child.mutex.lock(io);
-        defer prestart_child.mutex.unlock(io);
+        // The previous turn has sealed its mailbox, but has yet to run its
+        // defer. A follow_up delivered in that interval reopens the window.
+        prestart_child.active_turn_id = 1;
         try prestart_child.follow_up_queue.append(gpa, .{
             .client_op_id = try gpa.dupe(u8, "fu_pre_1"),
             .text = try gpa.dupe(u8, "second objective"),
             .is_envelope = true,
             .input_mode = .follow_up,
         });
+        prestart_child.turn_active_for_steer = true;
+        prestart_child.finishSteerWindow(1);
+        try std.testing.expect(prestart_child.turn_active_for_steer);
+        try std.testing.expectEqual(0, prestart_child.active_turn_id);
+        try std.testing.expect(!try prestart_child.steerIfActive(1, "late", "old turn"));
         try prestart_child.steer_queue.append(gpa, .{
             .client_op_id = try gpa.dupe(u8, "st_pre_1"),
             .text = try gpa.dupe(u8, "prestart hint"),

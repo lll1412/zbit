@@ -3820,7 +3820,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
 
     switch (ev.payload) {
         .turn_started => |st| {
-            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"client_op_id\":", .{st.turn_id});
+            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"client_op_id\":", .{st.turn_id});
             try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
             try w.writer.writeAll(",\"prompt\":");
             try std.json.Stringify.encodeJsonString(st.prompt, .{}, &w.writer);
@@ -6687,6 +6687,7 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     });
     defer gpa.free(started_json);
     try std.testing.expect(std.mem.indexOf(u8, started_json, "\"targeted_interrupt\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, started_json, "\"targeted_steer\":true") != null);
     {
         sess.active_turn_id = 42;
         defer sess.active_turn_id = 0;

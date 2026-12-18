@@ -398,6 +398,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     try state.pushHistory(l0, prompt);
     state.is_running = true;
     state.awaiting_turn_start = true;
+    state.targeted_steer = false;
     state.active_turn_epoch = state.session_epoch;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
@@ -438,6 +439,15 @@ fn requestSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
 fn dispatchNextSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
     if (state.turn_interrupt_requested or state.steer_draft_pending or state.switching_session or
         state.req_turn_inject != null or state.pending_steers.items.items.len == 0) return;
+    // An old peer may silently ignore both if_active and turn_id. Never
+    // resend across a start/ack boundary unless it can check the target.
+    const turn = if (state.md.currentMetrics()) |m| m.server_turn else null;
+    if (!state.targeted_steer or turn == null) {
+        try state.restoreSteerDraft(l0);
+        state.setNotice(state.language().text("Delayed instruction restored. Server cannot target a turn", "服务端不支持定向追加，已恢复草稿"));
+        state.immediate_render_needed = true;
+        return;
+    }
     requestSteer(l0, client, state) catch {
         try state.restoreSteerDraft(l0);
         state.setNotice(state.language().text("Failed to send instruction", "追加指令发送失败"));
@@ -3317,6 +3327,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.immediate_render_needed = true;
                 }
                 if (!is_child_ev and state.is_running) {
+                    state.targeted_steer = jsonBool(p, "targeted_steer") == true;
                     if (jsonU64(p, "turn_id")) |tid| {
                         if (state.md.currentMetrics()) |m| {
                             if (m.server_turn == null and tid != 0) {

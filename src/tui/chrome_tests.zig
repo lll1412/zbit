@@ -5295,7 +5295,7 @@ test "a late steer respects a focused queue and resumes in front of ordinary fol
     const st = &h.state;
     st.focus_layout = true;
     try uxEvent(&h,
-        \\{"type":"turn_started","prompt":"first","turn_id":7}
+        \\{"type":"turn_started","prompt":"first","turn_id":7,"targeted_steer":true}
     );
     try st.queue.enqueueWithEpoch(a, "selected", .follow_up, st.session_epoch);
     st.queue.focused = true;
@@ -5511,7 +5511,7 @@ test "steer recovery: failed write during delivery leaves unsent instructions in
         h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
         const st = &h.state;
         try uxEvent(&h,
-            \\{"type":"turn_started","prompt":"first","turn_id":7}
+            \\{"type":"turn_started","prompt":"first","turn_id":7,"targeted_steer":true}
         );
         try rpc.sendSteerRpc(a, &h.client, st, "A");
         try rpc.sendSteerRpc(a, &h.client, st, "B");
@@ -5575,7 +5575,7 @@ test "steer recovery: a slow start dispatches both instructions in the original 
     try rpc.sendSteerRpc(a, &h.client, st, "B");
     try std.testing.expect(st.req_turn_inject == null and st.awaiting_turn_start);
     try uxEvent(&h,
-        \\{"type":"turn_started","prompt":"original","turn_id":7}
+        \\{"type":"turn_started","prompt":"original","turn_id":7,"targeted_steer":true}
     );
     const first = st.req_turn_inject.?;
     try steerAck(&h, true);
@@ -5724,7 +5724,7 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         try std.testing.expect(st.pending_approval == null);
         try std.testing.expect(st.is_running and st.awaiting_turn_start and st.req_turn_inject == null);
         try std.testing.expectEqual(1, st.pending_steers.items.items.len);
-        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"targeted_interrupt\":true,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"targeted_interrupt\":true,\"targeted_steer\":true,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
         defer a.free(start);
         try event(&h, start);
         const wire = try tmp.dir.readFileAlloc(std.testing.io, "shared.ndjson", a, .limited(8192));
@@ -5740,6 +5740,43 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         try std.testing.expect(!try h.screenHas("foreign"));
         try std.testing.expect(!st.is_running and !st.turn_interrupt_requested);
         try std.testing.expectEqualStrings(if (stop) "more" else "", st.composer.items);
+    }
+}
+
+test "steer recovery: an old server never receives a delayed instruction on start or ack" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |after_ack| {
+        const requests = try tmp.dir.createFile(std.testing.io, "delayed.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try rpc.sendPromptRpc(a, &h.client, "queued", st);
+        if (!after_ack) try rpc.sendSteerRpc(a, &h.client, st, "keep");
+        try uxEvent(&h,
+            \\{"type":"turn_started","turn_id":3,"prompt":"queued"}
+        );
+        if (after_ack) {
+            try rpc.sendSteerRpc(a, &h.client, st, "immediate");
+            try rpc.sendSteerRpc(a, &h.client, st, "keep");
+            try steerAck(&h, true);
+        }
+        try std.testing.expectEqualStrings("keep", st.composer.items);
+        try std.testing.expect(st.pending_steers.items.items.len == 0 and st.req_turn_inject == null);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":3,"ok":true}
+        );
+        try uxEvent(&h,
+            \\{"type":"turn_started","turn_id":4,"prompt":"remote"}
+        );
+        const wire = try tmp.dir.readFileAlloc(std.testing.io, "delayed.ndjson", a, .limited(8192));
+        defer a.free(wire);
+        try std.testing.expectEqual(@as(usize, @intFromBool(after_ack)), std.mem.count(u8, wire, "turn/inject"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "keep") == null);
+        try std.testing.expectEqualStrings("keep", st.composer.items);
     }
 }
 
