@@ -1260,7 +1260,7 @@ pub const MarkdownStreamState = struct {
         while (idx > self.turn_starts.items[first]) {
             idx -= 1;
             const ln = &self.lines.items[idx];
-            if (ln.cancelled and ln.kind == .tool_err and std.mem.eql(u8, ln.text, name) and
+            if ((ln.kind == .tool_err or ln.kind == .tool_ok) and (ln.cancelled or call_id.len != 0) and std.mem.eql(u8, ln.text, name) and
                 std.mem.eql(u8, ln.callIdSlice(), call_id[0..@min(64, call_id.len)])) return idx;
         }
         return null;
@@ -1337,7 +1337,10 @@ pub const MarkdownStreamState = struct {
 
         if (matched_idx == null) {
             if (self.currentMetrics()) |m| {
-                if (m.outcome == .interrupted) matched_idx = self.interruptedTool(call_id, name);
+                if (m.outcome == .interrupted) {
+                    matched_idx = self.interruptedTool(call_id, name);
+                    if (matched_idx == null) m.tool_count +|= 1;
+                }
             }
         }
         var insert_idx: usize = self.lines.items.len;
@@ -1562,10 +1565,22 @@ pub const MarkdownStreamState = struct {
         // A page containing only tool messages can separate the answer from
         // its prompt. Keep one unmatched summary until we cross that boundary.
         if (old_tid_count > 0) {
+            const idx = old_tid_count - 1;
+            const m = &self.turn_metrics.items[idx];
+            // Only this boundary can join a split turn. Recount its actual
+            // headers, including tools on intermediate prompt-less pages.
+            const end = if (old_tid_count < self.turn_starts.items.len) self.turn_starts.items[old_tid_count] else self.lines.items.len;
+            const start = self.turn_starts.items[idx];
+            m.tool_count = 0;
+            for (self.lines.items[start..end], 0..) |line, offset| {
+                if (line.kind == .tool_ok or line.kind == .tool_err or line.kind == .tool_running) {
+                    m.tool_count +|= 1;
+                    m.last_tool = offset;
+                }
+            }
+            self.last_turn_start_li = self.turn_starts.items[self.turn_starts.items.len - 1];
             if (self.leading_summary) |summary| {
-                const idx = old_tid_count - 1;
                 if (summary.server_turn == self.turn_ids.items[idx]) {
-                    const m = &self.turn_metrics.items[idx];
                     m.model = summary.model;
                     m.model_len = summary.model_len;
                     m.elapsed_ms = summary.elapsed_ms;

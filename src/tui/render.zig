@@ -4308,6 +4308,7 @@ const approval_target_indent: u16 = 10;
 const approval_target_max_rows: usize = 4;
 const roots_reason = "bash requested extra_write_roots: [";
 const unrestricted_reason = "bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)";
+const fallback_reason = "OS sandbox unavailable; approve unsandboxed one-shot fallback";
 const cwd_reason = "bash requested cwd outside workspace";
 
 fn approvalTool(lang: theme.Language, name: []const u8) []const u8 {
@@ -4334,7 +4335,7 @@ fn approvalReason(fa: std.mem.Allocator, lang: theme.Language, ap: *const Pendin
             return lang.text("Run outside the OS sandbox", "在系统沙箱外执行命令");
         }
         if (std.mem.eql(u8, reason, cwd_reason)) return lang.text("Working directory is outside the workspace", "工作目录位于工作区外");
-        if (std.mem.eql(u8, reason, "OS sandbox unavailable; approve unsandboxed one-shot fallback"))
+        if (std.mem.eql(u8, reason, fallback_reason))
             return lang.text("OS sandbox unavailable. This run will be unsandboxed.", "系统沙箱不可用，本次将在沙箱外执行");
         if (command != null and std.mem.eql(u8, reason, "execute shell command")) return "";
     }
@@ -4506,10 +4507,16 @@ pub fn renderApprovalPanel(
     // At one or two rows the command can consume the entire inline preview.
     // Move the omitted access warning into the title, ahead of the actions.
     const scope_in_title = command_only and block != null and block.?.rows > 0 and block.?.body.cmd[0].kind == .command;
-    const title = if (scope_in_title and command.?.unrestricted)
+    const title = if (scope_in_title and std.mem.eql(u8, ap.reasonSlice(), fallback_reason))
+        lang.text(" ! Unsandboxed · OS sandbox unavailable", " ! 沙箱外执行 · 系统沙箱不可用")
+    else if (scope_in_title and (command.?.unrestricted or std.mem.eql(u8, ap.reasonSlice(), unrestricted_reason)))
         lang.text(" ! Outside the OS sandbox", " ! 在系统沙箱外执行")
-    else if (scope_in_title and command.?.roots.len > 0)
+    else if (scope_in_title and (command.?.roots.len > 0 or std.mem.startsWith(u8, ap.reasonSlice(), roots_reason)))
         lang.text(" ! Extra write access · f full", " ! 额外写入 · f 全屏查看")
+    else if (scope_in_title and std.mem.eql(u8, ap.reasonSlice(), cwd_reason))
+        lang.text(" ! Outside workspace · f full", " ! 工作区外执行 · f 全屏查看")
+    else if (scope_in_title and ap.is_escalation and ap.reasonSlice().len != 0)
+        try fa.print(" ! {s}", .{try oneLine(fa, try approvalReason(fa, lang, ap, null))})
     else if (is_guardrail)
         (lang.text(" ! Loop / Limit Guardrail", " ! 循环或用量限制"))
     else if (ap.is_escalation)

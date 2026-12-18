@@ -3946,6 +3946,16 @@ test "one or two preview rows still show the shell command" {
         try h.render();
         try std.testing.expect(try h.screenHas("printf"));
         try std.testing.expect(try h.screenHas("在系统沙箱外执行"));
+        h.state.clearAllInteractions(a);
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":11,"tool_name":"bash","is_escalation":true,
+            \\ "reason":"OS sandbox unavailable; approve unsandboxed one-shot fallback",
+            \\ "preview":{"kind":"command","text":"printf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("printf"));
+        try std.testing.expect(try h.screenHas("沙箱外执行"));
+        try std.testing.expect(try h.screenHas("系统沙箱不可用"));
     }
 }
 
@@ -4798,13 +4808,47 @@ test "a committed tool preceding a steer survives interrupt and keeps the new pr
     try std.testing.expect(try h.screenHas("steer"));
 }
 
+test "interrupt before a queued start still records the matching write exactly once" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    h.state.turn_interrupt_requested = true;
+    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    const before = h.state.path_generation;
+    try uxEvent(&h,
+        \\{"type":"tool_start","name":"write","call_id":"w1","args_summary":"out"}
+    );
+    const result =
+        \\{"type":"tool_end","name":"write","call_id":"w1","content":"saved","display":{"kind":"diff","path":"out"}}
+    ;
+    try uxEvent(&h, result);
+    const after = h.state.path_generation;
+    try std.testing.expect(after > before and h.state.chrome.modified_files.items.len == 1);
+    try uxEvent(&h, result);
+    try std.testing.expectEqual(after, h.state.path_generation);
+    try std.testing.expectEqual(1, h.state.md.currentMetrics().?.tool_count);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_end","name":"write","call_id":"w2","display":{"kind":"diff","path":"ignored"}}
+    );
+    try std.testing.expectEqual(after, h.state.path_generation);
+}
+
 test "paging in a prompt restores the reply footer on screen" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);
     defer h.deinit();
     h.state.focus_layout = true;
     const end = try std.json.parseFromSlice(std.json.Value, a,
-        \\{"messages":[{"role":"assistant","turn_id":7,"content":"past reply","turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}},
+        \\{"messages":[{"role":"tool","turn_id":7,"name":"read","content":"data"},
+        \\ {"role":"assistant","turn_id":7,"content":"past reply","turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}},
         \\ {"role":"user","turn_id":9,"content":"next"}]}
     , .{});
     defer end.deinit();
@@ -4818,6 +4862,11 @@ test "paging in a prompt restores the reply footer on screen" {
     try rpc.applySessionMessagesPayload(a, &h.state, start.value.object);
     try h.render();
     try std.testing.expect(try h.screenHas("saved · 1.4s · 31 tok/s"));
+    const header = try locate(&h, "✓ 回复完成");
+    h.state.shimmer_enabled = false;
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expect(try h.screenHas("工具调用 1 次"));
 }
 
 test "keyboard inspection during the first disclosure frame selects a visible row" {

@@ -3008,9 +3008,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (m.hasProgress()) {
                         // Ctrl+C seals the display immediately. Its matching
                         // acknowledgement still owns queue and input cleanup.
+                        // The server may have committed a write before we even
+                        // consumed its start. A tool result is authoritative up
+                        // to done, even if no running header reached the screen.
                         const interrupt_ack = state.is_running and state.turn_interrupt_requested and (is_finish or
-                            (m.outcome == .interrupted and std.mem.eql(u8, ev_type, "tool_end") and
-                                state.md.interruptedTool(jsonStr(p, "call_id") orelse "", jsonStr(p, "name") orelse "tool") != null));
+                            (m.outcome == .interrupted and std.mem.eql(u8, ev_type, "tool_end")));
                         // A pending per-call boundary still accepts tools and
                         // the actual done event, even on the very same frame.
                         if ((m.outcome != null and !interrupt_ack) or state.pacer.finish == .completed) return;
@@ -3018,6 +3020,15 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
                         if (jsonU64(p, "turn_id")) |tid| {
                             if (m.server_turn != null and m.server_turn.? != tid) return;
+                        }
+                        if (interrupt_ack and !is_finish) {
+                            if (ev_gen != null and ev_gen.? != state.branch_generation) return;
+                            const id = jsonStr(p, "call_id") orelse "";
+                            if (id.len != 0) {
+                                if (state.md.interruptedTool(id, jsonStr(p, "name") orelse "tool")) |idx| {
+                                    if (!state.md.lines.items[idx].cancelled) return;
+                                }
+                            }
                         }
                     }
                 }
