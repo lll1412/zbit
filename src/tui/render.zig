@@ -1687,6 +1687,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try layout.rebuildVisualRowCacheFor(l0, state, tl_md, tl_cache, is_root_tl, cache_key, body_text_w, card_w);
         }
         try layout.rebuildTailRowsFor(l0, state, tl_md, tl_cache, child_is_running, body_text_w, card_w);
+        const previous_hidden = tl_cache.hidden_rows;
         if (is_root_tl) try layout.projectFoldMotion(l0, state);
 
         const total = layout.cacheTotalRows(tl_cache);
@@ -1724,7 +1725,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             (tl_cache.tail_valid != prev_tail_valid) or
             (tl_cache.tail_body_w != prev_tail_bw) or
             (tl_cache.tail_card_w != prev_tail_cw);
-        if (!tl_auto.* and (cache_rebuilt or tail_rebuilt)) {
+        if (!tl_auto.* and (cache_rebuilt or tail_rebuilt or previous_hidden != tl_cache.hidden_rows)) {
             // A sticky prompt consumes a row. Clamping to the full body here
             // loses the bottom line when the banner survives a fold toggle.
             const prev_h = if (tl_cache.last_vis_body_h == 0) body_h else tl_cache.last_vis_body_h;
@@ -1846,6 +1847,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
             if (hit_opt) |hp| {
                 hp.fold_key = vr.fold_key;
+                hp.source_id = vr.source_id;
+                hp.no_focus = vr.no_focus;
                 hp.fold_is_folded = vr.fold_is_folded;
             }
             if (live != null or (state.focus_layout and (vr.vkind == .activity_summary or vr.vkind == .thinking_header))) {

@@ -1563,6 +1563,15 @@ test "Tab preserves the selected palette action alongside custom commands of the
         try std.testing.expectEqual(0, h.state.composer.items.len);
         try state_mod.insertSanitizedText(a, &h.state, name);
         try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try press(&h, .{ .codepoint = 'u', .mods = .{ .ctrl = true } });
+        try std.testing.expect(h.state.completed_action == null);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try state_mod.insertSanitizedText(a, &h.state, " ");
+        try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+        h.state.clearComposerDraft(a);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
         try press(&h, .{ .codepoint = vaxis.Key.down });
         try press(&h, .{ .codepoint = vaxis.Key.tab });
         try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
@@ -5123,9 +5132,12 @@ test "a later turn can fail before start without reopening the completed respons
     try st.md.appendUserMessage(a, follow_up);
     st.beginMetrics();
     try st.pushHistory(a, follow_up);
+    try st.queue.enqueue(a, "do not send this", .follow_up);
+    st.queue.focused = true;
     try uxEvent(&h,
         \\{"type":"done","ok":true,"turn_id":7}
     );
+    try std.testing.expect(st.queue_waiting);
     const failed =
         \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference"}
     ;
@@ -5137,6 +5149,10 @@ test "a later turn can fail before start without reopening the completed respons
     try std.testing.expect(st.md.currentMetrics().?.outcome == .completed and !st.is_running);
     try std.testing.expectEqual(count, st.md.lines.items.len);
     try std.testing.expectEqual(8, st.md.last_done_turn);
+    try std.testing.expect(st.queue_auto_paused and !st.queue_waiting and !st.queue.focused);
+    try std.testing.expectEqual(0, st.queue.items.items.len);
+    try std.testing.expectEqualStrings("do not send this", st.composer.items);
+    st.clearComposerDraft(a);
     try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
     try std.testing.expectEqualStrings(follow_up, st.composer.items);
 }
@@ -5392,6 +5408,53 @@ test "keyboard inspection during the first disclosure frame selects a visible ro
     try std.testing.expectEqualStrings("draft", st.composer.items);
 }
 
+test "long steered disclosures keep the selected prompt and never submit a draft" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |keyboard| {
+        var h = try Harness.init(a, std.testing.io, 84, 24);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        st.pacer.smooth = keyboard;
+        try st.md.appendUserMessage(a, "检查");
+        st.beginMetrics();
+        st.is_running = true;
+        for (0..60) |_| try st.md.feedThinking(a, "line\n");
+        try st.md.appendUserMessage(a, "继续");
+        st.beginMetrics();
+        try st.md.feedReply(a, "结果");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        st.is_running = false;
+        try state_mod.insertSanitizedText(a, st, "draft");
+        try h.render();
+        if (!keyboard) {
+            const first = try locate(&h, "已在下方继续");
+            try clickAt(&h, first.col, first.row);
+            try h.render();
+            try std.testing.expectEqual(first, try locate(&h, "已在下方继续"));
+            try std.testing.expect(try h.screenHas("line"));
+            continue;
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        const focused = st.focus_key.?;
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        for ([_]i64{ 100, 160, 230, 300 }) |ms| {
+            st.md.clock_override_ms = ms;
+            try h.render();
+            try std.testing.expect(st.focus_key == focused);
+            try std.testing.expect(try h.screenHas("回复完成"));
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        st.md.clock_override_ms = 450;
+        try h.render();
+        try std.testing.expectEqualStrings("draft", st.composer.items);
+        try std.testing.expect(!st.is_running and st.req_turn_send == null);
+    }
+}
+
 test "the first fold frame keeps a long disclosure anchored" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 84, 24);
@@ -5413,6 +5476,21 @@ test "the first fold frame keeps a long disclosure anchored" {
         try h.render();
         try std.testing.expect(!st.auto_scroll);
         try std.testing.expectEqual(header.row, (try locate(&h, "✓ 回复完成")).row);
+    }
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    // Remove the local choice so both presses change the disclosure.
+    st.clearFoldOverrides();
+    try h.render();
+    for ([_]i64{ 400, 600 }) |now| {
+        st.md.clock_override_ms = now;
+        try press(&h, cycle);
+        try std.testing.expect(st.fold_motion != null);
+        st.md.clock_override_ms = now + 60;
+        try h.render();
+        try std.testing.expect(st.row_cache.hidden_rows > 0);
+        st.md.clock_override_ms = now + 190;
+        try h.render();
+        try std.testing.expect(st.fold_motion == null);
     }
 }
 

@@ -90,6 +90,8 @@ pub const LinkHit = struct {
 
 pub const VisibleRowHit = struct {
     fold_key: ?u64 = null,
+    source_id: u64 = 0,
+    no_focus: bool = false,
     fold_is_folded: bool = false,
     review_turn: ?usize = null,
     link_count: u8 = 0,
@@ -97,6 +99,8 @@ pub const VisibleRowHit = struct {
 
     pub fn clear(self: *VisibleRowHit) void {
         self.fold_key = null;
+        self.source_id = 0;
+        self.no_focus = false;
         self.fold_is_folded = false;
         self.review_turn = null;
         self.link_count = 0;
@@ -3126,7 +3130,9 @@ pub const TuiAppState = struct {
     pub fn setGlobalDetailFold(self: *TuiAppState, fold: GlobalDetailFold) void {
         self.global_detail_fold = fold;
         self.details_expanded = (fold == .expanded);
-        self.row_cache.invalidate();
+        // Every layout cache keys on this generation. Keep the last frame
+        // readable until Ctrl+O has located the on-screen disclosure.
+        self.fold_override_gen +%= 1;
     }
 
     pub fn effectiveDefaultExpanded(self: *const TuiAppState, cat_details: theme.TimelineExpansion) bool {
@@ -4863,6 +4869,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     if (clean_buf.items.len == 0) return;
 
     try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
+    state.completed_action = null;
     comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, clean_buf.items.len);
     state.cursor += clean_buf.items.len;
     state.cancelSlashConfirmation();

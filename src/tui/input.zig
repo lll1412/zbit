@@ -261,11 +261,11 @@ pub fn handleMouseEventWithClient(
                         }
                         if (hit.fold_key) |fk| {
                             // A click must not leave Enter bound to a different step.
-                            if (state.focus_key != fk) {
+                            if (state.focus_key != fk or hit.no_focus) {
                                 state.focus_key = null;
                                 state.follow_before_inspect = false;
                             }
-                            try layout_mod.toggleBlock(l0, state, fk, hit.fold_is_folded);
+                            try layout_mod.toggleBlockAt(l0, state, fk, hit.fold_is_folded, hit.source_id);
                             state.immediate_render_needed = true;
                             return;
                         }
@@ -731,6 +731,13 @@ pub fn handleKeyPress(
 ) !void {
     state.hit_count = 0;
     const cancelling_text_send = state.unknown_slash_confirm_hash != 0 and key.matches(vaxis.Key.escape, .{});
+    // Keep an unedited completion through navigation or a draft exchange,
+    // but never resurrect it when the same bytes are typed again.
+    defer if (state.completed_action) |name| {
+        const text = state.composer.items;
+        if (text.len != name.len + 2 or text[0] != '/' or text[text.len - 1] != ' ' or
+            !std.mem.eql(u8, text[1 .. text.len - 1], name)) state.completed_action = null;
+    };
     if (!key.matches(vaxis.Key.enter, .{})) state.cancelSlashConfirmation();
     if (state.preview != null) {
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('i', .{ .alt = true }) or key.matches('q', .{})) state.preview = null;

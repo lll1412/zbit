@@ -1227,6 +1227,12 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
 
 // A completed reply may still have text queued for smooth rendering. Drain
 // the earlier stream and commit its receipt before inserting a local notice.
+fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: bool) !void {
+    state.queue_auto_paused = true;
+    state.queue_waiting = false;
+    if (same_session and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
+}
+
 fn rememberRetry(l0: std.mem.Allocator, state: *TuiAppState) !void {
     if (state.historyLen() == 0) return;
     const prompt = try l0.dupe(u8, state.historyAt(state.historyLen() - 1));
@@ -3046,6 +3052,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             // Report it once without reopening the sealed reply.
                             const tid = jsonU64(p, "turn_id") orelse return;
                             if (is_finish and tid > state.md.last_done_turn and jsonBool(p, "ok") == false) {
+                                try pauseAfterFailure(l0, state, true);
                                 if (m.continues_previous) try rememberRetry(l0, state);
                                 try showTurnFailure(l0, state, jsonStr(p, "err_msg") orelse "");
                                 state.md.last_done_turn = tid;
@@ -3612,12 +3619,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.ticker_active.store(false, .release);
                 state.clearSessionInteractions(l0, if (state.root_session_id_len > 0) state.rootSessionId() else null);
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
-                if (!ok) {
-                    state.queue_auto_paused = true;
-                    // Nothing resumes a paused queue, so hand current-epoch follow-ups back to the user (as Esc does)
-                    // instead of stranding them invisibly in an idle session (unless a /new session switch is pending).
-                    if (epoch_matches and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
-                }
+                if (!ok) try pauseAfterFailure(l0, state, epoch_matches);
                 if (outcome == .failed and epoch_matches) try rememberRetry(l0, state);
                 if (!ok and err_msg.len > 0) {
                     try showTurnFailure(l0, state, err_msg);

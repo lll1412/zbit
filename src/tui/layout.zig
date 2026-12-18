@@ -3556,21 +3556,27 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
 }
 
 pub fn toggleBlock(l0: std.mem.Allocator, state: *TuiAppState, key: u64, folded: bool) !void {
+    return toggleBlockAt(l0, state, key, folded, 0);
+}
+
+pub fn toggleBlockAt(l0: std.mem.Allocator, state: *TuiAppState, key: u64, folded: bool, source_id: u64) !void {
     const opening = if (state.fold_motion) |m| (if (m.key == key) !m.opening else folded) else folded;
     try state.toggleFoldOverride(l0, key, opening);
-    if (opening) anchorExpansion(state, key);
+    if (opening) anchorExpansion(state, key, source_id);
     startFoldMotion(state, key);
 }
 
 /// Preserve the clicked header (or the last visible folded activity for Ctrl+O)
 /// before expanding it. Borrowed state only, no pointers into a rebuilt arena.
-pub fn anchorExpansion(state: *TuiAppState, clicked: ?u64) void {
+fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
     if (!state.focus_layout) return;
     const child = state.child_view.active;
     const cache = if (child) &state.child_view.row_cache else &state.row_cache;
     const follow = if (child) &state.child_view.auto_scroll else &state.auto_scroll;
     const anchor = if (child) &state.child_view.scroll_anchor else &state.scroll_anchor;
-    if (!follow.*) return; // A manual scroll already has a reading position.
+    // Keyboard inspection suspends auto-follow. Its exact row still needs
+    // anchoring when a shared disclosure reveals activity above that row.
+    if (!follow.* and clicked == null and state.focus_key == null) return;
     const first = cache.last_scroll_offset;
     var i = @min(cacheTotalRows(cache), first + cache.last_vis_body_h);
     while (i > first) {
@@ -3579,6 +3585,10 @@ pub fn anchorExpansion(state: *TuiAppState, clicked: ?u64) void {
         if (!vr.fold_is_folded or vr.fold_key == null or vr.source_id == 0) continue;
         if (clicked) |key| {
             if (vr.fold_key != key) continue;
+            if (source_id != 0 and vr.source_id != source_id) continue;
+            if (source_id == 0 and vr.no_focus) continue;
+        } else if (state.focus_key) |fk| {
+            if (vr.fold_key != fk or vr.no_focus) continue;
         } else switch (vr.vkind) {
             .turn_progress, .activity_summary, .thinking_header, .tool_header => {},
             else => continue,
@@ -3589,8 +3599,8 @@ pub fn anchorExpansion(state: *TuiAppState, clicked: ?u64) void {
             .source_offset = vr.source_offset,
             .screen_row = @intCast(i - first),
         };
+        if (follow.*) cache.follow_after_fold = true;
         follow.* = false;
-        cache.follow_after_fold = true;
         return;
     }
 }
@@ -3603,7 +3613,7 @@ pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
         if (m.hasProgress()) break true;
     } else false;
     const opening = state.global_detail_fold == .inherit or (progress and state.global_detail_fold == .collapsed);
-    if (opening) anchorExpansion(state, null);
+    if (opening) anchorExpansion(state, null, 0);
     if (progress and state.global_detail_fold == .expanded) {
         // Return to the user's own disclosure choices on the second press.
         state.cycleDetailFold();
