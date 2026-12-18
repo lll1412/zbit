@@ -3577,12 +3577,16 @@ fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
     // Keyboard inspection suspends auto-follow. Its exact row still needs
     // anchoring when a shared disclosure reveals activity above that row.
     if (!follow.* and clicked == null and state.focus_key == null) return;
-    const first = cache.last_scroll_offset;
+    const inspecting = !child and state.focus_key != null;
+    const first = if (inspecting and source_id == 0) state.timeline_vp.scroll_offset else cache.last_scroll_offset;
     var i = @min(cacheTotalRows(cache), first + cache.last_vis_body_h);
     while (i > first) {
         i -= 1;
         const vr = cacheVisualRowAt(cache, i);
-        if (!vr.fold_is_folded or vr.fold_key == null or vr.source_id == 0) continue;
+        if (vr.fold_key == null or vr.source_id == 0) continue;
+        // A global toggle also moves already-open headers when a preceding
+        // turn changes height. Keep the inspected header in place both ways.
+        if (!vr.fold_is_folded and !inspecting) continue;
         if (clicked) |key| {
             if (vr.fold_key != key) continue;
             if (source_id != 0 and vr.source_id != source_id) continue;
@@ -3600,6 +3604,7 @@ fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
             .screen_row = @intCast(i - first),
         };
         if (follow.*) cache.follow_after_fold = true;
+        if (inspecting) state.preserve_scroll_anchor_once = true;
         follow.* = false;
         return;
     }
@@ -3613,7 +3618,7 @@ pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
         if (m.hasProgress()) break true;
     } else false;
     const opening = state.global_detail_fold == .inherit or (progress and state.global_detail_fold == .collapsed);
-    if (opening) anchorExpansion(state, null, 0);
+    if (opening or state.focus_key != null) anchorExpansion(state, null, 0);
     if (progress and state.global_detail_fold == .expanded) {
         // Return to the user's own disclosure choices on the second press.
         state.cycleDetailFold();

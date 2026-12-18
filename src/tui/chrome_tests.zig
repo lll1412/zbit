@@ -1564,6 +1564,14 @@ test "Tab preserves the selected palette action alongside custom commands of the
         try state_mod.insertSanitizedText(a, &h.state, name);
         try h.render();
         try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try state_mod.insertPastedText(a, &h.state, "x");
+        try press(&h, .{ .codepoint = vaxis.Key.backspace });
+        try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+        try std.testing.expect(h.state.completed_action == null);
+        h.state.clearComposerDraft(a);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
         try press(&h, .{ .codepoint = 'u', .mods = .{ .ctrl = true } });
         try std.testing.expect(h.state.completed_action == null);
         try state_mod.insertSanitizedText(a, &h.state, name);
@@ -5406,6 +5414,55 @@ test "keyboard inspection during the first disclosure frame selects a visible ro
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try h.render();
     try std.testing.expectEqualStrings("draft", st.composer.items);
+}
+
+test "global disclosure keeps an already open second turn focused above a draft" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |smooth| {
+        var h = try Harness.init(a, std.testing.io, 84, 24);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        st.pacer.smooth = smooth;
+        try st.md.appendUserMessage(a, "first");
+        st.beginMetrics();
+        for (0..60) |_| try st.md.feedThinking(a, "line\n");
+        try st.md.feedReply(a, "one");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try st.md.appendUserMessage(a, "second");
+        st.beginMetrics();
+        try st.md.feedReply(a, "two");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try state_mod.insertSanitizedText(a, st, "draft");
+        try h.render();
+        const last = try locate(&h, "second");
+        const header = try locate(&h, "✓ 回复完成");
+        var row = last.row;
+        while (row < h.vx.screen.height and h.state.visible_hits[row - h.state.visible_hit_top_y].fold_key == null) row += 1;
+        try std.testing.expect(row > header.row and row < h.vx.screen.height);
+        try clickAt(&h, header.col, row);
+        st.md.clock_override_ms = 300;
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        const key = st.focus_key.?;
+        try std.testing.expect(st.foldOverride(key) == false);
+        for ([_]i64{ 400, 600, 800 }) |now| {
+            st.md.clock_override_ms = now;
+            try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+            for ([_]i64{ 0, 80, 180 }) |delta| {
+                st.md.clock_override_ms = now + delta;
+                try h.render();
+                try std.testing.expect(st.focus_key == key);
+            }
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expectEqualStrings("draft", st.composer.items);
+        try std.testing.expect(st.req_turn_send == null and !st.is_running);
+    }
 }
 
 test "long steered disclosures keep the selected prompt and never submit a draft" {

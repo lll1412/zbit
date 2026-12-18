@@ -4787,6 +4787,9 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
     const norm = try comp.normalizePasteText(l0, raw_txt);
     defer l0.free(norm);
     if (norm.len == 0) return;
+    // Bracketed paste is its own event, outside keyboard dispatch. A later
+    // backspace must not silently restore a prior palette selection.
+    state.completed_action = null;
     if (state.composer.items.len == 0) state.clearPastes(l0);
     if (comp.pasteIsLarge(norm)) {
         const owned = try l0.dupe(u8, norm);

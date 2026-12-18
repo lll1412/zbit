@@ -1004,9 +1004,13 @@ def _drive_once(
             permission=perm,
         )
         drv.build_root()
-        for ev in prefix:
+        for i, ev in enumerate(prefix):
             next_hint = "setup_manual" if (ev in ("rsp_probe_fail", "rpc_error") and t["from"] == "setup_manual") else ""
             drv.apply(ev, target_state=next_hint)
+            if layout == "focus" and ev == "sse_done_ok" and seq[i + 1] == "ch_r":
+                # A quiet PTY can still be showing the running review. Wait for
+                # the completed turn to enable Rewind before sending its key.
+                drv.p.wait_for(lambda s: "r Rewind" in s.full_text(), timeout=timeout, desc="review enables Rewind")
 
         # `setup_saving` completes over the in-process socketpair in <0.5ms; confirm save banner or saved notice.
         if t["from"] == "setup_saving" and t["event"] == "rsp_ok":

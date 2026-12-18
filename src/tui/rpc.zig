@@ -2217,6 +2217,7 @@ pub fn applySessionRewindPayload(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.at_popup_dismissed = false;
 
     if (obj.get("rewound_prompt")) |rp| if (rp == .string and rp.string.len > 0) {
+        state.completed_action = null;
         state.composer.clearRetainingCapacity();
         try state.composer.appendSlice(l0, rp.string);
         state.cursor = state.composer.items.len;
@@ -3695,6 +3696,7 @@ fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     if (state.queue.items.items.len == 0) state.queue.focused = false;
     if (taken == 0) return;
     state.command_origin.deinit(l0);
+    state.completed_action = null;
     try comp.appendDraftBlock(&state.composer, l0, out.items);
     state.cursor = state.composer.items.len;
     state.history_idx = null;
