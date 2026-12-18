@@ -265,8 +265,7 @@ pub fn handleMouseEventWithClient(
                                 state.focus_key = null;
                                 state.follow_before_inspect = false;
                             }
-                            try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
-                            if (hit.fold_is_folded) layout_mod.anchorExpansion(state, fk);
+                            try layout_mod.toggleBlock(l0, state, fk, hit.fold_is_folded);
                             state.immediate_render_needed = true;
                             return;
                         }

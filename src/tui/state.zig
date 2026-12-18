@@ -55,6 +55,9 @@ pub const VisualRowKind = enum {
     subagent_detail,
     diff_row,
     turn_files,
+    turn_progress,
+    turn_tools,
+    turn_meta,
     heading,
     code_open,
     code_line,
@@ -671,6 +674,9 @@ pub const VisualRowCache = struct {
 
     // Last rendered viewport snapshot for ScrollAnchor vs user scroll disambiguation
     follow_after_fold: bool = false,
+    // A projection over the expanded rows. Never retain frame text or cells.
+    hidden_start: usize = 0,
+    hidden_rows: usize = 0,
     last_scroll_offset: usize = 0,
     last_vis_body_h: u16 = 0,
     last_total_rows: usize = 0,
@@ -718,6 +724,7 @@ pub const VisualRowCache = struct {
         self.tail_rows = &.{};
         self.total_turns = 0;
         self.last_turn_id = 0;
+        self.hidden_rows = 0;
         self.follow_after_fold = false;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
@@ -1644,6 +1651,21 @@ pub const UnknownOpMeta = struct {
 };
 
 pub const TuiAppState = struct {
+    pub const FoldMotion = struct {
+        key: u64,
+        turn: usize,
+        opening: bool,
+        global: bool,
+        start_ms: i64,
+        from: u16,
+
+        pub fn fraction(self: FoldMotion, now: i64) u16 {
+            const duration: u32 = if (self.opening) 160 else 120;
+            const elapsed: u32 = @intCast(std.math.clamp(now - self.start_ms, 0, duration));
+            const delta: u16 = @intCast(elapsed * 1000 / duration);
+            return if (self.opening) @min(1000, self.from + delta) else self.from -| delta;
+        }
+    };
     focus_layout: bool = false,
     metric_index: ?usize = null,
     stash: Draft = .{},
@@ -1741,6 +1763,7 @@ pub const TuiAppState = struct {
     focus_key: ?u64 = null,
     follow_before_inspect: bool = false,
     shimmer_enabled: bool = true,
+    fold_motion: ?FoldMotion = null,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
     ctx_pct: u32 = 0,
@@ -2321,9 +2344,19 @@ pub const TuiAppState = struct {
         return self.shimmer_enabled and !self.no_color and self.pending_approval == null and self.pending_question == null;
     }
 
+    pub const TurnPhase = enum { running, waiting, ended };
+
+    pub fn turnPhase(self: *const TuiAppState, m: *const md_mod.TurnMetrics) TurnPhase {
+        if (m.outcome != null) return .ended;
+        if (self.pending_approval != null or self.pending_question != null) return .waiting;
+        return .running;
+    }
+
     pub fn activityMark(self: *const TuiAppState) []const u8 {
         if (self.pending_approval != null or self.pending_question != null) return theme.Glyph.question;
-        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else theme.Glyph.active;
+        if (!self.shimmer_enabled) return theme.Glyph.active;
+        const frames = [_][]const u8{ "◐", "◓", "◑", "◒" };
+        return frames[self.shimmer_phase % frames.len];
     }
 
     /// The transcript, agents list and sidebar share one immutable_shared mark.
@@ -3085,6 +3118,9 @@ pub const TuiAppState = struct {
     }
 
     pub fn effectiveDefaultExpanded(self: *const TuiAppState, cat_details: theme.TimelineExpansion) bool {
+        if (self.fold_motion) |m| {
+            if (m.global and !m.opening) return true;
+        }
         return switch (self.global_detail_fold) {
             .inherit => cat_details == .expanded,
             .collapsed => false,
@@ -3622,6 +3658,14 @@ pub const TuiAppState = struct {
         if (self.md.currentMetrics()) |m| {
             m.tracked = true;
             m.started_ms = self.md.currentMs();
+            m.setModel(self.activeModel());
+            if (self.is_running and self.md.turn_metrics.items.len > 1) {
+                const prev = self.md.turn_metrics.items[self.md.turn_metrics.items.len - 2];
+                if (prev.outcome == null and prev.started_ms != null) {
+                    m.server_turn = prev.server_turn;
+                    m.started_ms = prev.started_ms;
+                }
+            }
         }
     }
 

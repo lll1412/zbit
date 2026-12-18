@@ -62,7 +62,8 @@ The second example sends the staged diff to your provider. Check it for secrets 
 - Type `/` to browse commands. **Tab** completes the selected name and adds one space. **Enter** runs it. Try `/contex`, then **Tab** to complete `/context` and **Enter** to see usage.
 - Type `/the` and press **Tab** to see themes. Press **↑↓** to preview, **Enter** to apply or **Esc** to cancel. **Ctrl+P** opens settings.
 - New text briefly takes on the theme's accent color. In **Ctrl+P**, turn off **Motion** to remove the tint and leave **Smooth output** on to keep the same text pacing.
-- Compact view shows the latest line of reasoning when the model provides it. During a tool call, the same row shows the command or file path. Click the row to inspect the steps.
+- Follow the latest reasoning preview, command or file path in the progress row. Click the row to inspect this turn or press **Ctrl+O** to toggle all steps.
+- The line below a reply shows the model and total elapsed time. When enough data is available it also shows the generation rate, excluding time spent waiting or running tools.
 - Use `/agents` to check delegated work and `/context` to inspect token usage.
 - Run `zbit --help` for CLI options or `zbit update` to get a newer release.
 

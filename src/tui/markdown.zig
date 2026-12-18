@@ -679,6 +679,20 @@ pub const CodeToken = struct {
 /// One user turn may include several model calls. Keep its snapshot separate
 /// from the transcript text so rendering a rate never invalidates wrapped rows.
 pub const TurnMetrics = struct {
+    // Only a turn-end event seals a turn. Tool completion and the end of a
+    // thought leave the last visible action in place between model calls.
+    pub const Action = enum { processing, thinking, tool, replying };
+    action: Action = .processing,
+    // The local optimistic turn number may differ after a branch change.
+    server_turn: ?u64 = null,
+    outcome: ?TurnOutcome = null,
+    elapsed_ms: ?u64 = null,
+    model: [128]u8 = @splat(0),
+    model_len: u8 = 0,
+    tool_count: u32 = 0,
+    // Offsets from the prompt survive prepending an older transcript page.
+    last_tool: ?usize = null,
+    last_thought: ?usize = null,
     tracked: bool = false,
     prompt: u64 = 0,
     window: u32 = 0,
@@ -694,8 +708,21 @@ pub const TurnMetrics = struct {
     reasoning: ?u64 = null,
     decode_seconds: f64 = 0,
     last_rate: u32 = 0,
+    receipt_rate: ?u32 = null,
     live_rate: u32 = 0,
     rate_estimated: bool = false,
+
+    pub fn hasProgress(self: *const TurnMetrics) bool {
+        return self.started_ms != null or self.outcome != null;
+    }
+
+    /// Model id copied_by_callee. Never resolve a previous reply against current settings.
+    pub fn setModel(self: *TurnMetrics, id: []const u8) void {
+        var len = @min(id.len, self.model.len);
+        while (len < id.len and len > 0 and id[len] & 0xc0 == 0x80) len -= 1;
+        @memcpy(self.model[0..len], id[0..len]);
+        self.model_len = @intCast(len);
+    }
 
     pub fn rate(self: TurnMetrics) u32 {
         if (self.live_rate > 0) return self.live_rate;
@@ -753,6 +780,10 @@ pub const MarkdownStreamState = struct {
     active_thinking_seg: ?usize = null,
     attempt_line_mark: usize = 0,
     attempt_thinking_mark: usize = 0,
+    attempt_action: TurnMetrics.Action = .processing,
+    attempt_tool_count: u32 = 0,
+    attempt_tool: ?usize = null,
+    attempt_thought: ?usize = null,
 
     pub fn init() MarkdownStreamState {
         return .{};
@@ -872,6 +903,12 @@ pub const MarkdownStreamState = struct {
     pub fn markAttemptBoundary(self: *MarkdownStreamState) void {
         self.attempt_line_mark = self.lines.items.len;
         self.attempt_thinking_mark = self.thinking_segments.items.len;
+        if (self.currentMetrics()) |m| {
+            self.attempt_action = m.action;
+            self.attempt_tool_count = m.tool_count;
+            self.attempt_tool = m.last_tool;
+            self.attempt_thought = m.last_thought;
+        }
     }
 
     pub fn discardCurrentAttempt(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
@@ -910,6 +947,12 @@ pub const MarkdownStreamState = struct {
             _ = self.turn_starts.pop();
         }
         self.turn_metrics.shrinkRetainingCapacity(self.turn_starts.items.len);
+        if (self.currentMetrics()) |m| {
+            m.action = self.attempt_action;
+            m.tool_count = self.attempt_tool_count;
+            m.last_tool = self.attempt_tool;
+            m.last_thought = self.attempt_thought;
+        }
         if (self.turn_ids.items.len > self.turn_starts.items.len) {
             self.turn_ids.shrinkRetainingCapacity(self.turn_starts.items.len);
         }
@@ -924,6 +967,12 @@ pub const MarkdownStreamState = struct {
     pub fn currentMetrics(self: *MarkdownStreamState) ?*TurnMetrics {
         if (self.turn_metrics.items.len == 0) return null;
         return &self.turn_metrics.items[self.turn_metrics.items.len - 1];
+    }
+
+    /// borrowed_in_cb, invalidated by appending or paging turns.
+    pub fn metricsFor(self: *const MarkdownStreamState, number: usize) ?*const TurnMetrics {
+        if (number == 0 or number > self.turn_metrics.items.len) return null;
+        return &self.turn_metrics.items[number - 1];
     }
 
     pub fn currentMs(self: *const MarkdownStreamState) i64 {
@@ -1008,6 +1057,9 @@ pub const MarkdownStreamState = struct {
         }
         self.in_thinking = true;
         try self.feedRaw(alloc, chunk);
+        if (std.mem.trim(u8, chunk, " \t\r\n").len != 0) {
+            if (self.currentMetrics()) |m| m.action = .thinking;
+        }
         self.content_generation +%= 1;
     }
 
@@ -1018,6 +1070,9 @@ pub const MarkdownStreamState = struct {
             self.in_thinking = false;
         }
         try self.feedRaw(alloc, chunk);
+        if (std.mem.trim(u8, chunk, " \t\r\n").len != 0) {
+            if (self.currentMetrics()) |m| m.action = .replying;
+        }
         self.content_generation +%= 1;
     }
 
@@ -1051,6 +1106,14 @@ pub const MarkdownStreamState = struct {
         const now = self.currentMs();
         var changed = false;
         var prefix_changed = false;
+        if (self.currentMetrics()) |m| {
+            if (m.started_ms != null and m.outcome == null) {
+                m.outcome = outcome;
+                if (m.elapsed_ms == null) m.elapsed_ms = @intCast(@max(0, now - m.started_ms.?));
+                m.live_rate = 0;
+                changed = true;
+            }
+        }
         for (self.active_tools.items) |entry| {
             if (entry.line_idx >= self.lines.items.len) continue;
             const ln = &self.lines.items[entry.line_idx];
@@ -1101,6 +1164,7 @@ pub const MarkdownStreamState = struct {
         name: []const u8,
         target: []const u8,
     ) !void {
+        if (call_id.len > 0 and call_id.len <= 64 and self.active_tool_map.contains(call_id)) return;
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
@@ -1131,6 +1195,11 @@ pub const MarkdownStreamState = struct {
             if (popped.tool_target.len > 0) alloc.free(popped.tool_target);
         }
         try self.registerActiveTool(alloc, line_idx, &self.lines.items[line_idx]);
+        if (self.currentMetrics()) |m| {
+            m.action = .tool;
+            m.last_tool = line_idx -| self.last_turn_start_li;
+            m.tool_count +|= 1;
+        }
         self.active_tool_count += 1;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
@@ -1338,6 +1407,12 @@ pub const MarkdownStreamState = struct {
         self.committed_generation +%= 1;
         self.edit_generation +%= 1;
         if (hdr_idx < self.last_turn_start_li) self.prefix_generation +%= 1;
+        if (hdr_idx >= self.last_turn_start_li) {
+            if (self.currentMetrics()) |m| {
+                m.last_tool = hdr_idx - self.last_turn_start_li;
+                m.action = .tool;
+            }
+        }
         self.markAttemptBoundary();
     }
 
@@ -1565,7 +1640,10 @@ pub const MarkdownStreamState = struct {
             const copy = try alloc.dupe(u8, raw);
             errdefer alloc.free(copy);
             const seg_idx: ?u32 = if (self.active_thinking_seg) |si| @intCast(si) else null;
-            _ = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
+            const li = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
+            if (trimmed.len > 0) {
+                if (self.currentMetrics()) |m| m.last_thought = li -| self.last_turn_start_li;
+            }
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
             return;

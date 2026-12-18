@@ -505,7 +505,10 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                 # preserve the editor rules, model row and telemetry columns.
                 identity = session.screen.row_text(30)
                 cells = session.screen.grid[31]
-                speed_col = next(i for i in range(width) if cells[i:i + 3] == list("t/s"))
+                # On completion speed leaves the dock. The receipt belongs
+                # to the reply and the context/cache columns stay anchored.
+                assert "fixture-vision ·" in view and "t/s" not in session.screen.row_text(31)
+                context_col = cells.index("○") if "○" in cells else cells.index("%")
                 hit_col = cells.index("命")
                 assert "".join(cells[hit_col:hit_col + 4]) == "命中"
                 for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "› 模型"),
@@ -518,7 +521,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
                     wait(label)
                     assert session.screen.row_text(30) == identity
                     cells = session.screen.grid[31]
-                    assert cells[speed_col:speed_col + 3] == list("t/s")
+                    assert "t/s" not in session.screen.row_text(31) and cells[context_col] in ("○", "%")
                     assert "".join(cells[hit_col:hit_col + 4]) == "命中"
                     assert session.screen.row_text(27) == session.screen.row_text(29) == "─" * width
                 session.write(clear)

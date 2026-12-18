@@ -1393,8 +1393,8 @@ fn dispatchAppEvent(
                     changed = true;
                 }
             }
-            if (state.motion() and (state.is_running or state.md.hasActiveActivity() or state.pendingAction() != null)) {
-                const anim_period_ms: i64 = Layout.frame_tick_ms * @as(i64, Layout.shimmer_tick_divisor);
+            if (state.shimmer_enabled and state.pending_question == null and state.pending_approval == null and (state.is_running or state.md.hasActiveActivity() or state.pendingAction() != null)) {
+                const anim_period_ms = Layout.activity_tick_ms;
                 var due = false;
                 if (state.io_opt) |io| {
                     const now_ms = theme.nowTuiMs(io);
@@ -1607,7 +1607,7 @@ fn rpcReaderTask(io: std.Io, client: *serve.Client, loop: *vaxis.Loop(AppEvent),
 }
 
 fn needsPacedFrame(state: *const TuiAppState) bool {
-    return state.pending_resize != null or state.pacer.hasPending() or state.paced_dirty;
+    return state.pending_resize != null or state.pacer.hasPending() or state.paced_dirty or state.fold_motion != null;
 }
 
 // Publish pacing once per event batch. A renderer or delta must not set
@@ -1615,7 +1615,7 @@ fn needsPacedFrame(state: *const TuiAppState) bool {
 fn updateFrameTicker(state: *TuiAppState, last_render_ns: i96) void {
     // New stream fragments and resize reports share the next deadline.
     const deadline: i64 = if (needsPacedFrame(state)) @intCast(last_render_ns + state.frame_pacing.interval()) else state.pacer.glow.next_ns;
-    const need_anim = state.motion() and (state.shimmer_active.load(.acquire) or state.is_running or state.pendingAction() != null);
+    const need_anim = state.shimmer_enabled and (state.shimmer_active.load(.acquire) or state.is_running or state.pendingAction() != null);
     const need_elapsed = state.is_running or state.md.hasActiveActivity();
     const next_active = deadline != 0 or need_anim or need_elapsed;
     const prev_deadline = state.frame_deadline_ns.swap(deadline, .acq_rel);
@@ -1634,7 +1634,7 @@ fn frameTickerTask(
     tick_pending: *std.atomic.Value(bool),
     ticker_wake: *std.Io.Event,
 ) void {
-    const anim_tick_ms: i64 = Layout.frame_tick_ms * @as(i64, Layout.shimmer_tick_divisor);
+    const anim_tick_ms = Layout.activity_tick_ms;
     var handled_deadline: i64 = 0;
     while (true) {
         if (stop_flag.load(.acquire)) return;

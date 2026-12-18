@@ -633,7 +633,7 @@ pub const EventPayload = union(enum) {
     subagent_started: SubagentLifecyclePayload,
     subagent_updated: SubagentLifecyclePayload,
     subagent_completed: SubagentLifecyclePayload,
-    done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "" },
+    done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "", summary_json: []const u8 = "" },
 };
 
 pub const Event = struct {
@@ -5817,7 +5817,10 @@ pub const Session = struct {
                 if (se.summary.len > 0) l0.free(se.summary);
                 if (se.call_id.len > 0) l0.free(se.call_id);
             },
-            .done => |d| if (d.err_msg.len > 0) l0.free(d.err_msg),
+            .done => |d| {
+                if (d.err_msg.len > 0) l0.free(d.err_msg);
+                if (d.summary_json.len > 0) l0.free(d.summary_json);
+            },
             else => {},
         }
     }
@@ -7501,6 +7504,8 @@ fn stageWalHydrationFromRecordsWithBlobs(
                 errdefer l0.free(content_d);
 
                 const tc_tokens = estimateTokens(tc_owned);
+                const summary = try restoreReplySummary(l0, obj.get("turn_summary"));
+                errdefer if (summary.len != 0) l0.free(summary);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
                     .step_idx = rec.step_idx,
@@ -7508,6 +7513,7 @@ fn stageWalHydrationFromRecordsWithBlobs(
                     .role = role_d,
                     .content = content_d,
                     .tool_calls_json = tc_owned,
+                    .display_json = summary,
                     .est_tokens = estimateTokens(content) + tc_tokens,
                 });
             },
@@ -7981,6 +7987,8 @@ fn writeTranscriptEntryJson(
         if (e.duration_ms) |ms| try writer.print(",\"duration_ms\":{d}", .{ms});
         if (e.display_json.len > 0) try writer.print(",\"display\":{s}", .{e.display_json});
     }
+    if (e.kind == .assistant and e.display_json.len > 0)
+        try writer.print(",\"turn_summary\":{s}", .{e.display_json});
     try writer.writeAll(",\"content\":\"");
     try std.json.Stringify.encodeJsonStringChars(content_prefix, .{}, writer);
     if (content_suffix.len > 0) {
@@ -8514,6 +8522,8 @@ const HistoryEntry = struct {
     tool_call_id: []u8 = &.{},
     tool_name: []u8 = &.{},
     tool_args_summary: []u8 = &.{},
+    // Transcript-only JSON: tool display or final assistant receipt.
+    // Never serialized into the model's input messages.
     display_json: []u8 = &.{},
     duration_ms: ?u64 = null,
     tool_calls_json: []u8 = &.{},
@@ -9439,6 +9449,7 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
             .turn_id = d.turn_id,
             .ok = d.ok,
             .err_msg = if (d.err_msg.len > 0) try l0.dupe(u8, d.err_msg) else "",
+            .summary_json = if (d.summary_json.len > 0) try l0.dupe(u8, d.summary_json) else "",
         } },
         else => payload,
     };
@@ -11837,9 +11848,61 @@ fn appendUserSteerNote(self: *Session, alloc: std.mem.Allocator, note: []const u
     try self.appendL1TailNote(wrapped);
 }
 
+// Keep optional presentation data with the final assistant step. This is
+// the record followed by transcript paging, branch restores and -c.
+fn restoreReplySummary(alloc: std.mem.Allocator, value: ?std.json.Value) ![]u8 {
+    const v = value orelse return &.{};
+    if (v != .object) return &.{};
+    const model = v.object.get("model") orelse return &.{};
+    const elapsed = v.object.get("elapsed_ms") orelse return &.{};
+    const rate = v.object.get("tok_per_sec") orelse return &.{};
+    if (model != .string or model.string.len > 128 or elapsed != .integer or elapsed.integer < 0 or
+        rate != .integer or rate.integer < 0 or rate.integer > std.math.maxInt(u32)) return &.{};
+    return std.json.Stringify.valueAlloc(alloc, .{ .model = model.string, .elapsed_ms = elapsed.integer, .tok_per_sec = rate.integer }, .{});
+}
+
+const ReplyRate = struct {
+    tokens: u64 = 0,
+    seconds: f64 = 0,
+    reliable: bool = true,
+
+    fn add(self: *ReplyRate, step: ModelStepResult) void {
+        if (step.estimated or step.speed <= 0 or !std.math.isFinite(step.speed)) {
+            self.reliable = false;
+            return;
+        }
+        self.tokens +|= step.output;
+        self.seconds += @as(f64, @floatFromInt(step.output)) / step.speed;
+    }
+
+    fn measured(self: ReplyRate) u32 {
+        if (!self.reliable or self.seconds < 0.25) return 0;
+        const rate = @round(@as(f64, @floatFromInt(self.tokens)) / self.seconds);
+        return if (rate <= std.math.maxInt(u32)) @intFromFloat(rate) else 0;
+    }
+};
+
+test "reply rate weights decode time across calls and omits estimates and brief bursts" {
+    var rate: ReplyRate = .{};
+    var step: ModelStepResult = .{ .eff_attempt = 1, .step_asst_payload = "{}", .model = "model", .output = 10, .speed = 100, .estimated = false };
+    rate.add(step);
+    try std.testing.expectEqual(0, rate.measured());
+    step.output = 300;
+    step.speed = 300;
+    rate.add(step);
+    try std.testing.expectEqual(282, rate.measured());
+    step.estimated = true;
+    rate.add(step);
+    try std.testing.expectEqual(0, rate.measured());
+}
+
 const ModelStepResult = struct {
     eff_attempt: u64,
     step_asst_payload: []const u8,
+    model: []const u8,
+    output: u64,
+    speed: f64,
+    estimated: bool,
 };
 
 const TurnExit = struct {
@@ -12279,6 +12342,10 @@ fn runModelStep(
     return .{ .ok = .{
         .eff_attempt = stats.attempt_id,
         .step_asst_payload = asst_payload,
+        .model = if (ext_mod.containsPotentialSecret(cfg_snap.model, extra_secrets)) "" else clampUtf8Bytes(cfg_snap.model, 128),
+        .output = out_stats.usage.completion_tokens,
+        .speed = out_stats.tok_per_sec,
+        .estimated = out_stats.rate_estimated or out_stats.usage.completion_estimated,
     } };
 }
 
@@ -13550,6 +13617,7 @@ fn executeTurnLoop(
     var loop_guard: LoopGuard = .{};
     var effective_max_steps: u32 = init_max_steps;
     var effective_budget_tokens: u64 = init_budget_tokens;
+    var reply_rate: ReplyRate = .{};
 
     var step_idx: u32 = 0;
     while (step_idx < effective_max_steps) : (step_idx += 1) {
@@ -13631,6 +13699,7 @@ fn executeTurnLoop(
             },
         };
 
+        reply_rate.add(step_res);
         if (step_ctx.calls.items.len == 0) {
             // Atomically check if any accepted `steer` arrived before sealing this turn.
             const has_pending_steer = blk: {
@@ -13687,8 +13756,17 @@ fn executeTurnLoop(
             }
 
             const completed_payload = try makeTurnEndPayload(l2, .completed, "");
+            const elapsed = @max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - self.last_turn_start_ms);
+            const summary = try std.json.Stringify.valueAlloc(l2, .{
+                .model = step_res.model,
+                .elapsed_ms = elapsed,
+                .tok_per_sec = reply_rate.measured(),
+            }, .{});
+            // The step payload is a closed JSON object built by makeStepAssistantPayloadForSession.
+            const original = step_res.step_asst_payload;
+            const final_payload = try l2.print("{s},\"turn_summary\":{s}}}", .{ original[0 .. original.len - 1], summary });
             appendWalBatch(self, &.{
-                makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
+                makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", final_payload),
                 makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
             }) catch |err| {
                 if (err == error.WalPoisoned) wal_poisoned.* = true;
@@ -13698,13 +13776,22 @@ fn executeTurnLoop(
             };
             self.last_turn_end_status = .completed;
             self.last_turn_unclosed = false;
+            {
+                self.history_mutex.lockUncancelable(self.io);
+                defer self.history_mutex.unlock(self.io);
+                if (self.history.items.len != 0) {
+                    const last = &self.history.items[self.history.items.len - 1];
+                    if (last.kind == .assistant and last.turn_id == turn_id and last.step_idx == step_idx)
+                        last.display_json = l0.dupe(u8, summary) catch &.{};
+                }
+            }
             try self.turn_checkpoints.append(l0, .{
                 .turn_idx = @intCast(turn_id),
                 .msg_count = self.history.items.len,
                 .edit_snapshot_idx = self.jobs.edit_snapshots.items.len,
             });
             emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = true } });
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = true, .summary_json = summary } });
             return;
         }
 

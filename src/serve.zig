@@ -3881,6 +3881,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
         },
         .done => |d| {
             try w.writer.print(",\"turn_id\":{d},\"ok\":{}", .{ d.turn_id, d.ok });
+            if (d.summary_json.len > 0) try w.writer.print(",\"turn_summary\":{s}", .{d.summary_json});
             if (d.err_msg.len > 0) {
                 try w.writer.writeAll(",\"err_msg\":");
                 try std.json.Stringify.encodeJsonString(d.err_msg, .{}, &w.writer);

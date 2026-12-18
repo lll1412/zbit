@@ -1579,6 +1579,19 @@ pub fn applySessionsListPagePayload(l0: std.mem.Allocator, state: *TuiAppState, 
         state.sessions.items.len;
 }
 
+fn readReplySummary(m: *md_mod.TurnMetrics, obj: std.json.ObjectMap) bool {
+    const v = obj.get("turn_summary") orelse return false;
+    if (v != .object) return false;
+    const model = jsonStr(v.object, "model") orelse return false;
+    const elapsed = jsonU64(v.object, "elapsed_ms") orelse return false;
+    const rate = jsonU64(v.object, "tok_per_sec") orelse return false;
+    if (rate > std.math.maxInt(u32) or model.len > m.model.len) return false;
+    m.setModel(model);
+    m.elapsed_ms = elapsed;
+    m.receipt_rate = @intCast(rate);
+    return true;
+}
+
 fn feedTranscriptMessagesIntoMarkdown(
     l0: std.mem.Allocator,
     md: *md_mod.MarkdownStreamState,
@@ -1605,6 +1618,10 @@ fn feedTranscriptMessagesIntoMarkdown(
             if (content.len > 0) {
                 try md.feedText(l0, content);
                 try md.flushPending(l0);
+                if (md.currentMetrics()) |m| {
+                    const same_turn = msg_turn_id == null or msg_turn_id.? == md.turn_ids.items[md.turn_ids.items.len - 1];
+                    if (same_turn and readReplySummary(m, mobj)) m.outcome = .completed;
+                }
             }
         } else if (std.mem.eql(u8, role, "tool")) {
             const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
@@ -2501,6 +2518,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
                         state.setNotice(msg);
+                        try state.md.finalizeIncompleteTurn(l0, .failed);
                         const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "send", msg, friendlyErrorLong(state.language(), msg));
                         defer l0.free(err_line);
                         try state.md.feedText(l0, err_line);
@@ -2976,15 +2994,33 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             const ev_gen = jsonU32(p, "generation") orelse jsonU32(p, "branch_generation");
             const is_child_ev = (ev_parent_sid != null) or (if (ev_sid) |s| state.isChildSessionId(s) else false);
 
+            // A replayed finish or a late event from a previous session must
+            // never change a sealed reply or finish the following prompt.
+            const is_finish = std.mem.eql(u8, ev_type, "done");
+            const is_stream_ev = std.mem.eql(u8, ev_type, "text_delta") or std.mem.eql(u8, ev_type, "reasoning_delta") or
+                std.mem.eql(u8, ev_type, "tool_start") or std.mem.eql(u8, ev_type, "tool_end") or
+                std.mem.eql(u8, ev_type, "attempt_discarded") or std.mem.eql(u8, ev_type, "turn_stats");
+            if (!is_child_ev and (is_finish or is_stream_ev)) {
+                if (state.md.currentMetrics()) |m| {
+                    if (m.hasProgress()) {
+                        // Ctrl+C seals the display immediately. Its matching
+                        // acknowledgement still owns queue and input cleanup.
+                        const interrupt_ack = is_finish and state.is_running and state.turn_interrupt_requested;
+                        // A pending per-call boundary still accepts tools and
+                        // the actual done event, even on the very same frame.
+                        if ((m.outcome != null and !interrupt_ack) or state.pacer.finish == .completed) return;
+                        if (state.active_turn_epoch != null and state.active_turn_epoch.? != state.session_epoch) return;
+                        if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
+                        if (jsonU64(p, "turn_id")) |tid| {
+                            if (m.server_turn != null and m.server_turn.? != tid) return;
+                        }
+                    }
+                }
+            }
+
             if (is_child_ev and state.child_view.active and !state.child_view.replaying_pending) {
                 if (ev_sid) |sid| {
                     if (std.mem.eql(u8, state.child_view.sessionId(), sid)) {
-                        const is_stream_ev = std.mem.eql(u8, ev_type, "text_delta") or
-                            std.mem.eql(u8, ev_type, "reasoning_delta") or
-                            std.mem.eql(u8, ev_type, "tool_start") or
-                            std.mem.eql(u8, ev_type, "tool_end") or
-                            std.mem.eql(u8, ev_type, "attempt_discarded") or
-                            std.mem.eql(u8, ev_type, "turn_stats");
                         if (is_stream_ev) {
                             if (state.child_view.loading) {
                                 try state.child_view.recordPendingStreamEvent(l0, raw_json);
@@ -3082,6 +3118,16 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.ticker_active.store(true, .release);
                     state.wakeTicker();
                     state.immediate_render_needed = true;
+                }
+                if (!is_child_ev and state.is_running) {
+                    if (jsonU64(p, "turn_id")) |tid| {
+                        if (state.md.currentMetrics()) |m| {
+                            if (m.server_turn == null and tid != 0) {
+                                m.server_turn = tid;
+                                state.md.setLastTurnId(tid);
+                            }
+                        }
+                    }
                 }
             } else if (std.mem.eql(u8, ev_type, "question_resolved")) {
                 // The originating UI handles its own RPC reply. Other attached
@@ -3482,6 +3528,13 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 };
                 const epoch_matches = (state.active_turn_epoch == null or state.active_turn_epoch.? == state.session_epoch);
 
+                // Capture elapsed time at the event, before draining the final text.
+                if (state.md.currentMetrics()) |m| {
+                    if (m.started_ms) |start| if (m.outcome == null) {
+                        m.elapsed_ms = @intCast(@max(0, state.md.currentMs() - start));
+                        if (ok and epoch_matches) _ = readReplySummary(m, p);
+                    };
+                }
                 if (ok and state.pacer.smooth and state.pacer.hasPending() and state.md.active_tool_count == 0) {
                     state.pacer.finish = .completed;
                 } else {

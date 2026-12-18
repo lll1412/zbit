@@ -44,6 +44,8 @@ Supply `root_session_id` and `root_generation` to guard writes, including retrie
 
 Tool transcript entries can carry `call_id`, `duration_ms` and `display` with structured diffs. Older logs, oversized displays and sensitive previews can omit display data. Use the text result as a fallback.
 
+Successful root turns can include `turn_summary` on the final `done` event and the corresponding assistant transcript entry. Its `model` identifies the model used for the reply. The `elapsed_ms` field includes tool execution and waiting. The `tok_per_sec` field counts output tokens over combined decode time. Zero means the sample was too short or unreliable. Older sessions can omit the entire summary.
+
 ## Switch sessions
 
 Wait for `done` and finish or stop background jobs and delegated work, including work in child sessions. A successful `session/new` or `session/resume` clears transient state, completed jobs, subscriptions and retry receipts. Repeat the connection steps to load the new transcript and subscribe again. A failed switch keeps the active session.

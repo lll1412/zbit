@@ -380,9 +380,108 @@ fn paintFoldTree(body: vaxis.Window, tokens: ThemeTokens, vr: VisualRow, row: u1
 
 const LiveStep = struct {
     label: []const u8,
-    detail: []const u8,
-    kind: enum { thought, tool, command },
+    detail: []const u8 = "",
+    kind: enum { thought, tool, command } = .tool,
+    symbol: ?[]const u8 = null,
+    failed: bool = false,
 };
+
+fn oneLine(fa: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const clean = try theme.sanitizeTerminalText(fa, text);
+    std.mem.replaceScalar(u8, clean, '\n', ' ');
+    std.mem.replaceScalar(u8, clean, '\t', ' ');
+    return std.mem.trim(u8, clean, " ");
+}
+
+fn toolStep(fa: std.mem.Allocator, lang: theme.Language, step: *const md_mod.RenderedLine) !LiveStep {
+    const shell = md_mod.isShellToolName(step.text);
+    const target = if (std.mem.eql(u8, step.text, "todo") and std.mem.startsWith(u8, step.tool_target, "{")) "" else step.tool_target;
+    const clean = try oneLine(fa, target);
+    const failed = step.kind == .tool_err;
+    const action = md_mod.toolAction(lang, step.text);
+    const label = if (step.kind == .tool_running) action else if (step.cancelled)
+        lang.text("Cancelled", "已取消")
+    else if (failed)
+        (if (shell) lang.text("Command failed", "命令失败") else try lang.print(fa, "{s} failed", "{s}失败", .{action}))
+    else if (shell)
+        lang.text("Command finished", "命令完成")
+    else if (std.mem.eql(u8, step.text, "read"))
+        lang.text("Read", "已读取")
+    else
+        try lang.print(fa, "{s} finished", "{s}完成", .{action});
+    const detail = if (failed and step.exit_code != null)
+        try lang.print(fa, "{s} · exit {d}", "{s} · 退出码 {d}", .{ clean, step.exit_code.? })
+    else
+        clean;
+    return .{ .label = label, .detail = detail, .kind = if (shell) .command else .tool, .failed = failed };
+}
+
+// One row per turn. Read the current operation from the transcript at paint
+// time: changing a spinner or appending a delta never invalidates history.
+fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, number: usize) !LiveStep {
+    const lang = state.language();
+    const m = md.metricsFor(number) orelse return .{ .label = "" };
+    // A steer creates another prompt inside the same server turn. Only
+    // the most recent prompt can own the live marker and any pending input.
+    if (m.outcome == null and number != md.turn_starts.items.len)
+        return .{ .symbol = "↳", .label = lang.text("Continued below", "已在下方继续") };
+    const working: LiveStep = .{ .label = lang.text("Working", "处理中") };
+    switch (state.turnPhase(m)) {
+        .ended => return switch (m.outcome.?) {
+            .completed => .{ .label = lang.text("Reply complete", "回复完成"), .symbol = Glyph.done },
+            .failed => .{ .label = lang.text("Turn failed", "本轮出错"), .symbol = Glyph.failed, .failed = true },
+            .interrupted => .{ .label = lang.text("Stopped", "已停止"), .symbol = "■" },
+        },
+        .waiting => {
+            if (state.pending_approval) |*pa| {
+                const action = md_mod.toolAction(lang, pa.toolName());
+                const target = try oneLine(fa, try approvalSummary(fa, lang, pa));
+                return .{ .symbol = Glyph.question, .label = lang.text("Approval", "等待确认"), .detail = if (target.len == 0 or target[0] == '{') action else try fa.print("{s} {s}", .{ action, target }) };
+            }
+            if (state.pending_question) |*pq| return .{ .symbol = Glyph.question, .label = lang.text("Question", "等待回答"), .detail = try oneLine(fa, pq.question_buf[0..pq.question_len]) };
+        },
+        .running => {},
+    }
+    if (md.active_tools.getLastOrNull()) |tool| {
+        if (tool.line_idx < md.lines.items.len and md.lines.items[tool.line_idx].stable_id == tool.stable_id)
+            return toolStep(fa, lang, &md.lines.items[tool.line_idx]);
+    }
+    const lines = md.lines.items[md.last_turn_start_li..];
+    switch (m.action) {
+        .processing => {},
+        .replying => return .{ .label = lang.text("Replying", "正在回复") },
+        .tool => if (m.last_tool) |i| {
+            if (i < lines.len and (lines[i].kind == .tool_ok or lines[i].kind == .tool_err))
+                return toolStep(fa, lang, &lines[i]);
+        },
+        .thinking => {
+            const visible = state.timeline_prefs.detail.thinking.placement != .hidden;
+            var text: []const u8 = if (visible and md.in_thinking) std.mem.trim(u8, md.line_buf.items, " \t\r\n") else "";
+            if (visible and text.len == 0) {
+                if (m.last_thought) |i| {
+                    if (i < lines.len and lines[i].kind == .thinking) text = std.mem.trim(u8, lines[i].text, " \t\r\n");
+                }
+            }
+            return .{ .label = md_mod.thinking(lang), .kind = .thought, .detail = text };
+        },
+    }
+    return working;
+}
+
+fn receipt(fa: std.mem.Allocator, win: vaxis.Window, m: *const md_mod.TurnMetrics, width: u16) ![]const u8 {
+    const model = try oneLine(fa, m.model[0..m.model_len]);
+    var buf: [32]u8 = undefined;
+    const ms = m.elapsed_ms orelse 0;
+    const elapsed = if (ms < 100) try fa.print("{d}ms", .{ms}) else formatDurationCompact(&buf, ms);
+    const rate = m.receipt_rate orelse if (m.rate_estimated or m.output_estimated) 0 else turnRate(m.*);
+    const unit: []const u8 = if (width < 36) "t/s" else "tok/s";
+    var suffix = if (rate == 0) try fa.print(" · {s}", .{elapsed}) else try fa.print(" · {s} · {d} {s}", .{ elapsed, rate, unit });
+    if (win.gwidth(suffix) + 6 > width) suffix = try fa.print(" · {s}", .{elapsed});
+    const budget = width -| win.gwidth(suffix);
+    if (budget < 2) return clipSliceToCols(win, elapsed, width);
+    const id = try truncateUtf8ToWidth(fa, model, budget);
+    return fa.print("{s}{s}", .{ id, suffix });
+}
 
 /// Borrowed from the selected transcript or the frame arena. No per-delta
 /// layout rebuild, new rows or pointers into the growable line buffer.
@@ -394,10 +493,12 @@ fn liveWorkbenchStep(
     running: bool,
     vr: VisualRow,
 ) !?LiveStep {
+    if (vr.vkind == .turn_progress) return try turnStep(fa, state, md, vr.turn_num);
+    if (md.metricsFor(vr.turn_num)) |m| if (m.hasProgress()) return null;
     if (vr.turn_num != cache.total_turns or (vr.progress_line == null and !vr.is_active)) return null;
     // Usage can close a thought one event before a tool starts. Keep this
     // header live until the next visible operation, prose, or turn completion.
-    if (!vr.is_active and (!running or vr.in_group or vr.level == 2 or md.hasActiveActivity() or
+    if (!vr.is_active and (!running or vr.in_group or md.hasActiveActivity() or
         std.mem.trimStart(u8, md.line_buf.items, " \t\r").len != 0 or
         state.pending_approval != null or state.pending_question != null)) return null;
 
@@ -407,17 +508,7 @@ fn liveWorkbenchStep(
         if (li >= md.lines.items.len) return null;
         const step = &md.lines.items[li];
         switch (step.kind) {
-            .tool_running, .tool_ok => {
-                const target = if (std.mem.eql(u8, step.text, "todo") and std.mem.startsWith(u8, step.tool_target, "{")) "" else step.tool_target;
-                const clean = try theme.sanitizeTerminalText(fa, target);
-                std.mem.replaceScalar(u8, clean, '\n', ' ');
-                std.mem.replaceScalar(u8, clean, '\t', ' ');
-                return .{
-                    .label = if (step.kind == .tool_ok) lang.text("Waiting", "等待回复") else md_mod.toolAction(lang, step.text),
-                    .detail = std.mem.trim(u8, clean, " "),
-                    .kind = if (md_mod.isShellToolName(step.text)) .command else .tool,
-                };
-            },
+            .tool_running, .tool_ok, .tool_err => return try toolStep(fa, lang, step),
             .thinking => committed = step.text,
             else => return null,
         }
@@ -476,19 +567,34 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
     const win = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(row), .width = width, .height = 1 });
     const col: u16 = if (vr.in_group) Layout.timeline_col_offset else 0;
     // Expanded groups keep the live spinner on the parent only.
-    const active = vr.is_active or live != null;
-    const glyph: []const u8 = if (active) (if (vr.in_group) Glyph.dot else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
-    const fg = if (active) tokens.accent else if (vr.level == 2) tokens.err else tokens.fg_secondary;
-    const style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = active };
+    const symbol = if (live) |step| step.symbol else null;
+    const active = vr.is_active or (live != null and symbol == null);
+    const glyph: []const u8 = symbol orelse if (active) (if (vr.in_group) Glyph.dot else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
+    const fg = if (active) tokens.accent else if (vr.level == 2 or (live != null and live.?.failed)) tokens.err else tokens.fg_secondary;
+    var style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = active };
     _ = win.printSegment(.{ .text = glyph, .style = style }, .{ .col_offset = col, .wrap = .none });
     const label = if (live) |step| step.label else vr.text;
     if (label.len == 0) return;
     const text_x = col + Layout.timeline_col_offset;
-    _ = win.printSegment(.{ .text = clipSliceToCols(win, label, width -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
+    var end = width;
+    if (vr.vkind == .turn_progress) {
+        if (live.?.failed) style.fg = tokens.err;
+        const lang = state.language();
+        const hint = if (width < 50) (if (vr.fold_is_folded) "▸" else "▾") else if (vr.fold_is_folded)
+            lang.text("▸ Show steps", "▸ 展开过程")
+        else
+            lang.text("▾ Hide steps", "▾ 收起过程");
+        const hint_x = width -| win.gwidth(hint);
+        if (hint_x > text_x + win.gwidth(label) + 2) {
+            _ = win.printSegment(.{ .text = hint, .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .col_offset = hint_x, .wrap = .none });
+            end = hint_x - 1;
+        }
+    }
+    _ = win.printSegment(.{ .text = clipSliceToCols(win, label, end -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
     const step = live orelse return;
     const detail_x = text_x +| win.gwidth(label) +| 1;
-    if (step.detail.len == 0 or detail_x >= width) return;
-    const room = width - detail_x;
+    if (step.detail.len == 0 or detail_x >= end) return;
+    const room = end - detail_x;
     const shown = if (step.kind == .thought)
         try liveLineTail(fa, win, step.detail, room)
     else
@@ -1212,6 +1318,7 @@ fn renderImagePreview(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
 }
 
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
+    layout.advanceFoldMotion(state);
     const tokens = state.tokens();
     const glow = &state.pacer.glow;
     if (!state.motion() or !state.pacer.smooth or tokens.mode == .no_color or !state.auto_scroll or
@@ -1545,7 +1652,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         const has_pending_thinking = tl_md.in_thinking and (tl_md.line_buf.items.len > 0 or tl_md.active_thinking_seg != null);
         const child_is_running = if (is_root_tl)
-            state.is_running
+            state.is_running or state.pacer.finish != .none
         else if (state.findSubagent(state.child_view.sessionId())) |sub|
             sub.status.isActive()
         else
@@ -1571,6 +1678,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try layout.rebuildVisualRowCacheFor(l0, state, tl_md, tl_cache, is_root_tl, cache_key, body_text_w, card_w);
         }
         try layout.rebuildTailRowsFor(l0, state, tl_md, tl_cache, child_is_running, body_text_w, card_w);
+        if (is_root_tl) layout.projectFoldMotion(state);
 
         const total = layout.cacheTotalRows(tl_cache);
         tl_vp.total_items = total;
@@ -1709,6 +1817,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             idx += 1;
         }) {
             var vr = layout.cacheVisualRowAt(tl_cache, idx);
+            if (state.fold_motion) |motion| {
+                if (vr.fold_key == motion.key) vr.fold_is_folded = !motion.opening;
+            }
             if (idx + 1 < total) {
                 const next_vr = layout.cacheVisualRowAt(tl_cache, idx + 1);
                 if (vr.vkind == .thinking_header and vr.fold_rail == .none and next_vr.vkind == .thinking_line) {
@@ -1721,7 +1832,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 }
             }
             const live = if (state.focus_layout) try liveWorkbenchStep(fa, state, tl_md, tl_cache, child_is_running, vr) else null;
-            if (vr.is_active or live != null) has_visible_shimmer = true;
+            if (vr.is_active or (live != null and live.?.symbol == null)) has_visible_shimmer = true;
             const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
             if (hit_opt) |hp| {
                 hp.fold_key = vr.fold_key;
@@ -1731,6 +1842,15 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 try renderWorkbenchActivity(fa, body, tokens, state, vr, row, marker_x, marked_w, live);
             } else switch (vr.vkind) {
                 .blank => {},
+                .turn_progress => unreachable,
+                .turn_tools, .turn_meta => {
+                    const metrics = tl_md.metricsFor(vr.turn_num) orelse continue;
+                    const msg = if (vr.vkind == .turn_tools)
+                        try state.language().print(fa, "Tool calls {d}", "工具调用 {d} 次", .{metrics.tool_count})
+                    else
+                        try receipt(fa, body, metrics, card_w);
+                    _ = body.printSegment(.{ .text = clipSliceToCols(body, msg, card_w), .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = card_x, .wrap = .none });
+                },
                 .user_padding => {
                     const pad = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
                     pad.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sentMessageStyle(tokens, true) });
@@ -3882,8 +4002,10 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const icon: vaxis.Style = .{ .fg = tokens.link, .bg = tokens.bg_surface, .bold = true };
     const speed_end = x + 5;
     const rate_w = bar.gwidth(rate);
-    try drawField(fa, bar, 0, speed_end - rate_w, speed_end, rate, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true });
-    try drawField(fa, bar, 0, speed_end + 1, x + speed_cols - 1, if (compact) "t/s" else "tok/s", secondary);
+    if (m == null or m.?.outcome == null) {
+        try drawField(fa, bar, 0, speed_end - rate_w, speed_end, rate, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true });
+        try drawField(fa, bar, 0, speed_end + 1, x + speed_cols - 1, if (compact) "t/s" else "tok/s", secondary);
+    }
     if (w < 36) return header_text;
     const ctx = x + speed_cols;
     const hit = ctx + context_cols;
