@@ -34,15 +34,22 @@ Supply `root_session_id` and `root_generation` to guard writes, including retrie
 
 | Method | Contract |
 | --- | --- |
-| `turn/send` | Nonblank `prompt`. Pass a unique `client_op_id` for retry correlation. |
-| `turn/inject` | Nonblank `text` and optional `mode` of `steer` or `follow_up`. |
+| `turn/send` | Nonblank `prompt`. Pass a unique `client_op_id` to match a `turn_started` event or a validation failure that emits only `done`. |
+| `turn/interrupt` | With scope `current_turn` on the root session, an optional `turn_id` limits cancellation to the matching active turn. The root `session_id` may be explicit or omitted. A stale target returns `interrupted: false`. Only send a deferred stop if the matching `turn_started` advertises `targeted_interrupt: true`. Older servers may ignore `turn_id`. |
+| `turn/inject` | Nonblank `text` and optional `mode` of `steer` or `follow_up`. For `steer`, set `if_active` to true to target the open turn. An optional `turn_id` pins that turn. A closed or mismatched turn returns `accepted: false` without enqueueing anything. Only defer a steer across start or acknowledgement events when `turn_started` advertises `targeted_steer: true` and the request includes the matching `turn_id`. |
 | `queue/list`, `queue/edit`, `queue/remove` | Inspect injected user messages. Use the queue item `id` and replacement `text` for edits. An already consumed ID returns `-32602`. A change exceeding the 4 MiB queue budget, including JSON escaping and item overhead, returns `-32011` and leaves the existing items intact. |
 | `session/fork` | Copy a verified idle, nonempty root WAL with no delegation records, incomplete turns or unresolved calls. Returns an independent session ID in the same workspace. |
 | `workspace/tree`, `workspace/read` | Relative `path`, optional for the root listing. Reuse file reference exclusions. Limits are 4,096 entries or 256 KiB of text. Check `truncated`. |
 | `jobs/tail` | Poll by `job_id`. Returns `running`, `total_bytes`, `truncated` and the last 32 KiB of output as text. |
 | `session/close` | Use `if_idle: true` to reject closure while work remains. Disconnecting a browser only detaches that peer. Closing the RPC transport interrupts active work and discards queued commands. |
 
+An optional `tool_index` on `tool_start` and `tool_end` identifies a call within its model step. Match outstanding calls by this index even when a provider repeats a `call_id` and a later call finishes first. Indices can be reused in the next step.
+
 Tool transcript entries can carry `call_id`, `duration_ms` and `display` with structured diffs. Older logs, oversized displays and sensitive previews can omit display data. Use the text result as a fallback.
+
+For a shell command with an explicit working directory, the approval preview can include both the requested `cwd` and the execution plan’s `resolved_cwd`. Use these fields to show where the command will run. The argument summary can be truncated.
+
+Successful root turns can include `turn_summary` on the final `done` event and the corresponding assistant transcript entry. Its `model` identifies the model used for the reply. The `elapsed_ms` field includes tool execution and waiting. The `tok_per_sec` field counts output tokens over combined decode time. Zero means the sample was too short or unreliable. Older sessions can omit the entire summary.
 
 ## Switch sessions
 

@@ -708,7 +708,7 @@ test "home centers the actual composer and restores it across commands, settings
         try std.testing.expectEqual(x + 2, h.vx.screen.cursor.col);
         try std.testing.expectEqual(y + 2, (try locate(&h, "test-model")).row);
         const path = try locate(&h, "worktree/zbit");
-        try std.testing.expectEqual(y + 4, path.row);
+        try std.testing.expectEqual(size[1] - 1, path.row);
         try std.testing.expect(!try h.screenHas("tok/s"));
         const editor = h.state.composer_rect;
         const cmd = try locate(&h, "/ 命令");
@@ -765,6 +765,27 @@ test "home centers the actual composer and restores it across commands, settings
     try std.testing.expectEqual(h.vx.screen.width - 2, h.state.composer_rect.x1);
 }
 
+test "home keeps the project and branch tails visible together on narrow screens" {
+    const branch = "feature/long-prefix/issue-中文-layout";
+    for ([_][2]u16{ .{ 26, 12 }, .{ 40, 20 }, .{ 80, 24 } }) |size| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, size[0], size[1]);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.setWorkspaceAbs("/home/projects/很长很长的工作目录/应用");
+        @memcpy(h.state.workspace_branch_buf[0..branch.len], branch);
+        h.state.workspace_branch_len = branch.len;
+        try h.render();
+        const path = try locate(&h, "应用");
+        const git = try locate(&h, "git ");
+        const suffix = try locate(&h, "layout");
+        try std.testing.expectEqual(path.row, suffix.row);
+        try std.testing.expectEqual(path.row, git.row);
+        try std.testing.expect(git.col >= path.col + 6);
+        try std.testing.expect(h.state.settings_rect.y0 < path.row);
+    }
+}
+
 test "home reads a branch from a worktree and omits detached HEAD" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -779,11 +800,15 @@ test "home reads a branch from a worktree and omits detached HEAD" {
     h.state.setWorkspaceAbs("/workspace/relay");
     h.state.loadWorkspaceBranch(io, tmp.dir);
     try h.render();
-    try std.testing.expect(try h.screenHas("/workspace/relay:feat/ui"));
+    const path = try locate(&h, "/workspace/relay");
+    const branch = try locate(&h, "git feat/ui");
+    try std.testing.expectEqual(path.row, branch.row);
+    try std.testing.expect(path.col + "/workspace/relay".len + 2 <= branch.col);
+    try std.testing.expect(branch.row > h.state.settings_rect.y0);
     try tmp.dir.writeFile(io, .{ .sub_path = "meta/HEAD", .data = "123abc\n" });
     h.state.loadWorkspaceBranch(io, tmp.dir);
     try h.render();
-    try std.testing.expect(!try h.screenHas(":feat/ui"));
+    try std.testing.expect(!try h.screenHas("feat/ui"));
 }
 
 test "focus layout: keep permissions, allow sidebar, preserve exit notice" {
@@ -1306,9 +1331,10 @@ test "command search keeps anchors, completes by mouse and returns from settings
         try std.testing.expect(rect.active and h.state.composer_rect.active);
         const config = try locate(&h, "/config");
         try clickAt(&h, config.col, config.row);
-        try std.testing.expectEqualStrings("/config", h.state.composer.items);
+        try std.testing.expectEqualStrings("/config ", h.state.composer.items);
+        try std.testing.expectEqual("/config ".len, h.state.cursor);
         try h.render();
-        try expectCompletionAnchor(&h, rect);
+        try std.testing.expect(!h.state.popup_rect.active);
         try press(&h, .{ .codepoint = vaxis.Key.enter });
         try std.testing.expect(h.state.panel.open and h.state.panel.tab == .config);
         try press(&h, .{ .codepoint = vaxis.Key.escape });
@@ -1502,8 +1528,106 @@ test "slash results keep one ASCII order across locales, actions, custom command
             try h.render();
             try press(&h, .{ .codepoint = vaxis.Key.tab });
             try std.testing.expectEqualStrings("/abc-theme ", h.state.composer.items);
+            try std.testing.expectEqual("/abc-theme ".len, h.state.cursor);
             h.state.clearComposerDraft(alloc);
         }
+    }
+}
+
+test "Tab preserves the selected palette action alongside custom commands of the same name" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 100, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const payload = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"commands":[{"name":"diff","template":"custom diff"},{"name":"queue","template":"custom queue"},{"name":"stash","template":"custom stash"}]}
+    , .{});
+    defer payload.deinit();
+    try rpc.applyExtListPayload(a, &h.state, payload.value.object);
+    for ([_][]const u8{ "/diff", "/queue", "/stash" }) |name| {
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        const menu = state_mod.CommandMenu.collect(&h.state);
+        try std.testing.expect(menu.len >= 2);
+        try std.testing.expect(menu.items[h.state.slash_popup_vp.selected].action != .custom);
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        const stash: vaxis.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
+        try press(&h, stash);
+        try state_mod.insertSanitizedText(a, &h.state, "x");
+        try press(&h, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
+        try press(&h, stash);
+        try h.render();
+        try std.testing.expect(state_mod.isSlashPopupOpen(&h.state));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expect(!h.state.is_running and h.state.req_turn_send == null);
+        try std.testing.expectEqual(0, h.state.composer.items.len);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try state_mod.insertPastedText(a, &h.state, "x");
+        try press(&h, .{ .codepoint = vaxis.Key.backspace });
+        try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+        try std.testing.expect(h.state.completed_action == null);
+        h.state.clearComposerDraft(a);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try press(&h, .{ .codepoint = 'u', .mods = .{ .ctrl = true } });
+        try std.testing.expect(h.state.completed_action == null);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try state_mod.insertSanitizedText(a, &h.state, " ");
+        try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+        h.state.clearComposerDraft(a);
+        try state_mod.insertSanitizedText(a, &h.state, name);
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.down });
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+        h.state.clearComposerDraft(a);
+    }
+}
+
+test "Tab fills the selected command and Enter activates it, including palette shortcuts" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 100, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/");
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqualStrings("/context ", h.state.composer.items);
+    try std.testing.expect(!h.state.panel.open);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.panel.open and h.state.panel.tab == .context);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/wid");
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqualStrings("/width ", h.state.composer.items);
+    try std.testing.expect(!h.state.panel.open and state_mod.isSlashPopupOpen(&h.state));
+    h.state.is_running = true;
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.composer.items.len == 0 and !h.state.turn_interrupt_requested);
+    h.state.is_running = false;
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/wid");
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.panel.timeline_nested);
+    try std.testing.expectEqual(2, h.state.panel.timeline_vp.selected);
+}
+
+test "an empty transcript while resume is pending uses the session layout" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    for ([_]bool{ true, false }) |focus| {
+        h.state.focus_layout = focus;
+        h.state.req_session_resume = 37;
+        try h.render();
+        try std.testing.expect(!h.state.isWelcomeVisible());
+        try std.testing.expect(try h.screenHas(if (focus) "正在恢复会话" else "Resuming session"));
+        try std.testing.expect(!try h.screenHas("████"));
+        h.state.req_session_resume = null;
+        try std.testing.expect(h.state.isWelcomeVisible());
     }
 }
 
@@ -2118,10 +2242,10 @@ test "workbench uses one action marker with a reduced motion fallback" {
     try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "src/file.zig");
     h.state.shimmer_phase = 0;
     try h.render();
-    const start = try locate(&h, "⠋ 读取文件");
+    const start = try locate(&h, "◐ 读取文件");
     h.state.shimmer_phase += 1;
     try h.render();
-    try std.testing.expectEqual(start, try locate(&h, "⠙ 读取文件"));
+    try std.testing.expectEqual(start, try locate(&h, "◓ 读取文件"));
     h.state.shimmer_enabled = false;
     try h.render();
     try std.testing.expectEqual(start, try locate(&h, "● 读取文件"));
@@ -2324,9 +2448,45 @@ test "workbench uses one moving marker for the active thought" {
         try std.testing.expect(a.row < 28);
         var marks: u16 = 0;
         for (h.vx.screen.buf) |cell| {
-            if (std.mem.eql(u8, cell.char.grapheme, if (phase == 0) "⠋" else "⠙")) marks += 1;
+            if (std.mem.eql(u8, cell.char.grapheme, if (phase == 0) "◐" else "◓")) marks += 1;
         }
         try std.testing.expectEqual(1, marks);
+    }
+}
+
+test "everything keeps one activity indicator during thought, tool and stop" {
+    const a = std.testing.allocator;
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    for ([_]bool{ false, true }) |tool| {
+        var h = try Harness.init(a, std.testing.io, 100, 32);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs.detail = theme.TimelineDetail.fromPreset(.everything);
+        try st.md.appendUserMessage(a, "Question");
+        st.beginMetrics();
+        st.is_running = true;
+        if (tool) {
+            try st.md.appendToolStartWithTarget(a, "c1", "bash", "echo example");
+        } else {
+            try st.md.feedThinking(a, "Inspecting");
+        }
+        for (0..3) |frame| {
+            if (!tool and frame == 1) try st.md.feedThinking(a, "\nnext line");
+            if (frame == 2) try press(&h, .{ .codepoint = vaxis.Key.escape });
+            st.shimmer_phase = @intCast(frame);
+            try h.render();
+            var marks: usize = 0;
+            for (h.vx.screen.buf) |cell| {
+                if (std.mem.eql(u8, cell.char.grapheme, st.activityMark())) marks += 1;
+            }
+            try std.testing.expectEqual(1, marks);
+            try std.testing.expect(try h.screenHas(if (tool) "echo example" else "Inspecting"));
+            try std.testing.expectEqual(frame == 2, try h.screenHas("正在停止"));
+            try std.testing.expectEqual(!tool and frame != 2, try h.screenHas("思考中"));
+        }
     }
 }
 
@@ -2505,7 +2665,8 @@ test "header actions and command completion follow the visible controls in both 
         try mouseAt(&h, row.col, row.row, .motion);
         try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
         try clickAt(&h, row.col, row.row);
-        try std.testing.expectEqualStrings("/theme", h.state.composer.items);
+        try std.testing.expectEqualStrings("/theme ", h.state.composer.items);
+        try std.testing.expect(state_mod.isSlashArgPopupOpen(&h.state));
         try std.testing.expect(!h.state.panel.open);
     }
 }
@@ -3786,7 +3947,186 @@ test "UX metrics: composer and status rows never move while streaming, scrollbac
     }
 }
 
-// `PendingApproval.args_buf` holds 256 bytes, so 120-col layouts never reach the four-row cap here.
+test "command approval separates scope and command once, including after fullscreen and language changes" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 88, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    uxSetLang(&h, false);
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":7,"tool_name":"bash","is_escalation":true,
+        \\ "args_summary":"[cwd: . -> /work] folder] [extra_write_roots: /tmp/data, /tmp/bin, /tmp/cache] printf demo",
+        \\ "reason":"bash requested extra_write_roots: [/tmp/data, /tmp/bin, /tmp/cache]",
+        \\ "preview":{"kind":"command","cwd":".","extra_write_roots":["/tmp/data","/tmp/bin","/tmp/cache"],
+        \\ "text":"[cwd: .]\n[extra_write_roots: /tmp/data, /tmp/bin, /tmp/cache]\nprintf demo"}}
+    );
+    for (0..3) |step| {
+        try h.render();
+        for ([_][]const u8{ "工作目录", ". → /work] folder", "额外写入", "路径 2", "路径 3", "执行命令", "/tmp/data", "/tmp/bin", "/tmp/cache", "printf demo" }) |needle| {
+            var count: usize = 0;
+            for (0..h.vx.screen.height) |r| {
+                const row = try uxRow(&h, @intCast(r));
+                defer gpa.free(row);
+                count += std.mem.count(u8, row, needle);
+            }
+            try std.testing.expectEqual(@as(usize, 1), count);
+        }
+        for ([_][]const u8{ "extra_write_roots", "bash requested", "[cwd:", "$ command", "t 布局", "←→ 平移", "[a]" }) |raw| {
+            try std.testing.expect(!try h.screenHas(raw));
+        }
+        if (step == 1) {
+            try std.testing.expect(try h.screenHas("f/Esc 返回"));
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expectEqual(state_mod.ModalSubmitState.pending, h.state.pending_approval.?.submit_state);
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+        } else {
+            try std.testing.expect(try h.screenHas("仅允许一次"));
+            try std.testing.expect(try h.screenHas("拒绝并说明原因"));
+            try press(&h, .{ .codepoint = 't' });
+            try std.testing.expect(!h.state.approval_preview.split_toggled);
+            if (step == 0) try press(&h, .{ .codepoint = 'f' });
+        }
+    }
+    uxSetLang(&h, true);
+    try h.render();
+    try std.testing.expect(try h.screenHas("Write to"));
+    try std.testing.expect(try h.screenHas("Command"));
+    try std.testing.expect(!try h.screenHas("额外写入"));
+}
+
+test "short approval cards retain scope, command and denial with an explicit full-screen path" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 30, 16);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    uxSetLang(&h, false);
+    try h.state.md.appendUserMessage(gpa, "test");
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":8,"tool_name":"bash","is_escalation":true,
+        \\ "preview":{"kind":"command","extra_write_roots":["/data","/bin","/cache","/more","/last"],
+        \\ "text":"printf a-very-long-argument"}}
+    );
+    try h.render();
+    for ([_][]const u8{ "额外写入", "执行命令", "printf…", "还有", "f 全屏", "[n] 拒绝" }) |s|
+        try std.testing.expect(try h.screenHas(s));
+    try press(&h, .{ .codepoint = 'f' });
+    try h.render();
+    try std.testing.expect(try h.screenHas("/last"));
+    try std.testing.expectEqual((try locate(&h, "/last")).row, (try locate(&h, "路径 5")).row);
+    try std.testing.expect(try h.screenHas("f/Esc 返回"));
+}
+
+test "command preview uses the planned directory even with delimiters and a cut summary" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.md.appendUserMessage(a, "test");
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":9,"tool_name":"bash",
+        \\ "args_summary":"[cwd: . -> /work/demo] folder] printf lon",
+        \\ "preview":{"kind":"command","cwd":".","resolved_cwd":"/work/demo] folder","text":"printf long-command"}}
+    );
+    for (0..2) |i| {
+        if (i == 1) try press(&h, .{ .codepoint = 'f' });
+        try h.render();
+        try std.testing.expect(try h.screenHas(". → /work/demo] folder"));
+        try std.testing.expect(try h.screenHas("printf long-command"));
+    }
+}
+
+test "one or two preview rows still show the shell command" {
+    const a = std.testing.allocator;
+    for ([_]u16{ 12, 13 }) |height| {
+        var h = try Harness.init(a, std.testing.io, 80, height);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        uxSetLang(&h, false);
+        try h.state.md.appendUserMessage(a, "test");
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":9,"tool_name":"bash",
+            \\ "preview":{"kind":"command","cwd":"/test","extra_write_roots":["/more"],
+            \\ "text":"\n  \n\tprintf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("printf"));
+        try std.testing.expect(try h.screenHas("额外写入"));
+        h.state.clearAllInteractions(a);
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":10,"tool_name":"bash","is_escalation":true,
+            \\ "reason":"bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)",
+            \\ "preview":{"kind":"command","sandbox_unrestricted":true,
+            \\ "text":"printf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("printf"));
+        try std.testing.expect(try h.screenHas("在系统沙箱外执行"));
+        h.state.clearAllInteractions(a);
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":11,"tool_name":"bash","is_escalation":true,
+            \\ "reason":"OS sandbox unavailable; approve unsandboxed one-shot fallback",
+            \\ "preview":{"kind":"command","text":"printf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("printf"));
+        try std.testing.expect(try h.screenHas("沙箱外执行"));
+        try std.testing.expect(try h.screenHas("系统沙箱不可用"));
+    }
+}
+
+test "short shell approvals put extra write roots ahead of the working directory" {
+    const a = std.testing.allocator;
+    for ([_]u16{ 14, 15, 16, 17, 18 }) |height| {
+        var h = try Harness.init(a, std.testing.io, 80, height);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        uxSetLang(&h, false);
+        try h.state.md.appendUserMessage(a, "test");
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":12,"tool_name":"bash","is_escalation":true,
+            \\ "reason":"bash requested extra_write_roots: [/one, /two]",
+            \\ "preview":{"kind":"command","cwd":"/test","extra_write_roots":["/one","/two"],"text":"printf demo"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("额外写入"));
+        try std.testing.expect(try h.screenHas("/one"));
+        try std.testing.expect(try h.screenHas("printf demo"));
+    }
+}
+
+test "approval messages show risks, custom reasons and fallback details without internal labels" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 84, 26);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    uxSetLang(&h, false);
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":1,"tool_name":"bash","is_escalation":true,
+        \\ "reason":"bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)",
+        \\ "preview":{"kind":"command","sandbox_unrestricted":true,"text":"[sandbox_unrestricted: true]\nprintf demo","truncated":true}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("在系统沙箱外执行"));
+    try std.testing.expect(try h.screenHas("命令预览已截断"));
+    try std.testing.expect(!try h.screenHas("sandbox_unrestricted"));
+    const Case = struct { tool: []const u8, summary: []const u8, reason: []const u8, shown: []const u8, hidden: []const u8 };
+    for ([_]Case{
+        .{ .tool = "bash", .summary = "[extra_write_roots: /logs] printf demo", .reason = "bash requested extra_write_roots: [/logs]", .shown = "/logs", .hidden = "extra_write_roots" },
+        .{ .tool = "bash", .summary = "printf demo", .reason = "OS sandbox unavailable; approve unsandboxed one-shot fallback", .shown = "系统沙箱不可用", .hidden = "fallback" },
+        .{ .tool = "bash", .summary = "printf demo", .reason = "Custom hook policy", .shown = "Custom hook policy", .hidden = "系统沙箱不可用" },
+        .{ .tool = "step_checkpoint", .summary = "{}", .reason = "reached step checkpoint; allow (+50 steps) or deny to stop", .shown = "增加 50 步", .hidden = "{}" },
+        .{ .tool = "mcp_search", .summary = "{\"query\":\"logs\",\"refresh\":true,\"server\":\"demo\"}", .reason = "discover and refresh MCP server tools", .shown = "demo · 搜索“logs”", .hidden = "refresh" },
+        .{ .tool = "job", .summary = "{\"action\":\"kill\",\"job_id\":\"one\"}", .reason = "terminate background job", .shown = "任务 one", .hidden = "job_id" },
+        .{ .tool = "job", .summary = "{\"action\":\"kill\",\"job_id\":\"one\",\"other\":true}", .reason = "terminate background job", .shown = "\"other\":true", .hidden = "任务 one" },
+    }) |case| {
+        h.state.clearAllInteractions(gpa);
+        try h.state.enqueueApproval(gpa, state_mod.PendingApproval.init(2, case.tool, case.summary, true, case.reason), null);
+        try h.render();
+        try std.testing.expect(try h.screenHas(case.shown));
+        try std.testing.expect(!try h.screenHas(case.hidden));
+    }
+}
+
 test "approval target wraps within the rows the terminal leaves and marks a cut with an ellipsis" {
     const gpa = std.testing.allocator;
     for ([_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 } }) |sz| {
@@ -4229,10 +4569,12 @@ test "workbench keeps one anchored status through first token, thinking, text an
         h.state.focus_layout = true;
         h.state.is_running = true;
         h.state.shimmer_enabled = true;
+        h.state.timeline_prefs = TuiAppState.focus_defaults;
         try h.state.md.appendUserMessage(gpa, "问题");
+        h.state.beginMetrics();
         try h.render();
         const prompt = try locate(&h, "问题");
-        const mark = try locate(&h, "⠋");
+        const mark = try locate(&h, "◐ 处理中");
         try std.testing.expectEqual(prompt.row + 3, mark.row);
         try std.testing.expectEqual(prompt.col, mark.col + 2);
         try std.testing.expect(!try h.screenHas("等待响应"));
@@ -4241,35 +4583,39 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try h.state.md.feedThinking(gpa, "first");
         h.state.shimmer_phase = 1;
         try h.render();
-        try std.testing.expectEqual(mark, try locate(&h, "⠙ 思考中"));
+        try std.testing.expectEqual(mark, try locate(&h, "◓ 思考中 first"));
         try h.state.md.feedThinking(gpa, " line\nmore");
         h.state.shimmer_phase = 2;
         try h.render();
-        try std.testing.expectEqual(mark, try locate(&h, "⠹ 思考中"));
+        try std.testing.expectEqual(mark, try locate(&h, "◑ 思考中 more"));
         try std.testing.expect(!try h.screenHas("first"));
         h.state.decode_start_ms = 1;
-        try h.state.md.feedText(gpa, "正文");
+        try h.state.md.feedReply(gpa, "正文");
         try h.render();
-        try std.testing.expectEqual(mark, try locate(&h, "✓ 思考完成"));
+        try std.testing.expectEqual(mark, try locate(&h, "◑ 正在回复"));
         try std.testing.expect(!try h.screenHas("◇"));
         try std.testing.expect(!try h.screenHas("生成回复"));
         const answer = try locate(&h, "正文");
         try std.testing.expectEqual(mark.row + 2, answer.row);
         try std.testing.expectEqual(prompt.col, answer.col);
-        try h.state.md.feedText(gpa, "开始\n");
+        try h.state.md.feedReply(gpa, "开始\n");
         h.state.shimmer_phase = 3;
         try h.render();
         try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
         h.state.is_running = false;
+        try h.state.md.finalizeIncompleteTurn(gpa, .completed);
         try h.render();
         try std.testing.expectEqual(prompt, try locate(&h, "问题"));
-        try std.testing.expectEqual(mark, try locate(&h, "✓ 思考完成"));
+        try std.testing.expectEqual(mark, try locate(&h, "✓ 回复完成"));
         try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
         try clickAt(&h, mark.col, mark.row);
         try h.render();
-        try std.testing.expectEqual(mark, try locate(&h, "✓ 思考完成"));
-        try std.testing.expectEqual(mark.row + 1, (try locate(&h, "first line")).row);
+        try std.testing.expectEqual(mark, try locate(&h, "✓ 回复完成"));
+        try std.testing.expectEqual(mark.row + 1, (try locate(&h, "工具调用 0 次")).row);
+        try std.testing.expect((try locate(&h, "思考完成")).row > mark.row);
+        try std.testing.expect((try locate(&h, "first line")).row > mark.row);
         try expectTurnGap(&h, "more", "正文开始", 1);
+        try std.testing.expect((try locate(&h, "正文开始")).row > answer.row);
         try clickAt(&h, mark.col, mark.row);
         try h.render();
         try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
@@ -4454,6 +4800,1887 @@ test "workbench turns stay visible and prompt padding matches the text even when
     }
 }
 
+test "one live turn owns parallel tools, retry, waiting, reply receipt and late events" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 96, 34);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    st.no_color = true;
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_started","prompt":"任务","turn_id":19}}
+    );
+    try h.render();
+    const anchor = try locate(&h, "◐ 处理中");
+    try st.md.appendToolStartWithTarget(a, "one", "read", "file.txt");
+    const start =
+        \\{"type":"tool_start","seq":2,"name":"bash","call_id":"two","args_summary":"zig test"}
+    ;
+    try uxEvent(&h, start);
+    try uxEvent(&h, start);
+    try h.render();
+    try std.testing.expectEqual(anchor, try locate(&h, "◐ 执行命令 zig test"));
+    try st.md.appendToolEndWithTarget(a, "two", "bash", "", true, "error");
+    try h.render();
+    try std.testing.expectEqual(anchor, try locate(&h, "◐ 读取文件 file.txt"));
+    try st.md.appendToolEndWithTarget(a, "one", "read", "", false, "ok");
+    try st.md.feedThinking(a, "discard me");
+    st.md.discardCurrentAttempt(a);
+    try h.render();
+    try std.testing.expectEqual(anchor, try locate(&h, "◐ 已读取 file.txt"));
+    const m = st.md.currentMetrics().?;
+    try std.testing.expectEqual(2, m.tool_count);
+    st.pending_approval = state_mod.PendingApproval.init(1, "bash", "echo ok", false, "");
+    try std.testing.expectEqual(TuiAppState.TurnPhase.waiting, st.turnPhase(m));
+    try std.testing.expectEqualStrings("?", st.activityMark());
+    st.pending_approval = null;
+    for ([_][]const u8{ "◐", "◓", "◑", "◒" }, 0..) |mark, i| {
+        st.shimmer_phase = @intCast(i);
+        try std.testing.expectEqualStrings(mark, st.activityMark());
+    }
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","ok":false,"turn_id":18}}
+    );
+    try std.testing.expect(st.is_running);
+    try st.md.feedReply(a, "已检查");
+    try h.render();
+    try std.testing.expectEqual(anchor, try locate(&h, "◒ 正在回复"));
+    try std.testing.expect(!try h.screenHas("回复完成"));
+    st.pacer.finish = .boundary;
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","ok":true,"turn_id":19,"turn_summary":{"model":"Qwen-test","elapsed_ms":13200,"tok_per_sec":186}}}
+    );
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","ok":false,"turn_id":19,"err_msg":"late error"}}
+    );
+    try h.render();
+    try std.testing.expectEqual(anchor, try locate(&h, "✓ 回复完成"));
+    try std.testing.expect(!try h.screenHas("late error"));
+    const body = try locate(&h, "已检查");
+    const receipt = try locate(&h, "Qwen-test · 13.2s · 186 tok/s");
+    try std.testing.expectEqual(body.row + 2, receipt.row);
+    try std.testing.expectEqual(body.col, receipt.col);
+    try std.testing.expect(!try h.screenHas("共 "));
+}
+
+test "a steer leaves a single live marker on the most recent prompt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 34);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.md.appendUserMessage(a, "初始要求");
+    h.state.beginMetrics();
+    h.state.is_running = true;
+    h.state.md.currentMetrics().?.server_turn = 7;
+    try h.state.md.appendUserMessage(a, "补充要求");
+    h.state.beginMetrics();
+    try h.render();
+    try std.testing.expectEqual(7, h.state.md.currentMetrics().?.server_turn.?);
+    try std.testing.expect(try h.screenHas("已在下方继续"));
+    try std.testing.expect((try locate(&h, "◐ 处理中")).row > (try locate(&h, "补充要求")).row);
+}
+
+test "late starts and local status cannot claim the current reply" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.setRootSessionId("active");
+    st.branch_generation = 2;
+    try st.md.appendUserMessage(a, "current");
+    st.beginMetrics();
+    st.is_running = true;
+    st.active_turn_epoch = st.session_epoch;
+    try uxEvent(&h,
+        \\{"type":"turn_started","session_id":"old","branch_generation":4,"turn_id":9,"prompt":"previous"}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","session_id":"active","branch_generation":1,"turn_id":8,"prompt":"old branch"}
+    );
+    try std.testing.expect(st.md.currentMetrics().?.server_turn == null and st.branch_generation == 2);
+    try uxEvent(&h,
+        \\{"type":"turn_started","session_id":"active","branch_generation":2,"turn_id":3,"prompt":"current"}
+    );
+    try std.testing.expect(st.md.currentMetrics().?.server_turn == 3);
+    try uxEvent(&h,
+        \\{"type":"text_delta","session_id":"active","branch_generation":1,"text":"stale output"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","session_id":"active","branch_generation":1,"turn_id":3,"ok":true}
+    );
+    try std.testing.expect(st.is_running and st.branch_generation == 2);
+    try std.testing.expect(!st.pacer.hasPending() and st.md.line_buf.items.len == 0);
+    const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
+    defer status.deinit();
+    try rpc.handleMcpStatusResponse(a, st, status.value.object);
+    try std.testing.expect(st.md.currentMetrics().?.action == .processing);
+    try st.md.feedThinking(a, "still working");
+    try rpc.handleMcpStatusResponse(a, st, status.value.object);
+    try h.render();
+    try std.testing.expect(try h.screenHas("思考中 still working"));
+    try std.testing.expect(!try h.screenHas("正在回复"));
+    try uxEvent(&h,
+        \\{"type":"text_delta","session_id":"active","turn_id":3,"text":"reply"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","session_id":"active","turn_id":3,"ok":true}
+    );
+    try std.testing.expect(!st.is_running and st.md.currentMetrics().?.outcome == .completed);
+    try std.testing.expect(st.md.currentMetrics().?.action == .replying);
+}
+
+test "replayed turn cannot take over the next optimistic prompt or end it early" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    const old =
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    ;
+    const done =
+        \\{"type":"done","turn_id":7,"ok":true}
+    ;
+    try uxEvent(&h, old);
+    try uxEvent(&h, done);
+    try uxEvent(&h, old);
+    try std.testing.expect(!st.is_running);
+    try st.md.appendUserMessage(a, "second");
+    st.beginMetrics();
+    st.is_running = true;
+    st.active_turn_epoch = st.session_epoch;
+    try uxEvent(&h, old);
+    try uxEvent(&h, done);
+    try std.testing.expect(st.is_running and st.md.currentMetrics().?.server_turn == null);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"second","turn_id":8}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":8,"ok":true}
+    );
+    try std.testing.expect(!st.is_running and st.md.currentMetrics().?.server_turn == 8);
+}
+
+test "a local notice follows the paced reply even before the last frame paints" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.stream_pacing_enabled = true;
+    st.pacer.smooth = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try uxEvent(&h,
+        \\{"type":"text_delta","turn_id":7,"text":"tail fragment"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":true,"turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try std.testing.expect(st.pacer.finish == .completed and st.pacer.hasPending());
+    const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
+    defer status.deinit();
+    try rpc.handleMcpStatusResponse(a, st, status.value.object);
+    try std.testing.expect(!st.pacer.hasPending() and st.md.currentMetrics().?.outcome == .completed);
+    try h.render();
+    const row = (try locate(&h, "saved · 1.4s · 31 tok/s")).row;
+    try std.testing.expectEqual((try locate(&h, "tail fragment")).row + 2, row);
+    try std.testing.expect(row < (try locate(&h, "[mcp] disabled")).row);
+}
+
+test "hidden tool categories keep active actions and errors but hide successful arguments" {
+    const a = std.testing.allocator;
+    for ([_]theme.TimelinePreset{ .text_only, .quiet }) |preset| {
+        var h = try Harness.init(a, std.testing.io, 80, 28);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs.detail = theme.TimelineDetail.fromPreset(preset);
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try st.md.appendToolStartWithTarget(a, "id", "bash", "echo hidden");
+        try h.render();
+        var shown: usize = 0;
+        for (0..h.vx.screen.height) |i| {
+            const line = try uxRow(&h, @intCast(i));
+            defer a.free(line);
+            shown += std.mem.count(u8, line, "echo hidden");
+        }
+        try std.testing.expectEqual(1, shown);
+        try st.md.appendToolEndWithTarget(a, "id", "bash", "echo hidden", false, "ok");
+        try h.render();
+        try std.testing.expect(!try h.screenHas("echo hidden"));
+        try st.md.appendToolStartWithTarget(a, "id2", "bash", "echo failed");
+        try st.md.appendToolEndWithTarget(a, "id2", "bash", "echo failed", true, "bad");
+        try h.render();
+        try std.testing.expect(try h.screenHas("echo failed"));
+    }
+}
+
+test "an interrupt request racing a successful server reply preserves its text and receipt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try h.render();
+    try std.testing.expect(try h.screenHas("正在停止"));
+    try uxEvent(&h,
+        \\{"type":"text_delta","turn_id":7,"text":"final reply"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":true,"turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("✓ 回复完成"));
+    try std.testing.expect(try h.screenHas("final reply"));
+    try std.testing.expect(try h.screenHas("saved · 1.4s · 31 tok/s"));
+    try std.testing.expect(!try h.screenHas("已停止"));
+    const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
+    defer status.deinit();
+    try rpc.handleMcpStatusResponse(a, &h.state, status.value.object);
+    try h.render();
+    const receipt_row = (try locate(&h, "saved · 1.4s · 31 tok/s")).row;
+    try std.testing.expectEqual((try locate(&h, "final reply")).row + 2, receipt_row);
+    try std.testing.expect(receipt_row < (try locate(&h, "[mcp] disabled")).row);
+    try h.state.md.appendUserMessage(a, "another prompt");
+    try h.render();
+    try std.testing.expect((try locate(&h, "saved · 1.4s · 31 tok/s")).row < (try locate(&h, "[mcp] disabled")).row);
+}
+
+test "parallel calls sharing an ID bind results to the right target" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const md = &h.state.md;
+    try md.appendUserMessage(a, "read both");
+    const first = md.lines.items.len;
+    try md.appendToolStartWithTarget(a, "one", "read", "a");
+    try md.appendToolStartWithTarget(a, "one", "read", "b");
+    try std.testing.expectEqual(2, md.active_tool_count);
+    try md.appendToolEndWithTarget(a, "one", "read", "b", true, "missing");
+    try std.testing.expect(md.lines.items[first].kind == .tool_running and md.lines.items[first + 1].kind == .tool_err);
+    try md.appendToolEndWithTarget(a, "one", "read", "a", false, "found");
+    try std.testing.expect(md.lines.items[first].kind == .tool_ok and md.lines.items[first + 2].kind == .tool_err);
+    try std.testing.expectEqual(2, md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(0, md.active_tool_count);
+}
+
+test "an early rejection belongs to the indexed call even with identical IDs and targets" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    const md = &h.state.md;
+    const first = md.lines.items.len;
+    try uxEvent(&h,
+        \\{"type":"tool_start","tool_index":0,"name":"bash","call_id":"same","args_summary":"pwd"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","tool_index":1,"name":"bash","call_id":"same","args_summary":"pwd"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_end","tool_index":1,"name":"bash","call_id":"same","args_summary":"pwd","is_error":true,"content":"invalid directory"}
+    );
+    try std.testing.expect(md.lines.items[first].kind == .tool_running and md.lines.items[first + 1].kind == .tool_err);
+    try uxEvent(&h,
+        \\{"type":"tool_end","tool_index":0,"name":"bash","call_id":"same","args_summary":"pwd","content":"/work"}
+    );
+    try std.testing.expect(md.lines.items[first].kind == .tool_ok and md.lines.items[first + 2].kind == .tool_err);
+    try std.testing.expectEqual(0, md.active_tool_count);
+}
+
+test "identical unsequenced results complete both parallel calls once during a stop" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    for (0..2) |_| try uxEvent(&h,
+        \\{"type":"tool_start","name":"read","call_id":"w","args_summary":"same"}
+    );
+    h.state.turn_interrupt_requested = true;
+    for (0..3) |_| try uxEvent(&h,
+        \\{"type":"tool_end","name":"read","call_id":"w","args_summary":"same","content":"same"}
+    );
+    try std.testing.expectEqual(0, h.state.md.active_tool_count);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
+    );
+    var completed: usize = 0;
+    for (h.state.md.lines.items) |line| {
+        try std.testing.expect(line.kind != .tool_err);
+        if (line.kind == .tool_ok) completed += 1;
+    }
+    try std.testing.expectEqual(2, completed);
+}
+
+test "a local interruption still consumes its server acknowledgement and releases the composer" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_started","prompt":"停止测试","turn_id":7}}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","turn_id":7,"name":"write","call_id":"w1","args_summary":"out"}
+    );
+    h.state.turn_interrupt_requested = true;
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
+    const before = h.state.path_generation;
+    try uxEvent(&h,
+        \\{"type":"tool_end","turn_id":6,"name":"write","call_id":"w1","display":{"kind":"diff","path":"other"}}
+    );
+    try std.testing.expectEqual(before, h.state.path_generation);
+    try uxEvent(&h,
+        \\{"type":"tool_end","turn_id":7,"name":"write","call_id":"w1","display":{"kind":"diff","path":"out"}}
+    );
+    try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 1);
+    const tool = h.state.md.lines.items[h.state.md.lines.items.len - 1];
+    try std.testing.expect(tool.kind == .tool_ok and !tool.cancelled);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == null);
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}}
+    );
+    try h.render();
+    try std.testing.expect(!h.state.is_running and !h.state.turn_interrupt_requested);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted);
+    try std.testing.expect(try h.screenHas("■ 已停止"));
+    try std.testing.expect(!try h.screenHas("回复完成"));
+}
+
+fn steerAck(h: *Harness, accepted: bool) !void {
+    try steerAckId(h, h.state.req_turn_inject.?, accepted);
+}
+
+fn steerAckId(h: *Harness, id: u64, accepted: bool) !void {
+    const raw = try h.alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"mode\":\"steer\",\"accepted\":{}}}}}", .{ id, accepted });
+    defer h.alloc.free(raw);
+    try event(h, raw);
+}
+
+test "a later turn can fail before start without reopening the completed response" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 34);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.md.feedReply(a, "完成");
+    const follow_up = "请读 @missing.txt 然后总结";
+    try st.queue.enqueueWithEpoch(a, "do not send this", .follow_up, st.session_epoch);
+    try rpc.sendSteerRpc(a, &h.client, st, follow_up);
+    try rpc.sendSteerRpc(a, &h.client, st, "second steer");
+    try uxEvent(&h,
+        \\{"type":"text_delta","text":"-tail"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try std.testing.expect(!st.is_running and st.req_turn_inject != null);
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .completed or st.pacer.finish == .completed);
+    try std.testing.expectEqual(1, st.md.turn_count);
+    try steerAck(&h, false);
+    try h.render();
+    try std.testing.expect(try h.screenHas("-tail"));
+    try std.testing.expectEqualStrings(follow_up, st.pending_turn_prompt.?);
+    try std.testing.expectEqual(2, st.queue.items.items.len);
+    try std.testing.expectEqualStrings("second steer", st.queue.items.items[0].text);
+    const failed =
+        \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference"}
+    ;
+    try uxEvent(&h, failed);
+    const count = st.md.lines.items.len;
+    try uxEvent(&h, failed);
+    try h.render();
+    try std.testing.expect(try h.screenHas("无法读取引用文件"));
+    try std.testing.expect(st.md.metricsFor(1).?.outcome == .completed);
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .failed and !st.is_running);
+    try std.testing.expect(!st.md.currentMetrics().?.continues_previous);
+    try std.testing.expect(st.md.currentMetrics().?.receipt_rate == null);
+    try std.testing.expectEqual(7, st.md.turnIdAt(0));
+    try std.testing.expectEqual(8, st.md.turnIdAt(1));
+    const receipt = try locate(&h, "sealed · 1.4s · 31 tok/s");
+    const follow = try locate(&h, "请读");
+    try std.testing.expect((try locate(&h, "✓ 回复完成")).row < receipt.row);
+    try std.testing.expect(receipt.row < follow.row and follow.row < (try locate(&h, "本轮出错")).row);
+    try std.testing.expectEqual(count, st.md.lines.items.len);
+    try std.testing.expectEqual(8, st.md.last_done_turn);
+    try std.testing.expect(st.queue_auto_paused and !st.queue_waiting and !st.queue.focused);
+    try std.testing.expectEqual(0, st.queue.items.items.len);
+    try std.testing.expectEqualStrings("second steer\n\ndo not send this", st.composer.items);
+    st.clearComposerDraft(a);
+    try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings(follow_up, st.composer.items);
+}
+
+test "a late steer starting its own turn reuses the pending prompt and leaves the earlier receipt in place" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 90, 40);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.md.appendToolStartWithTarget(a, "a", "read", "one.txt");
+    try st.md.appendToolEndWithTarget(a, "a", "read", "one.txt", false, "done");
+    try rpc.sendSteerRpc(a, &h.client, st, "check later");
+    try steerAck(&h, false);
+    try st.md.feedReply(a, "answer one");
+    const history = st.historyLen();
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"earlier","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"check later","turn_id":8}
+    );
+    try uxEvent(&h,
+        \\{"type":"attempt_discarded","turn_id":8}
+    );
+    try h.render();
+    try std.testing.expectEqual(2, st.md.turn_count);
+    try std.testing.expectEqual(history + 1, st.historyLen());
+    try std.testing.expectEqual(0, st.md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(1, st.md.metricsFor(1).?.tool_count);
+    try std.testing.expectEqual(8, st.md.currentMetrics().?.server_turn.?);
+    try std.testing.expect(!st.md.currentMetrics().?.continues_previous and st.is_running);
+    try std.testing.expect(!try h.screenHas("<user_steer"));
+    try std.testing.expect((try locate(&h, "earlier · 1.4s")).row < (try locate(&h, "check later")).row);
+    try st.md.feedReply(a, "answer two");
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":8,"turn_summary":{"model":"later-model","elapsed_ms":1800,"tok_per_sec":53}}
+    );
+    try h.render();
+    try std.testing.expect((try locate(&h, "answer two")).row < (try locate(&h, "later-model · 1.8s")).row);
+}
+
+test "a late steer respects a focused queue and resumes in front of ordinary follow-ups" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 90, 40);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7,"targeted_steer":true}
+    );
+    try st.queue.enqueueWithEpoch(a, "selected", .follow_up, st.session_epoch);
+    st.queue.focused = true;
+    try rpc.sendSteerRpc(a, &h.client, st, "first steer");
+    try rpc.sendSteerRpc(a, &h.client, st, "second steer");
+    try steerAck(&h, true);
+    try std.testing.expectEqual(2, st.md.turn_count);
+    try std.testing.expect(st.md.currentMetrics().?.continues_previous);
+    try steerAck(&h, false);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    try std.testing.expect(st.queue_waiting and st.req_turn_send == null);
+    try std.testing.expectEqualStrings("selected", st.queue.items.items[st.queue.viewport.selected].text);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("second steer", st.pending_turn_prompt.?);
+    try std.testing.expect(!st.md.currentMetrics().?.continues_previous);
+}
+
+test "a declined steer cannot run after an interrupt even if the old reply succeeds" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |ack_first| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const requests = try tmp.dir.createFile(std.testing.io, "declined.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "never auto-submit");
+        const id = st.req_turn_inject.?;
+        if (ack_first) try steerAck(&h, false);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+        );
+        if (!ack_first) try steerAckId(&h, id, false);
+        try std.testing.expectEqualStrings("never auto-submit", st.composer.items);
+        try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+        try std.testing.expect(st.queue.items.items.len == 0 and st.pending_steers.items.items.len == 0);
+        st.clearComposerDraft(a);
+        try rpc.sendPromptRpc(a, &h.client, "unrelated", st);
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":8}
+        );
+        try std.testing.expect(!st.is_running);
+        try std.testing.expectEqual(2, st.md.turn_count);
+    }
+}
+
+fn busyResponse(h: *Harness, id: u64) !void {
+    const raw = try h.alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32011,\"message\":\"busy\"}}}}", .{id});
+    defer h.alloc.free(raw);
+    try event(h, raw);
+}
+
+test "steer recovery: busy session switch cannot carry a declined instruction into another turn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "busy.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |interrupt| {
+        // Exercise every ordering of the three independent responses.
+        for ([_][]const u8{ "adb", "abd", "dab", "dba", "bad", "bda" }) |order| {
+            var h = try Harness.init(a, std.testing.io, 84, 36);
+            defer h.deinit();
+            h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+            const st = &h.state;
+            st.focus_layout = true;
+            try uxEvent(&h,
+                \\{"type":"turn_started","prompt":"first","turn_id":7}
+            );
+            try rpc.sendSteerRpc(a, &h.client, st, "old instruction");
+            const id = st.req_turn_inject.?;
+            if (interrupt) try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try st.composer.appendSlice(a, "/new");
+            st.cursor = st.composer.items.len;
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expect(st.switching_session);
+            for (order) |step| switch (step) {
+                'a' => try steerAckId(&h, id, false),
+                'd' => try uxEvent(&h,
+                    \\{"type":"done","ok":true,"turn_id":7}
+                ),
+                'b' => try busyResponse(&h, st.req_session_new.?),
+                else => unreachable,
+            };
+            try std.testing.expectEqualStrings("old instruction", st.composer.items);
+            try std.testing.expect(!st.is_running and st.req_turn_send == null);
+            try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+            st.clearComposerDraft(a);
+            try rpc.sendPromptRpc(a, &h.client, "unrelated", st);
+            try uxEvent(&h,
+                \\{"type":"done","ok":true,"turn_id":8}
+            );
+            try std.testing.expect(!st.is_running and st.md.turn_count == 2);
+        }
+    }
+}
+
+test "steer recovery: RPC failure while editing another item restores the parked draft" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "edit.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.composer.appendSlice(a, "draft");
+    st.cursor = st.composer.items.len;
+    try st.queue.enqueueWithEpoch(a, "A", .follow_up, st.session_epoch);
+    try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try press(&h, .{ .codepoint = 's' });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(st.editing_queue and st.req_turn_inject != null);
+    try busyResponse(&h, st.req_turn_inject.?);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    try std.testing.expectEqualStrings("B", st.composer.items);
+    try std.testing.expectEqual(1, st.queue.items.items.len);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("draft\n\nA", st.composer.items);
+    try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+    try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":8}
+    );
+    try std.testing.expect(!st.is_running and st.md.turn_count == 2);
+}
+
+test "steer recovery: injection error leaves later ordinary input sendable" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "ordinary.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |ack_first| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "failed");
+        if (ack_first) {
+            try busyResponse(&h, st.req_turn_inject.?);
+            try std.testing.expectEqualStrings("failed", st.composer.items);
+            st.clearComposerDraft(a);
+        }
+        try st.queue.enqueueWithEpoch(a, "ordinary", .follow_up, st.session_epoch);
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7}
+        );
+        if (!ack_first) {
+            try busyResponse(&h, st.req_turn_inject.?);
+            try std.testing.expectEqualStrings("failed", st.composer.items);
+        }
+        try std.testing.expectEqualStrings("ordinary", st.pending_turn_prompt.?);
+        try std.testing.expect(!st.queue_auto_paused and st.queue.items.items.len == 0);
+    }
+}
+
+test "steer recovery: interruption leaves an attempted Alt Enter in the composer" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "interrupt.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |focus| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = focus;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try st.composer.appendSlice(a, "keep this");
+        st.cursor = st.composer.items.len;
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expect(st.turn_interrupt_requested);
+        try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+        try std.testing.expect(st.req_turn_inject == null and st.pending_steers.items.items.len == 0);
+        try std.testing.expectEqualStrings("keep this", st.composer.items);
+    }
+}
+
+test "steer recovery: failed write during delivery leaves unsent instructions in the composer" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "partial.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |accepted| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7,"targeted_steer":true}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        try rpc.sendSteerRpc(a, &h.client, st, "B");
+        try rpc.sendSteerRpc(a, &h.client, st, "C");
+        h.client = serve.Client.connectFd(a, std.testing.io, -1);
+        if (!accepted) try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7}
+        );
+        try steerAck(&h, accepted);
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expect(st.req_turn_inject == null and st.pending_steers.items.items.len == 0);
+        try std.testing.expectEqual(@as(usize, if (accepted) 2 else 1), st.md.turn_count);
+        try state_mod.applyDisconnect(a, st);
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+    }
+}
+
+test "steer recovery: a failed turn returns declined instructions before ordinary follow-ups" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "order.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |ack_first| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        const id = st.req_turn_inject.?;
+        if (ack_first) try steerAck(&h, false);
+        try uxEvent(&h,
+            \\{"type":"done","ok":false,"turn_id":7,"err_msg":"failed"}
+        );
+        if (!ack_first) try steerAckId(&h, id, false);
+        try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
+        try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+        try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+    }
+}
+
+test "steer recovery: a slow start dispatches both instructions in the original turn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "slow.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    try rpc.sendPromptRpc(a, &h.client, "original", st);
+    const queued = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+    defer a.free(queued);
+    try event(&h, queued);
+    try rpc.sendSteerRpc(a, &h.client, st, "A");
+    try rpc.sendSteerRpc(a, &h.client, st, "B");
+    try std.testing.expect(st.req_turn_inject == null and st.awaiting_turn_start);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"original","turn_id":7,"targeted_steer":true}
+    );
+    const first = st.req_turn_inject.?;
+    try steerAck(&h, true);
+    try std.testing.expect(st.req_turn_inject.? != first);
+    try steerAck(&h, true);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    try std.testing.expect(!st.is_running and st.pending_steers.items.items.len == 0);
+    try std.testing.expectEqual(3, st.historyLen());
+    try std.testing.expectEqualStrings("A", st.historyAt(1));
+    try std.testing.expectEqualStrings("B", st.historyAt(2));
+    try std.testing.expectEqual(7, st.md.currentMetrics().?.server_turn.?);
+    try std.testing.expect(st.md.currentMetrics().?.continues_previous);
+}
+
+test "steer recovery: positive gateway reply after done cannot erase a user's instruction" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "late.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |ok| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "keep me");
+        const id = st.req_turn_inject.?;
+        if (ok) {
+            try uxEvent(&h,
+                \\{"type":"done","ok":true,"turn_id":7}
+            );
+        } else {
+            try uxEvent(&h,
+                \\{"type":"done","ok":false,"turn_id":7,"err_msg":"length"}
+            );
+        }
+        try steerAckId(&h, id, true);
+        try std.testing.expect(!st.is_running and st.md.turn_count == 1 and st.req_turn_send == null);
+        if (ok) {
+            try std.testing.expectEqualStrings("keep me", st.historyAt(1));
+        } else {
+            try std.testing.expectEqualStrings("keep me", st.composer.items);
+        }
+    }
+}
+
+test "steer recovery: late refusal cannot pause a new local or attached turn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "later.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |local| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        const id = st.req_turn_inject.?;
+        if (local) try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7}
+        );
+        if (!local) try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"external","turn_id":8}
+        );
+        try std.testing.expectEqualStrings("A", st.composer.items);
+        st.clearComposerDraft(a);
+        try st.composer.appendSlice(a, "B");
+        st.cursor = 1;
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try steerAckId(&h, id, false);
+        if (!local) try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":8}
+        );
+        try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
+        try std.testing.expect(!st.queue_auto_paused and st.queue.items.items.len == 0);
+        try std.testing.expect(st.composer.items.len == 0 and st.pending_steers.items.items.len == 0);
+    }
+}
+
+test "steer recovery: earlier attached turns cannot claim a pending prompt or its interrupt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ true, false }) |stop| {
+        const requests = try tmp.dir.createFile(std.testing.io, "shared.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        try rpc.sendPromptRpc(a, &h.client, "local", st);
+        try rpc.sendSteerRpc(a, &h.client, st, "more");
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":1,"ok":false,"client_op_id":"other","err_msg":"InvalidReference"}
+        );
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"other","turn_id":2,"client_op_id":"other2"}
+        );
+        try uxEvent(&h,
+            \\{"type":"text_delta","text":"foreign"}
+        );
+        const before = st.path_generation;
+        try uxEvent(&h,
+            \\{"type":"tool_end","seq":10,"turn_id":2,"name":"write","call_id":"w","duration_ms":500,"display":{"kind":"diff","path":"other.txt","new_file":false,"added":1,"removed":1,"truncated":false,"hunks":[{"old_start":1,"old_lines":1,"new_start":1,"new_lines":1,"lines":[{"op":"-","text":"old content"},{"op":"+","text":"new content"}]}]}}
+        );
+        const stats =
+            \\{"type":"turn_stats","seq":11,"turn_id":2,"prompt_tokens":35,"cached_tokens":15,"completion_tokens":19}
+        ;
+        try uxEvent(&h, stats);
+        try uxEvent(&h, stats);
+        try std.testing.expect(st.path_generation > before and st.chrome.modified_files.items.len == 1);
+        try std.testing.expectEqual(35, st.session_total_prompt_tokens);
+        try std.testing.expectEqual(15, st.session_total_cached_tokens);
+        try std.testing.expectEqual(19, st.session_total_completion_tokens);
+        try std.testing.expectEqual(0, st.completion_tokens);
+        try std.testing.expect(st.md.currentMetrics().?.tool_ms == null);
+        try std.testing.expectEqual(0, st.md.currentMetrics().?.tool_count);
+        try press(&h, .{ .codepoint = 'd', .mods = .{ .ctrl = true } });
+        try h.render();
+        try std.testing.expect(try h.screenHas("other.txt"));
+        try std.testing.expect(try h.screenHas("old content"));
+        try std.testing.expect(try h.screenHas("new content"));
+        try press(&h, .{ .codepoint = 'd', .mods = .{ .ctrl = true } });
+        if (stop) try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"approval_resolved","approval_id":83}
+        );
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":83,"tool_name":"bash","args_summary":"ls"}
+        );
+        try std.testing.expect(st.pending_approval != null);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":2,"ok":true}
+        );
+        try std.testing.expect(st.pending_approval == null);
+        try std.testing.expect(st.is_running and st.awaiting_turn_start and st.req_turn_inject == null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!stop)), st.pending_steers.items.items.len);
+        try std.testing.expectEqualStrings(if (stop) "more" else "", st.composer.items);
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"targeted_interrupt\":true,\"targeted_steer\":true,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        defer a.free(start);
+        try event(&h, start);
+        const wire = try tmp.dir.readFileAlloc(std.testing.io, "shared.ndjson", a, .limited(8192));
+        defer a.free(wire);
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, if (stop) "turn/interrupt" else "turn/inject"));
+        try std.testing.expectEqual(0, std.mem.count(u8, wire, if (stop) "turn/inject" else "turn/interrupt"));
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"turn_id\":3"));
+        if (!stop) try steerAck(&h, true);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":3,"ok":true}
+        );
+        try h.render();
+        try std.testing.expect(!try h.screenHas("foreign"));
+        try std.testing.expect(!st.is_running and !st.turn_interrupt_requested);
+        try std.testing.expectEqualStrings(if (stop) "more" else "", st.composer.items);
+    }
+}
+
+test "steer recovery: an old server never receives a delayed instruction on start or ack" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |after_ack| {
+        const requests = try tmp.dir.createFile(std.testing.io, "delayed.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try rpc.sendPromptRpc(a, &h.client, "queued", st);
+        if (!after_ack) try rpc.sendSteerRpc(a, &h.client, st, "keep");
+        try uxEvent(&h,
+            \\{"type":"turn_started","turn_id":3,"prompt":"queued"}
+        );
+        if (after_ack) {
+            try rpc.sendSteerRpc(a, &h.client, st, "immediate");
+            try rpc.sendSteerRpc(a, &h.client, st, "keep");
+            try steerAck(&h, true);
+        }
+        try std.testing.expectEqualStrings("keep", st.composer.items);
+        try std.testing.expect(st.pending_steers.items.items.len == 0 and st.req_turn_inject == null);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":3,"ok":true}
+        );
+        try uxEvent(&h,
+            \\{"type":"turn_started","turn_id":4,"prompt":"remote"}
+        );
+        const wire = try tmp.dir.readFileAlloc(std.testing.io, "delayed.ndjson", a, .limited(8192));
+        defer a.free(wire);
+        try std.testing.expectEqual(@as(usize, @intFromBool(after_ack)), std.mem.count(u8, wire, "turn/inject"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "keep") == null);
+        try std.testing.expectEqualStrings("keep", st.composer.items);
+    }
+}
+
+test "steer recovery: a stop before start restores mixed input in order and sends the requested scope once" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |targeted| {
+        for ([_]bool{ false, true }) |whole| {
+            const requests = try tmp.dir.createFile(std.testing.io, "stop.ndjson", .{});
+            defer requests.close(std.testing.io);
+            var h = try Harness.init(a, std.testing.io, 84, 36);
+            defer h.deinit();
+            h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+            const st = &h.state;
+            st.focus_layout = true;
+            try rpc.sendPromptRpc(a, &h.client, "queued", st);
+            try st.composer.append(a, 'A');
+            st.cursor = 1;
+            try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+            try st.composer.append(a, 'B');
+            st.cursor = 1;
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expectEqual(1, st.pending_steers.items.items.len);
+            try std.testing.expectEqual(1, st.queue.items.items.len);
+            if (whole) try press(&h, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }) else try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try std.testing.expect(st.turn_interrupt_requested and st.queue_auto_paused);
+            if (targeted) {
+                try uxEvent(&h,
+                    \\{"type":"turn_started","turn_id":3,"targeted_interrupt":true,"prompt":"queued"}
+                );
+            } else {
+                try uxEvent(&h,
+                    \\{"type":"turn_started","turn_id":3,"prompt":"queued"}
+                );
+            }
+            try std.testing.expectEqual(whole or targeted, st.turn_interrupt_requested);
+            try std.testing.expectEqual(whole or targeted, st.queue_auto_paused);
+            try uxEvent(&h,
+                \\{"type":"done","turn_id":3,"ok":false,"err_msg":"interrupted"}
+            );
+            try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
+            try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+            const wire = try tmp.dir.readFileAlloc(std.testing.io, "stop.ndjson", a, .limited(8192));
+            defer a.free(wire);
+            try std.testing.expectEqual(@as(usize, @intFromBool(whole or targeted)), std.mem.count(u8, wire, "turn/interrupt"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(whole)), std.mem.count(u8, wire, "whole_tree"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(!whole and targeted)), std.mem.count(u8, wire, "current_turn"));
+            try std.testing.expectEqual(0, std.mem.count(u8, wire, "turn/inject"));
+        }
+    }
+}
+
+test "steer recovery: a queued draft follows only unconfirmed instructions after stop" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |accepted| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(std.testing.io);
+        h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"active","turn_id":7,"targeted_steer":true}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        try rpc.sendSteerRpc(a, &h.client, st, "B");
+        try st.queue.enqueueWithEpoch(a, "C", .follow_up, st.session_epoch);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try steerAck(&h, accepted);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":7,"ok":true}
+        );
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expect(st.req_turn_inject == null and st.req_turn_send == null);
+    }
+}
+
+test "steer recovery: an old server never receives a deferred stop and the draft survives" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "legacy.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    try rpc.sendPromptRpc(a, &h.client, "queued", st);
+    try rpc.sendSteerRpc(a, &h.client, st, "keep");
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.turn_interrupt_requested);
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":3,"prompt":"queued"}
+    );
+    try std.testing.expect(st.is_running and !st.turn_interrupt_requested and !st.queue_auto_paused);
+    try std.testing.expectEqualStrings("keep", st.composer.items);
+    try std.testing.expect(st.pending_steers.items.items.len == 0);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":3,"ok":true}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":4,"prompt":"remote"}
+    );
+    const wire = try tmp.dir.readFileAlloc(std.testing.io, "legacy.ndjson", a, .limited(8192));
+    defer a.free(wire);
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "turn/interrupt"));
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "turn/inject"));
+    try std.testing.expectEqualStrings("keep", st.composer.items);
+}
+
+test "steer recovery: a failed queue item stays out of the next attached client's turn during editing" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.queue.enqueueWithEpoch(a, "keep B", .follow_up, st.session_epoch);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(st.editing_queue);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"external","turn_id":8}
+    );
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("keep B", st.composer.items);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":8,"ok":true}
+    );
+    try std.testing.expect(!st.is_running and st.req_turn_send == null and st.queue.items.items.len == 0);
+    try std.testing.expectEqualStrings("keep B", st.composer.items);
+}
+
+test "steer recovery: failed resume releases ordinary follow-up after a late positive reply" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    const st = &h.state;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
+    try rpc.sendSteerRpc(a, &h.client, st, "A");
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":true}
+    );
+    try rpc.sendSessionResumeRpc(a, &h.client, st, "another");
+    try steerAck(&h, true);
+    try std.testing.expect(st.req_turn_send == null and st.switching_session);
+    try busyResponse(&h, st.req_session_resume.?);
+    try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
+    try std.testing.expect(st.queue.items.items.len == 0 and !st.switching_session);
+}
+
+test "steer recovery: a rejected send clears deferred stop before an attached turn starts" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    const st = &h.state;
+    try rpc.sendPromptRpc(a, &h.client, "rejected", st);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.turn_interrupt_requested);
+    try busyResponse(&h, st.req_turn_send.?);
+    try std.testing.expect(!st.turn_interrupt_requested and !st.awaiting_turn_start and !st.is_running);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"external","turn_id":5}
+    );
+    try st.composer.appendSlice(a, "now");
+    st.cursor = 3;
+    try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try std.testing.expect(st.req_turn_inject != null and !st.turn_interrupt_requested);
+}
+
+test "a disconnect while waiting for steer acknowledgement keeps a sealed reply" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "eof.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try rpc.sendSteerRpc(a, &h.client, st, "unsure");
+    try uxEvent(&h,
+        \\{"type":"text_delta","text":"answer"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try state_mod.applyDisconnect(a, st);
+    try h.render();
+    try std.testing.expect(try h.screenHas("sealed · 1.4s · 31 tok/s"));
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .completed);
+    try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+    try std.testing.expectEqualStrings("unsure", st.composer.items);
+    try std.testing.expectEqual(0, st.queue.items.items.len);
+}
+
+test "a subagent card stays below its reply receipt across the next prompt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 90, 40);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.chrome.sidebar_hidden = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.upsertSubagent(a, .{ .session_id = "worker", .role = "verifier", .objective = "card target", .status = .completed });
+    try st.md.feedReply(a, "first answer");
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try h.render();
+    const receipt = try locate(&h, "sealed · 1.4s");
+    const card = try locate(&h, "verifier");
+    try std.testing.expect((try locate(&h, "first answer")).row < receipt.row and receipt.row < card.row);
+    try st.md.appendUserMessage(a, "next");
+    st.beginMetrics();
+    try h.render();
+    try std.testing.expectEqual(receipt, try locate(&h, "sealed · 1.4s"));
+    try std.testing.expectEqual(card, try locate(&h, "verifier"));
+}
+
+test "a steer retains the call count and displays the target actually used by the hook" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.md.appendToolStartWithTarget(a, "r", "read", "before.txt");
+    try st.md.appendUserMessage(a, "steer");
+    st.beginMetrics();
+    try st.md.appendToolEndWithTarget(a, "r", "read", "after.txt", false, "saved");
+    try h.render();
+    try std.testing.expect(try h.screenHas("已读取 after.txt"));
+    try std.testing.expect(!try h.screenHas("已读取 before.txt"));
+    try st.md.appendUserMessage(a, "more");
+    st.beginMetrics();
+    st.md.markAttemptBoundary();
+    try st.md.feedThinking(a, "retry");
+    st.md.discardCurrentAttempt(a);
+    try h.render();
+    try std.testing.expect(try h.screenHas("已读取 after.txt"));
+    try std.testing.expectEqual(1, st.md.currentMetrics().?.tool_count);
+    try st.md.feedReply(a, "answer");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    st.is_running = false;
+    try h.render();
+    try std.testing.expect(!try h.screenHas("after.txt"));
+    const final = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, final.col, final.row);
+    st.md.clock_override_ms = 300;
+    try h.render();
+    try std.testing.expect(try h.screenHas("工具调用 1 次") and try h.screenHas("after.txt"));
+    // An interrupted tail restored from history may lack a summary.
+    try st.md.appendUserMessage(a, "interrupted");
+    try h.render();
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    try press(&h, cycle);
+    try h.render();
+    try press(&h, cycle);
+    try h.render();
+    try std.testing.expect(st.global_detail_fold == .inherit and try h.screenHas("after.txt"));
+    // Keep all three focus targets on screen. Inspection starts with the last
+    // visible entry, which need not be the last turn in a shorter viewport.
+    try h.vx.resize(a, &h.out.writer, .{ .rows = 54, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    try st.md.appendUserMessage(a, "another");
+    st.beginMetrics();
+    try st.md.feedReply(a, "another reply");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    try press(&h, cycle);
+    st.md.clock_override_ms = 500;
+    try h.render();
+    const up: vaxis.Key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } };
+    const down: vaxis.Key = .{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } };
+    try press(&h, up);
+    const next_turn = st.focus_key.?;
+    try std.testing.expectEqual(st.md.lines.items[st.md.last_turn_start_li].stable_id, next_turn & 0x0000_FFFF_FFFF_FFFF);
+    try press(&h, up);
+    const shared = st.focus_key.?;
+    try std.testing.expect(shared != next_turn);
+    try press(&h, up);
+    try std.testing.expectEqual(4, st.focus_key.? >> 48);
+    try press(&h, down);
+    try std.testing.expect(st.focus_key == shared);
+    try press(&h, down);
+    try std.testing.expect(st.focus_key == next_turn);
+}
+
+test "a committed tool preceding a steer survives interrupt and keeps the new prompt anchored" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","turn_id":7,"name":"write","call_id":"w1","args_summary":"out"}
+    );
+    const tool_idx = h.state.md.lines.items.len - 1;
+    try h.state.md.appendUserMessage(a, "steer");
+    h.state.beginMetrics();
+    h.state.turn_interrupt_requested = true;
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
+    const before = h.state.path_generation;
+    try uxEvent(&h,
+        \\{"type":"tool_end","turn_id":7,"name":"write","call_id":"w1","content":"saved","display":{"kind":"diff","path":"out"}}
+    );
+    try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 1);
+    const md = &h.state.md;
+    try std.testing.expect(md.lines.items[tool_idx].kind == .tool_ok and !md.lines.items[tool_idx].cancelled);
+    try std.testing.expect(md.currentMetrics().?.outcome == null);
+    try std.testing.expect(md.lines.items[md.last_turn_start_li].kind == .user_message);
+    try std.testing.expectEqual(md.last_turn_start_li, md.turn_starts.items[1]);
+    try h.render();
+    try std.testing.expect(try h.screenHas("steer"));
+}
+
+test "interrupt before a queued start still records the matching write exactly once" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    h.state.turn_interrupt_requested = true;
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
+    const before = h.state.path_generation;
+    try uxEvent(&h,
+        \\{"type":"tool_start","name":"write","call_id":"w1","args_summary":"out"}
+    );
+    const result =
+        \\{"type":"tool_end","name":"write","call_id":"w1","content":"saved","display":{"kind":"diff","path":"out"}}
+    ;
+    try uxEvent(&h, result);
+    const after = h.state.path_generation;
+    try std.testing.expect(after > before and h.state.chrome.modified_files.items.len == 1);
+    try uxEvent(&h, result);
+    try std.testing.expectEqual(after, h.state.path_generation);
+    try std.testing.expectEqual(1, h.state.md.currentMetrics().?.tool_count);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == null);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_end","name":"write","call_id":"w2","display":{"kind":"diff","path":"ignored"}}
+    );
+    try std.testing.expectEqual(after, h.state.path_generation);
+}
+
+test "interrupt drains usage and distinct calls sharing an ID without replaying effects" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","seq":1,"name":"write","call_id":"w","args_summary":"one"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_end","seq":2,"name":"write","call_id":"w","display":{"kind":"diff","path":"one"}}
+    );
+    h.state.turn_interrupt_requested = true;
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
+    const before = h.state.path_generation;
+    const usage =
+        \\{"type":"turn_stats","seq":3,"prompt_tokens":100,"cached_tokens":80,"completion_tokens":10}
+    ;
+    try uxEvent(&h, usage);
+    try uxEvent(&h, usage);
+    try uxEvent(&h,
+        \\{"type":"tool_start","seq":4,"name":"write","call_id":"w","args_summary":"two"}
+    );
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == null and h.state.md.active_tool_count == 1);
+    const result =
+        \\{"type":"tool_end","seq":5,"name":"write","call_id":"w","display":{"kind":"diff","path":"two"}}
+    ;
+    try uxEvent(&h, result);
+    try uxEvent(&h, result);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
+    );
+    try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 2);
+    try std.testing.expectEqual(2, h.state.md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(100, h.state.session_total_prompt_tokens);
+    try std.testing.expectEqual(80, h.state.session_total_cached_tokens);
+    try std.testing.expectEqual(10, h.state.session_total_completion_tokens);
+    try h.render();
+    try std.testing.expect(try h.screenHas("■ 已停止"));
+}
+
+test "an empty final assistant entry still restores the confirmed receipt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const page = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"user","turn_id":7,"content":"past prompt"},
+        \\ {"role":"assistant","turn_id":7,"content":"","turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":0}},
+        \\ {"role":"system","turn_id":7,"content":"later notice"}]}
+    , .{});
+    defer page.deinit();
+    try rpc.hydrateTranscriptMessages(a, &h.state, page.value.object);
+    try h.render();
+    try std.testing.expect(try h.screenHas("✓ 回复完成"));
+    try std.testing.expect((try locate(&h, "saved · 1.4s")).row < (try locate(&h, "later notice")).row);
+    try std.testing.expect(!try h.screenHas("0 tok/s"));
+}
+
+test "paging in a prompt restores the reply footer on screen" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const end = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"tool","turn_id":7,"name":"read","content":"data"},
+        \\ {"role":"assistant","turn_id":7,"content":"past reply","turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}},
+        \\ {"role":"user","turn_id":9,"content":"next"}]}
+    , .{});
+    defer end.deinit();
+    try rpc.hydrateTranscriptMessages(a, &h.state, end.value.object);
+    const start = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"user","turn_id":7,"content":"past prompt"}]}
+    , .{});
+    defer start.deinit();
+    h.state.transcript_messages_req_epoch = h.state.session_epoch;
+    h.state.transcript_messages_req_gen = h.state.branch_generation;
+    try rpc.applySessionMessagesPayload(a, &h.state, start.value.object);
+    try h.render();
+    try std.testing.expect(try h.screenHas("saved · 1.4s · 31 tok/s"));
+    const header = try locate(&h, "✓ 回复完成");
+    h.state.shimmer_enabled = false;
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expect(try h.screenHas("工具调用 1 次"));
+}
+
+test "keyboard inspection during the first disclosure frame selects a visible row" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 38);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    try st.md.feedThinking(a, "first\nsecond");
+    try st.md.feedReply(a, "结果");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try st.composer.appendSlice(a, "draft");
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expect(st.row_cache.hidden_rows > 0);
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    try std.testing.expect(st.focus_key != null);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expectEqualStrings("draft", st.composer.items);
+}
+
+test "global disclosure keeps the second turn focused above a draft across motion and sticky banners" {
+    const a = std.testing.allocator;
+    const Case = enum { already_open, already_open_smooth, sticky, moving };
+    for ([_]Case{ .already_open, .already_open_smooth, .sticky, .moving }) |scenario| {
+        var h = try Harness.init(a, std.testing.io, 84, 24);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        st.pacer.smooth = scenario == .already_open_smooth or scenario == .moving;
+        try st.md.appendUserMessage(a, "first");
+        st.beginMetrics();
+        for (0..60) |_| try st.md.feedThinking(a, "line\n");
+        try st.md.feedReply(a, "one");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try st.md.appendUserMessage(a, "second");
+        st.beginMetrics();
+        try st.md.feedReply(a, "two");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try state_mod.insertSanitizedText(a, st, "draft");
+        try h.render();
+        const last = try locate(&h, "second");
+        const header = try locate(&h, "✓ 回复完成");
+        var row = last.row;
+        while (row < h.vx.screen.height and h.state.visible_hits[row - h.state.visible_hit_top_y].fold_key == null) row += 1;
+        try std.testing.expect(row > header.row and row < h.vx.screen.height);
+        const second = st.visible_hits[row - st.visible_hit_top_y].fold_key.?;
+        switch (scenario) {
+            .sticky => {
+                // At 18 rows the second disclosure is on the final content row.
+                try h.vx.resize(a, &h.out.writer, .{ .cols = 84, .rows = 18, .x_pixel = 0, .y_pixel = 0 });
+                st.auto_scroll = false;
+                st.timeline_vp.scroll_offset = 0;
+            },
+            .moving => try clickAt(&h, header.col, header.row),
+            else => {
+                try clickAt(&h, header.col, row);
+                st.md.clock_override_ms = 300;
+            },
+        }
+        try h.render();
+        if (scenario == .sticky) try std.testing.expect(st.visible_hits[st.last_body_rows - 1].fold_key == second);
+        if (scenario == .moving) try std.testing.expect(st.row_cache.hidden_rows > 0);
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        const key = st.focus_key.?;
+        try std.testing.expectEqual(second, key);
+        if (scenario == .already_open or scenario == .already_open_smooth) try std.testing.expect(st.foldOverride(key) == false);
+        if (scenario == .moving) {
+            for ([_]i64{ 125, 200, 300 }) |now| {
+                st.md.clock_override_ms = now;
+                try h.render();
+                try std.testing.expect(st.focus_key == key);
+            }
+        }
+        for ([_]i64{ 400, 600, 800 }) |now| {
+            st.md.clock_override_ms = now;
+            try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+            for ([_]i64{ 0, 80, 180 }) |delta| {
+                st.md.clock_override_ms = now + delta;
+                try h.render();
+                try std.testing.expect(st.focus_key == key);
+            }
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expectEqualStrings("draft", st.composer.items);
+        try std.testing.expect(st.req_turn_send == null and !st.is_running);
+    }
+}
+
+test "long steered disclosures keep the selected prompt and never submit a draft" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |keyboard| {
+        var h = try Harness.init(a, std.testing.io, 84, 24);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        st.pacer.smooth = keyboard;
+        try st.md.appendUserMessage(a, "检查");
+        st.beginMetrics();
+        st.is_running = true;
+        for (0..60) |_| try st.md.feedThinking(a, "line\n");
+        try st.md.appendUserMessage(a, "继续");
+        st.beginMetrics();
+        try st.md.feedReply(a, "结果");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        st.is_running = false;
+        try state_mod.insertSanitizedText(a, st, "draft");
+        try h.render();
+        if (!keyboard) {
+            const first = try locate(&h, "已在下方继续");
+            try clickAt(&h, first.col, first.row);
+            try h.render();
+            try std.testing.expectEqual(first, try locate(&h, "已在下方继续"));
+            try std.testing.expect(try h.screenHas("line"));
+            continue;
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        const focused = st.focus_key.?;
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        for ([_]i64{ 100, 160, 230, 300 }) |ms| {
+            st.md.clock_override_ms = ms;
+            try h.render();
+            try std.testing.expect(st.focus_key == focused);
+            try std.testing.expect(try h.screenHas("回复完成"));
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        st.md.clock_override_ms = 450;
+        try h.render();
+        try std.testing.expectEqualStrings("draft", st.composer.items);
+        try std.testing.expect(!st.is_running and st.req_turn_send == null);
+    }
+}
+
+test "the first fold frame keeps a long disclosure anchored" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 24);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    for (0..60) |_| try st.md.feedThinking(a, "line\n");
+    try st.md.feedReply(a, "结果");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, header.col, header.row);
+    for ([_]i64{ 100, 165, 310 }) |ms| {
+        st.md.clock_override_ms = ms;
+        try h.render();
+        try std.testing.expect(!st.auto_scroll);
+        try std.testing.expectEqual(header.row, (try locate(&h, "✓ 回复完成")).row);
+    }
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    // Remove the local choice so both presses change the disclosure.
+    st.clearFoldOverrides();
+    try h.render();
+    for ([_]i64{ 400, 600 }) |now| {
+        st.md.clock_override_ms = now;
+        try press(&h, cycle);
+        try std.testing.expect(st.fold_motion != null);
+        st.md.clock_override_ms = now + 60;
+        try h.render();
+        try std.testing.expect(st.row_cache.hidden_rows > 0);
+        st.md.clock_override_ms = now + 190;
+        try h.render();
+        try std.testing.expect(st.fold_motion == null);
+    }
+}
+
+test "discarded line indices do not erase another prompt's stable disclosure key" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.md.next_line_id = 4;
+    try st.md.appendUserMessage(a, "first");
+    st.beginMetrics();
+    const key = (@as(u64, 2) << 48) | st.md.lines.items[0].stable_id;
+    try st.toggleFoldOverride(a, key, true);
+    st.focus_key = key;
+    try st.md.feedReply(a, "a\nb\nc\nd\ne\n");
+    try std.testing.expect(st.md.lines.items.len > 4);
+    st.pruneDiscardedFoldOverrides();
+    st.md.discardCurrentAttempt(a);
+    try std.testing.expect(st.foldOverride(key) == false and st.focus_key == key);
+}
+
+test "interleaved activity animates while prose stays visible and Ctrl+O restores a manual disclosure" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 86, 38);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    try st.md.feedReply(a, "开头\n");
+    try st.md.appendToolStartWithTarget(a, "r", "read", "notes.txt");
+    try st.md.appendToolEndWithTarget(a, "r", "read", "notes.txt", false, "ok");
+    try st.md.feedReply(a, "结尾");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expect(st.row_cache.hidden_runs.len == 2);
+    try std.testing.expect(!try h.screenHas("notes.txt"));
+    try std.testing.expect(try h.screenHas("开头") and try h.screenHas("结尾"));
+    st.md.clock_override_ms = 180;
+    try h.render();
+    try std.testing.expect(try h.screenHas("工具调用 1 次") and !try h.screenHas("notes.txt"));
+    st.md.clock_override_ms = 270;
+    try h.render();
+    try std.testing.expect(try h.screenHas("notes.txt"));
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    for (0..2) |_| {
+        try press(&h, cycle);
+        try h.render();
+        st.md.clock_override_ms.? += 95;
+        try h.render();
+        try std.testing.expect(st.fold_motion == null and try h.screenHas("notes.txt"));
+    }
+    try std.testing.expect(st.global_detail_fold == .inherit);
+    try clickAt(&h, header.col, header.row);
+    st.md.clock_override_ms.? += 90;
+    try h.render();
+    try std.testing.expect(!try h.screenHas("notes.txt"));
+    try std.testing.expect(try h.screenHas("开头") and try h.screenHas("结尾"));
+}
+
+test "compact disclosure reverses in place without hiding a reply or replaying its status" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 38);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    try st.md.feedThinking(a, "a\nb\nc\nd\ne\nf");
+    try st.md.feedReply(a, "结果");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    const base = try locate(&h, "结果");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    st.md.clock_override_ms = 180;
+    try h.render();
+    const half = try locate(&h, "结果");
+    try std.testing.expect(half.row > base.row and st.row_cache.hidden_rows > 0);
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expectEqual(half, try locate(&h, "结果"));
+    st.md.clock_override_ms = 250;
+    try h.render();
+    try std.testing.expectEqual(header, try locate(&h, "✓ 回复完成"));
+    try std.testing.expectEqual(base, try locate(&h, "结果"));
+    try std.testing.expect(st.fold_motion == null);
+}
+
+test "closing a disclosure keeps keyboard inspection on its surviving header" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |global| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        try st.md.appendUserMessage(a, "检查");
+        st.beginMetrics();
+        try st.md.feedThinking(a, "first\nsecond");
+        try st.md.feedReply(a, "answer");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try state_mod.insertSanitizedText(a, st, "unsent");
+        try h.render();
+        const header = try locate(&h, "✓ 回复完成");
+        const parent = st.visible_hits[header.row - st.visible_hit_top_y].fold_key.?;
+        const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+        const up: vaxis.Key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } };
+        if (global) try press(&h, cycle) else try clickAt(&h, header.col, header.row);
+        st.md.clock_override_ms = 300;
+        try h.render();
+        try std.testing.expect(try h.screenHas("second"));
+        if (global) {
+            try press(&h, up);
+            try h.render();
+            try std.testing.expect(st.focus_key != null and st.focus_key != parent);
+            try press(&h, cycle);
+        } else {
+            try clickAt(&h, header.col, header.row);
+            try h.render();
+            try press(&h, up);
+        }
+        for ([_]i64{ 300, 360, 450 }) |now| {
+            st.md.clock_override_ms = now;
+            try h.render();
+            try std.testing.expect(st.focus_key == parent);
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expectEqualStrings("unsent", st.composer.items);
+        try std.testing.expect(st.req_turn_send == null and !st.is_running);
+    }
+}
+
+test "grouped pending thought wraps at the same column as committed detail" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 32);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.chrome.sidebar_hidden = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.pacer.smooth = false;
+    st.is_running = true;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    const before: [72]u8 = @splat('a');
+    const after: [80]u8 = @splat('b');
+    try st.md.feedThinking(a, before ++ "X" ++ after);
+    try h.render();
+    try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try h.render();
+    const x = try locate(&h, "X");
+    try std.testing.expect(x.row > (try locate(&h, "思考过程")).row);
+    try st.md.feedThinking(a, "\nmore");
+    try h.render();
+    try std.testing.expectEqual(x, try locate(&h, "X"));
+}
+
+test "compact live steps replace one row across newlines, fast commands, waiting and the final answer" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 36, 80 }) |cols| {
+        var h = try Harness.init(gpa, std.testing.io, cols, 28);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.is_running = true;
+        const md = &st.md;
+        try md.appendUserMessage(gpa, "检查");
+        st.beginMetrics();
+        try h.render();
+        const anchor = try locate(&h, "◐");
+        const height = st.row_cache.last_total_rows;
+        try md.feedThinking(gpa, "先看");
+        try h.render();
+        const misses = st.row_cache.misses;
+        try md.feedThinking(gpa, "目录");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 先看目录"));
+        try std.testing.expectEqual(misses, st.row_cache.misses);
+        try md.feedThinking(gpa, "\n\n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 先看目录"));
+        for (0..500) |_| try md.feedThinking(gpa, "长行");
+        try md.feedThinking(gpa, "终点\tA");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 …"));
+        try std.testing.expectEqual(anchor.row, (try locate(&h, "终点 A")).row);
+        try std.testing.expect(!try h.screenHas("先看目录"));
+        try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+        // Usage closes the segment just before the tool start.
+        try md.flushPending(gpa);
+        try h.render();
+        try std.testing.expectEqual(anchor.row, (try locate(&h, "终点 A")).row);
+        try std.testing.expect(!try h.screenHas("✓"));
+        try md.feedText(gpa, "\n \n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 …"));
+        try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+
+        const compound = "cd src; make test && echo done && echo more";
+        try md.appendToolStartWithTarget(gpa, "compound", "bash", compound);
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 执行命令 cd src;"));
+        try md.appendToolEndWithTarget(gpa, "compound", "bash", compound, false, "");
+        for ([_][]const u8{ "ls", "sed" }) |name| {
+            const command = try gpa.print("cd /workspace/very-long-folder/temporary-file-fixture/subdirectory/src && {s}", .{name});
+            defer gpa.free(command);
+            try md.appendToolStartWithTarget(gpa, name, "bash", command);
+            try h.render();
+            try std.testing.expectEqual(anchor, try locate(&h, "◐ 执行命令 cd … &&"));
+            try std.testing.expectEqual(anchor.row, (try locate(&h, name)).row);
+            try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+            try md.appendToolEndWithTarget(gpa, name, "bash", command, false, "ok");
+            try h.render();
+            try std.testing.expectEqual(anchor, try locate(&h, "◐ 命令完成 cd … &&"));
+            try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+            try md.feedText(gpa, "\n");
+            try h.render();
+            try std.testing.expectEqual(anchor, try locate(&h, "◐ 命令完成 cd … &&"));
+        }
+        try md.feedThinking(gpa, "检查结果\n\n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 检查结果"));
+        try md.feedThinking(gpa, "整理");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 整理"));
+        try std.testing.expect(!try h.screenHas("检查结果"));
+        try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+        try md.feedReply(gpa, "正文");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 正在回复"));
+        try std.testing.expectEqual(anchor.row + 2, (try locate(&h, "正文")).row);
+        try md.feedText(gpa, "\n\n");
+        try md.finalizeIncompleteTurn(gpa, .completed);
+        st.is_running = false;
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "✓ 回复完成"));
+        try std.testing.expect(!try h.screenHas("◐"));
+    }
+}
+
 test "workbench keeps grouped actions anchored and never reintroduces a waiting row" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 80, 28);
@@ -4463,6 +6690,7 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     h.state.is_running = true;
     h.state.shimmer_enabled = false;
     try h.state.md.appendUserMessage(gpa, "先看文件");
+    h.state.beginMetrics();
     try h.state.md.feedThinking(gpa, "first");
     try h.render();
     const mark = try locate(&h, "● 思考中");
@@ -4482,21 +6710,25 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     try h.render();
     try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
     try h.render();
-    try std.testing.expectEqual(mark, try locate(&h, "✓ 已完成 2 步"));
-    try std.testing.expect(!try h.screenHas("●"));
-    try h.state.md.feedText(gpa, "读完");
+    try std.testing.expectEqual(mark, try locate(&h, "● 已读取 src/file.zig"));
+    try h.state.md.feedReply(gpa, "读完");
     try h.render();
+    try std.testing.expectEqual(mark, try locate(&h, "● 正在回复"));
+    try std.testing.expect(!try h.screenHas("共 "));
     const answer = try locate(&h, "读完");
     try std.testing.expectEqual(mark.row + 2, answer.row);
-    try h.state.md.feedText(gpa, "了。\n");
+    try h.state.md.feedReply(gpa, "了。\n");
+    try h.state.md.finalizeIncompleteTurn(gpa, .completed);
     h.state.is_running = false;
     try h.render();
     try std.testing.expectEqual(answer, try locate(&h, "读完了。"));
+    try std.testing.expectEqual(mark, try locate(&h, "✓ 回复完成"));
     try h.state.md.appendUserMessage(gpa, "继续");
+    h.state.beginMetrics();
     h.state.is_running = true;
     try h.render();
     const second = try locate(&h, "继续");
-    try std.testing.expectEqual(answer.row + 4, second.row);
+    try std.testing.expectEqual(answer.row + (if (h.state.md.turn_metrics.items[0].model_len != 0) @as(u16, 6) else 4), second.row);
     try std.testing.expectEqual(answer.col, second.col);
     try std.testing.expectEqual(second.row + 3, (try locate(&h, "●")).row);
 }

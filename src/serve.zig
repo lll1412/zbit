@@ -2376,11 +2376,27 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
     const mode = std.meta.stringToEnum(agent.InjectMode, mode_str) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
     const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
-    self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
-        error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
-        else => return err,
+    const if_active = getBoolParam(ctx.params, "if_active");
+    if (ctx.params != null and ctx.params.?.contains("if_active") and if_active == null)
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active must be boolean");
+    const guarded = if_active orelse false;
+    const expected = getU64Param(ctx.params, "turn_id");
+    if (guarded and ctx.params.?.contains("turn_id") and (expected orelse 0) == 0)
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_id");
+    if (guarded and mode != .steer) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active requires steer");
+    const accepted = if (guarded)
+        self.session.steerIfActive(expected, op, text) catch |err| switch (err) {
+            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+            else => return err,
+        }
+    else blk: {
+        self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
+            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+            else => return err,
+        };
+        break :blk true;
     };
-    const res = try ctx.l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
+    const res = try ctx.l0.print("{{\"accepted\":{},\"mode\":\"{s}\"}}", .{ accepted, @tagName(mode) });
     defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -2434,6 +2450,16 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid scope; expected current_turn or whole_tree");
     };
     const target_sid = getStringParam(ctx.params, "session_id") orelse "";
+    if (ctx.params != null and ctx.params.?.contains("turn_id")) {
+        const tid = getU64Param(ctx.params, "turn_id") orelse 0;
+        if (tid == 0 or scope != .current_turn or
+            (target_sid.len != 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())))
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "turn_id requires current_turn on the root session");
+        const interrupted = self.session.interruptMatchingTurn(tid);
+        const res = try ctx.l0.print("{{\"interrupted\":{},\"scope\":\"current_turn\"}}", .{interrupted});
+        defer ctx.l0.free(res);
+        return rpcOk(ctx.l0, ctx.id, res);
+    }
     if (target_sid.len > 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())) {
         const outcome: agent.Session.ChildCancelOutcome = switch (scope) {
             .whole_tree => self.session.cancelChildSession(target_sid),
@@ -3414,6 +3440,7 @@ fn trySpawnAsyncRpc(
     stop_flag: *const std.atomic.Value(bool),
     async_group: *std.Io.Group,
     line: []const u8,
+    order_injection: *bool,
 ) !bool {
     if (!role.canMutate()) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, l0, line, .{ .ignore_unknown_fields = true }) catch return false;
@@ -3422,6 +3449,7 @@ fn trySpawnAsyncRpc(
     const obj = parsed.value.object;
     const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else return false else return false;
 
+    order_injection.* = std.mem.eql(u8, method_str, "turn/inject");
     const is_models_refresh = std.mem.eql(u8, method_str, "models/refresh");
     const is_session_compact = std.mem.eql(u8, method_str, "session/compact");
     if (!is_models_refresh and !is_session_compact) return false;
@@ -3628,17 +3656,21 @@ fn serverReaderTask(
         const copy = (reader.nextLine(io, l0, in_file) catch return) orelse return;
         defer l0.free(copy);
 
-        if (trySpawnAsyncRpc(io, l0, session, hub, role, out_file, write_mutex, stop_flag, &async_group, copy) catch false) {
+        var order_injection = false;
+        if (trySpawnAsyncRpc(io, l0, session, hub, role, out_file, write_mutex, stop_flag, &async_group, copy, &order_injection) catch false) {
             continue;
         }
-        const res = dispatcher.dispatchLine(l0, copy) catch |err| {
-            const err_frame = formatRpcError(l0, extractLooseRpcId(copy), RpcErrorCode.internal_error, @errorName(err)) catch return;
-            defer l0.free(err_frame);
-            writeFrameLocked(io, out_file, write_mutex, err_frame) catch return;
-            continue;
+        // Serialize admission and its reply with the event pump. A delta
+        // generated by the injected instruction cannot overtake its ACK.
+        if (order_injection) write_mutex.lock(io) catch return;
+        defer if (order_injection) write_mutex.unlock(io);
+        const res = dispatcher.dispatchLine(l0, copy) catch |err| RpcDispatchResult{
+            .response_json = formatRpcError(l0, extractLooseRpcId(copy), RpcErrorCode.internal_error, @errorName(err)) catch return,
         };
         defer l0.free(res.response_json);
-        writeFrameLocked(io, out_file, write_mutex, res.response_json) catch return;
+        if (order_injection) {
+            out_file.writeStreamingAll(io, res.response_json) catch return;
+        } else writeFrameLocked(io, out_file, write_mutex, res.response_json) catch return;
         if (res.should_stop) return;
     }
 }
@@ -3706,9 +3738,26 @@ fn serverEventPumpTask(
         }
         const line = serializeEventNotification(l0, wire_ev) catch return;
         defer l0.free(line);
+        // Root events carry no session id. Fence the sequence check and the
+        // write together: a session/new or resume response must never overtake
+        // an accepted notification from the previous session.
+        write_mutex.lock(io) catch return;
+        defer write_mutex.unlock(io);
         if (!(hub.publishWire(wire_ev, std.mem.trimEnd(u8, line, "\n")) catch return)) continue;
-        writeFrameLocked(io, out_file, write_mutex, line) catch return;
+        out_file.writeStreamingAll(io, line) catch return;
     }
+}
+
+test "an anonymous done queued before session/new cannot seal the next session's first turn" {
+    const a = std.testing.allocator;
+    var hub = SubscriptionHub.init(a, std.testing.io, 2);
+    defer hub.deinit();
+    const ev: agent.Event = .{ .seq = 12, .branch_generation = 0, .payload = .{ .done = .{ .turn_id = 1, .ok = true } } };
+    const line = try serializeEventNotification(a, ev);
+    defer a.free(line);
+    hub.resetSession(0, 13);
+    try std.testing.expect(!try hub.publishWire(ev, std.mem.trimEnd(u8, line, "\n")));
+    try std.testing.expectEqual(0, hub.core_seq);
 }
 
 fn writeSubagentLifecycleFields(w: *std.Io.Writer, lc: agent.SubagentLifecyclePayload) !void {
@@ -3771,7 +3820,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
 
     switch (ev.payload) {
         .turn_started => |st| {
-            try w.writer.print(",\"turn_id\":{d},\"client_op_id\":", .{st.turn_id});
+            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"client_op_id\":", .{st.turn_id});
             try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
             try w.writer.writeAll(",\"prompt\":");
             try std.json.Stringify.encodeJsonString(st.prompt, .{}, &w.writer);
@@ -3792,6 +3841,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try w.writer.print(",\"attempt_id\":{d},\"reason\":\"{s}\"", .{ ad.attempt_id, @tagName(ad.reason) });
         },
         .tool_start => |ts| {
+            if (ts.tool_index) |idx| try w.writer.print(",\"tool_index\":{d}", .{idx});
             try w.writer.writeAll(",\"call_id\":");
             try std.json.Stringify.encodeJsonString(ts.call_id, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");
@@ -3802,6 +3852,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             }
         },
         .tool_end => |te| {
+            if (te.tool_index) |idx| try w.writer.print(",\"tool_index\":{d}", .{idx});
             try w.writer.writeAll(",\"call_id\":");
             try std.json.Stringify.encodeJsonString(te.call_id, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");
@@ -3881,6 +3932,11 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
         },
         .done => |d| {
             try w.writer.print(",\"turn_id\":{d},\"ok\":{}", .{ d.turn_id, d.ok });
+            if (d.client_op_id.len > 0) {
+                try w.writer.writeAll(",\"client_op_id\":");
+                try std.json.Stringify.encodeJsonString(d.client_op_id, .{}, &w.writer);
+            }
+            if (d.summary_json.len > 0) try w.writer.print(",\"turn_summary\":{s}", .{d.summary_json});
             if (d.err_msg.len > 0) {
                 try w.writer.writeAll(",\"err_msg\":");
                 try std.json.Stringify.encodeJsonString(d.err_msg, .{}, &w.writer);
@@ -4033,6 +4089,32 @@ test "V3-Model 3: atomic snapshot_at_seq=H and paged catching_up until core_seq"
     defer p5.deinit(gpa);
     try std.testing.expectEqual(SubscriberState.online, p5.state);
     try std.testing.expectEqual(@as(u64, 10), p5.cursor);
+}
+
+test "guarded steering cannot enqueue behind a sealed or different turn" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(a);
+    var ext = try agent.ExtManager.load(a, io, "/tmp/zbit_guarded_steer", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(a, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(a, io, 16);
+    defer hub.deinit();
+    var ctrl = RpcDispatcher{ .session = session, .hub = &hub, .role = .controller };
+    const req =
+        \\{"jsonrpc":"2.0","id":2,"method":"turn/inject","params":{"mode":"steer","if_active":true,"turn_id":7,"text":"check"}}
+    ;
+    for ([_]u64{ 7, 8, 7 }, 0..) |turn, i| {
+        session.active_turn_id = turn;
+        session.turn_active_for_steer = i != 0;
+        const res = try ctrl.dispatchLine(a, req);
+        defer a.free(res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res.response_json, if (i == 2) "\"accepted\":true" else "\"accepted\":false") != null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), session.steer_queue.items.len);
+    }
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {
@@ -6592,6 +6674,41 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     const bad = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\",\"params\":{\"scope\":\"bogus\"}}");
     defer gpa.free(bad.response_json);
     try std.testing.expect(std.mem.indexOf(u8, bad.response_json, "-32602") != null);
+
+    const stale = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{"scope":"current_turn","turn_id":42}}
+    );
+    defer gpa.free(stale.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, stale.response_json, "\"interrupted\":false") != null);
+    const started_json = try serializeEventNotification(gpa, .{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{ .turn_started = .{ .turn_id = 42, .client_op_id = "tui-test", .prompt = "test" } },
+    });
+    defer gpa.free(started_json);
+    try std.testing.expect(std.mem.indexOf(u8, started_json, "\"targeted_interrupt\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, started_json, "\"targeted_steer\":true") != null);
+    {
+        sess.active_turn_id = 42;
+        defer sess.active_turn_id = 0;
+        const token = sess.cancel_scope.beginEpoch(io, 0);
+        defer sess.cancel_scope.clearActiveEpoch(io, token.epoch);
+        const request = try gpa.print(
+            \\{{"jsonrpc":"2.0","id":5,"method":"turn/interrupt","params":{{"session_id":"{s}","scope":"current_turn","turn_id":42}}}}
+        , .{sess.sessionId()});
+        defer gpa.free(request);
+        const root = try admin.dispatchLine(gpa, request);
+        defer gpa.free(root.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, root.response_json, "\"interrupted\":true") != null);
+        try std.testing.expect(token.isCancelled());
+    }
+    const early = try serializeEventNotification(gpa, .{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{ .done = .{ .ok = false, .turn_id = 1, .client_op_id = "tui-test" } },
+    });
+    defer gpa.free(early);
+    try std.testing.expect(std.mem.indexOf(u8, early, "\"client_op_id\":\"tui-test\"") != null);
 
     // Enqueue a follow-up so cancel_scope has a queued epoch, then interrupt current_turn (must NOT cancel queued epoch)
     try sess.pushCommand(.{ .inject = .{ .client_op_id = "fu_1", .mode = .follow_up, .text = "queued" } });

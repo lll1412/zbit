@@ -516,6 +516,15 @@ pub const ThemeTokens = struct {
         return self.fg_secondary;
     }
 
+    /// A single soft crest follows the leading edge, then settles back to ink.
+    /// Older columns lead the newest ones by a few milliseconds.
+    pub fn streamInk(self: ThemeTokens, age_ms: u32, behind: u16) vaxis.Color {
+        const phase = age_ms +| @as(u32, behind) * 5;
+        if (phase >= 120 or self.mode == .no_color) return self.fg_primary;
+        const strength = if (phase < 24) 32 + phase else (120 - phase) * (120 - phase) * 56 / (96 * 96);
+        return mixRgbColor(self.fg_primary, self.accent, strength, 100);
+    }
+
     pub fn pulse(self: ThemeTokens, role: enum { thinking, tool, composer, sidebar }, phase: u32) vaxis.Color {
         const base = switch (role) {
             .thinking, .composer => self.accent_alt,
@@ -1289,7 +1298,8 @@ pub const Layout = struct {
     pub const batch_drain_max_events: usize = 64;
     pub const frame_interval_ns: i96 = std.time.ns_per_s / 60;
     pub const frame_tick_ms: i64 = 16;
-    pub const shimmer_tick_divisor: u8 = 7;
+    pub const activity_tick_ms: i64 = 150;
+    pub const shimmer_tick_divisor: u8 = @intCast(@divTrunc(activity_tick_ms, frame_tick_ms));
     pub const max_code_tokens_per_line: usize = 128;
     pub const max_inline_spans_per_line: usize = 64;
     pub const queue_visible_rows: usize = 4;

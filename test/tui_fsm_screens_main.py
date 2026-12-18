@@ -250,10 +250,14 @@ class Screen:
     def slash_popup(self) -> bool:
         if self.comp is None or not self.comp.startswith("/"):
             return False
-        if " " in self.comp or "\n" in self.comp:
+        if "\n" in self.comp:
             return False
         if self.layout == "focus":
+            # A failed command search can contain spaces. The Commands header
+            # distinguishes it from an argument picker or a plain draft.
             return "/" not in self.comp[1:] and bool(_SLASH_HDR.search(self.text))
+        if " " in self.comp:
+            return False
         if _SLASH_HDR.search(self.text):
             return True
         # In classic layout, 0-match `/unknown` (`composer == .sx`) suppresses the popup box unless dismissed.

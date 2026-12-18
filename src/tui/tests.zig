@@ -532,6 +532,29 @@ test "sanitizeTerminalText strips dangerous CSI and OSC terminal escapes" {
     try std.testing.expectEqualStrings("hello red world\n!", clean);
 }
 
+test "Tab completes every builtin with exactly one space and the cursor after it" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |focus| {
+        var h = try TestRenderHarness.init(gpa, std.testing.io, 100, 30);
+        defer h.deinit();
+        h.state.focus_layout = focus;
+        h.state.active_supports_reasoning = true;
+        for (BUILTIN_SLASH_COMMANDS) |spec| {
+            const name = if (focus and spec.id == .fork) "rewind" else spec.name;
+            const expected = try gpa.print("/{s} ", .{name});
+            defer gpa.free(expected);
+            try state_mod.insertSanitizedText(gpa, &h.state, expected[0 .. expected.len - 1]);
+            try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.tab });
+            try std.testing.expectEqualStrings(expected, h.state.composer.items);
+            try std.testing.expectEqual(expected.len, h.state.cursor);
+            try std.testing.expect(!h.state.should_quit and !h.state.isModalOpen());
+            try std.testing.expect(!isSlashPopupOpen(&h.state));
+            try std.testing.expectEqual(slashCmdHasArgPicker(spec.id), state_mod.isSlashArgPopupOpen(&h.state));
+            h.state.clearComposerDraft(gpa);
+        }
+    }
+}
+
 test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P toggle" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -711,7 +734,11 @@ test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message displ
     var null_buf: [64]u8 = undefined;
     var null_w: std.Io.Writer = .fixed(&null_buf);
     defer vx.deinit(gpa, &null_w);
-    var client = serve.Client.connectFd(gpa, io, -1);
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    var client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer client.deinit();
 
     // 1. Insert Chinese text + fullwidth comma + typo character, then backspace full UTF-8 codepoint
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '你', .text = "你" });
@@ -734,7 +761,7 @@ test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message displ
     try std.testing.expectEqualStrings("你好说世界 完成，", state.composer.items);
 
     // 2. Sending prompt records .user_message in timeline BEFORE AI text_delta
-    sendPromptRpc(gpa, &client, "你好，测试", &state) catch {};
+    try sendPromptRpc(gpa, &client, "你好，测试", &state);
     try std.testing.expect(state.md.lines.items.len >= 2);
     try std.testing.expectEqual(LineKind.user_message, state.md.lines.items[0].kind);
     try std.testing.expectEqualStrings("> 你好，测试", state.md.lines.items[0].text);
@@ -974,6 +1001,22 @@ test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts
     const ack_json = try std.fmt.bufPrint(&ack_buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"session_resolved\":true}}}}", .{ack_id});
     try handleRpcEvent(gpa, &state, &live_client, ack_json);
     try std.testing.expect(state.pending_approval == null);
+}
+
+test "a growing Chinese paragraph never rewinds to the space after an English word" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "API 这段中文", "API 这段中文正在生成", "API **这段中文正在生成**" }) |text| {
+        const spans = try parseInlineMarkdown(gpa, text);
+        defer gpa.free(spans);
+        const rows = try wrapSpansToWidth(gpa, spans, 12);
+        defer freeWrappedSpanRows(gpa, rows);
+        if (rows[0].len == 1) {
+            try std.testing.expectEqualStrings("API 这段中文", rows[0][0].text);
+        } else {
+            try std.testing.expectEqualStrings("API ", rows[0][0].text);
+            try std.testing.expectEqualStrings("这段中文", rows[0][1].text);
+        }
+    }
 }
 
 test "wrapSpansToWidth preserves inline styles across CJK and ASCII wraps, plus tool blocks and mouse scroll" {
@@ -2727,12 +2770,13 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
     h.state.cursor = h.state.composer.items.len;
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
-    try std.testing.expectEqualStrings("steer injected", h.state.notice());
+    try std.testing.expect(h.state.req_turn_inject != null);
 
     var rbuf: [4096]u8 = undefined;
     const steer_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"method\":\"turn/inject\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"mode\":\"steer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"if_active\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "pivot to tests") != null);
 
     // 2. Resuming with unknown_calls renders warning banner + Status line, and /reconcile dispatches outcome/reconcile
@@ -3368,7 +3412,9 @@ test "A10 Alt+Enter while running queues with the non-default mode; Esc returns 
     var null_buf: [64]u8 = undefined;
     var null_w: std.Io.Writer = .fixed(&null_buf);
     defer vx.deinit(gpa, &null_w);
-    var client = serve.Client.connectFd(gpa, io, -1);
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
 
     // Not running: Alt+Enter stays a newline.
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'x', .text = "x" });
@@ -5259,6 +5305,177 @@ test "P1-03: expanded live thinking + changed_files renders footer after live ta
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, footer_txt, "src/failed.zig"));
 }
 
+test "fresh ink follows a line break, leaves history alone and settles without holding text" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 20);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.is_running = true;
+    st.md.clock_override_ms = 100;
+    const ink = st.tokens().fg_primary;
+    try st.md.appendUserMessage(gpa, "stream");
+    try st.md.feedText(gpa, "history\n");
+    try st.pacer.enqueueText(gpa, "甲乙丙丁\n戊己\n");
+    try std.testing.expect(try st.pacer.stepDrain(gpa, &st.md, false));
+    try h.render();
+    const screen = &h.vx.screen;
+    const history = (try findRowContaining(gpa, screen, "history")).?;
+    const first = (try findRowContaining(gpa, screen, "甲乙丙丁")).?;
+    try std.testing.expect((try findCellAtText(gpa, screen, history, "history")).?.style.fg.eql(ink));
+    const left = (try findCellAtText(gpa, screen, first, "甲")).?.style;
+    const right = (try findCellAtText(gpa, screen, first, "丁")).?.style;
+    try std.testing.expect(!left.fg.eql(right.fg) and !right.fg.eql(ink));
+
+    st.md.clock_override_ms = 150;
+    try std.testing.expect(try st.pacer.stepDrain(gpa, &st.md, false));
+    try std.testing.expect(!st.pacer.hasPending());
+    try h.render();
+    const second = (try findRowContaining(gpa, screen, "戊己")).?;
+    try std.testing.expect(second > first);
+    const changed = (try findCellAtText(gpa, screen, first, "丁")).?.style;
+    try std.testing.expect(!changed.fg.eql(right.fg) and changed.bg.eql(right.bg));
+    try std.testing.expect(!(try findCellAtText(gpa, screen, second, "戊")).?.style.fg.eql(ink));
+    try std.testing.expect(st.pacer.glow.next_ns != 0);
+
+    st.md.clock_override_ms = 280;
+    try h.render();
+    try std.testing.expectEqual(@as(i64, 0), st.pacer.glow.next_ns);
+    try std.testing.expect((try findCellAtText(gpa, screen, first, "甲乙丙丁")).?.style.fg.eql(ink));
+    try std.testing.expect((try findCellAtText(gpa, screen, second, "戊己")).?.style.fg.eql(ink));
+}
+
+test "stream glow stays on a short reply when the receipt and child cards arrive" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |with_child| {
+        for ([_]bool{ false, true }) |finish_before_drain| {
+            var h = try TestRenderHarness.init(a, std.testing.io, 80, 28);
+            defer h.deinit();
+            const st = &h.state;
+            st.focus_layout = true;
+            st.stream_pacing_enabled = true;
+            st.md.clock_override_ms = 100;
+            const ink = st.tokens().fg_primary;
+            try rpcEvent(&h,
+                \\{"method":"event","params":{"type":"turn_started","prompt":"short","turn_id":1}}
+            );
+            if (with_child) try rpcEvent(&h,
+                \\{"method":"event","params":{"type":"subagent_started","child_session_id":"worker-1","parent_session_id":"root","role":"coder","objective":"child-work","status":"running"}}
+            );
+            try rpcEvent(&h,
+                \\{"method":"event","params":{"type":"text_delta","text":"Zyx"}}
+            );
+            const done =
+                \\{"method":"event","params":{"type":"done","ok":true,"turn_id":1,"turn_summary":{"model":"fast-model","elapsed_ms":420,"tok_per_sec":33}}}
+            ;
+            if (finish_before_drain) try rpcEvent(&h, done);
+            try std.testing.expect(try st.pacer.stepDrain(a, &st.md, false));
+            try std.testing.expect(!st.pacer.hasPending());
+            const screen = &h.vx.screen;
+            var live_row: ?u16 = null;
+            if (!finish_before_drain) {
+                try h.render();
+                live_row = (try findRowContaining(a, screen, "Zyx")).?;
+                if (with_child) try std.testing.expect(live_row.? < (try findRowContaining(a, screen, "child-work")).?);
+                st.md.clock_override_ms = 140;
+                try rpcEvent(&h, done);
+            }
+            try h.render();
+            const reply = (try findRowContaining(a, screen, "Zyx")).?;
+            if (live_row) |row| try std.testing.expectEqual(row, reply);
+            const receipt = (try findRowContaining(a, screen, "fast-model")).?;
+            try std.testing.expect(reply < receipt);
+            if (with_child) try std.testing.expect(receipt < (try findRowContaining(a, screen, "child-work")).?);
+            const meta = (try findCellAtText(a, screen, receipt, "fast-model")).?.style.fg;
+            try std.testing.expect(!(try findCellAtText(a, screen, reply, "Zyx")).?.style.fg.eql(ink));
+            try std.testing.expect(st.pacer.glow.next_ns != 0);
+            st.md.clock_override_ms = 280;
+            try h.render();
+            try std.testing.expect((try findCellAtText(a, screen, reply, "Zyx")).?.style.fg.eql(ink));
+            try std.testing.expect((try findCellAtText(a, screen, receipt, "fast-model")).?.style.fg.eql(meta));
+            try std.testing.expectEqual(0, st.pacer.glow.next_ns);
+        }
+    }
+}
+
+test "keyboard focus follows the child card below a wrapped live tail" {
+    const a = std.testing.allocator;
+    var h = try TestRenderHarness.init(a, std.testing.io, 48, 26);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    try rpcEvent(&h,
+        \\{"method":"event","params":{"type":"turn_started","prompt":"short","turn_id":1}}
+    );
+    try st.upsertSubagent(a, .{ .session_id = "c123", .role = "coder", .objective = "card target", .status = .running });
+    try st.md.feedReply(a, "partial");
+    try h.render();
+    try st.md.feedReply(a, " reply that wraps onto multiple lines before the first newline arrives");
+    try h.render();
+    try std.testing.expect(st.row_cache.tail_rows.len >= 2);
+    try std.testing.expect(layout.focusStep(st, -1));
+    const key = layout.subagentFoldKey("c123");
+    try std.testing.expectEqual(key, st.focus_key.?);
+    try std.testing.expectEqual(key, st.scroll_anchor.?.block_id);
+    try std.testing.expect(try layout.focusToggle(a, st));
+    try h.render();
+    try std.testing.expect((try findRowContaining(a, &h.vx.screen, "session c123")) != null);
+}
+
+test "a stream glow never survives manual scroll, motion opt-out or transcript reset" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 20);
+    defer h.deinit();
+    const st = &h.state;
+    st.md.clock_override_ms = 100;
+    st.is_running = true;
+    try st.md.appendUserMessage(gpa, "stream");
+    for (0..3) |i| {
+        try st.pacer.enqueueText(gpa, "字");
+        try std.testing.expect(try st.pacer.stepDrain(gpa, &st.md, false));
+        try h.render();
+        try std.testing.expect(st.pacer.glow.next_ns > 0);
+        switch (i) {
+            0 => st.auto_scroll = false,
+            1 => st.shimmer_enabled = false,
+            else => st.pacer.clearRetainingCapacity(),
+        }
+        try h.render();
+        try std.testing.expectEqual(@as(i64, 0), st.pacer.glow.next_ns);
+        try std.testing.expectEqual(@as(usize, 0), st.pacer.glow.len);
+        st.auto_scroll = true;
+        st.shimmer_enabled = true;
+    }
+}
+
+test "streaming advances one stable row per paint and respects the reader's scroll position" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 18);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "stream");
+    for (0..20) |_| try h.state.md.feedText(gpa, "earlier\n");
+    try h.render();
+    try std.testing.expect(h.state.pacer.columns > 0 and h.state.pacer.columns < 60);
+    try h.state.pacer.enqueueText(gpa, "a\nb\nc\nd\ne\nf\n");
+    for (0..6) |_| {
+        const before = h.state.timeline_vp.scroll_offset;
+        try std.testing.expect(try h.state.pacer.stepDrain(gpa, &h.state.md, false));
+        try h.render();
+        try std.testing.expectEqual(before + 1, h.state.timeline_vp.scroll_offset);
+    }
+    try std.testing.expect(!h.state.pacer.hasPending());
+    h.state.auto_scroll = false;
+    h.state.timeline_vp.scroll_offset = 4;
+    try h.render();
+    for (0..48) |_| try h.state.pacer.enqueueText(gpa, "more\n");
+    while (try h.state.pacer.stepDrain(gpa, &h.state.md, false)) {
+        try h.render();
+        try std.testing.expectEqual(@as(usize, 4), h.state.timeline_vp.scroll_offset);
+    }
+}
+
 test "paced text stays on the same row across stats, done and the last commit" {
     const gpa = std.testing.allocator;
     var h = try TestRenderHarness.init(gpa, std.testing.io, 100, 28);
@@ -5351,7 +5568,7 @@ test "P1-04: reasoning_delta -> turn_stats -> done preserves final line & segmen
 
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"wal write failed\"}}");
     try std.testing.expectEqual(@as(usize, 0), h.state.md.active_tool_count);
-    try std.testing.expectEqual(@as(usize, 0), h.state.md.active_tool_map.count());
+    try std.testing.expectEqual(@as(usize, 0), h.state.md.active_tools.items.len);
     var saw_tool_err = false;
     for (h.state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);
@@ -5361,7 +5578,7 @@ test "P1-04: reasoning_delta -> turn_stats -> done preserves final line & segmen
     try h.render();
 }
 
-test "P1-05: steer flushes pacer before user steer message and rolls back history on inject error" {
+test "P1-05: accepted steer flushes pacer before the prompt and failed inject preserves history" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -5375,6 +5592,7 @@ test "P1-05: steer flushes pacer before user steer message and rolls back histor
 
     h.state.stream_pacing_enabled = true;
     try sendPromptRpc(gpa, &h.client, "initial task", &h.state);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"turn_started\",\"turn_id\":1,\"prompt\":\"initial task\"}}");
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"text\":\"assistant buffered part\"}}");
     try std.testing.expect(h.state.pacer.hasPending());
 
@@ -5382,6 +5600,10 @@ test "P1-05: steer flushes pacer before user steer message and rolls back histor
     try h.state.composer.appendSlice(gpa, "steer correction");
     h.state.cursor = h.state.composer.items.len;
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try std.testing.expectEqual(@as(usize, 1), h.state.historyLen());
+    const accepted = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{h.state.req_turn_inject.?});
+    defer gpa.free(accepted);
+    try handleRpcEvent(gpa, &h.state, &h.client, accepted);
 
     var asst_idx: ?usize = null;
     var steer_idx: ?usize = null;
@@ -5393,13 +5615,18 @@ test "P1-05: steer flushes pacer before user steer message and rolls back histor
     try std.testing.expect(asst_idx.? < steer_idx.?);
     try std.testing.expectEqual(@as(usize, 2), h.state.history.items.len);
 
-    // turn/inject failure rolls back tentative steer history entry
+    // A rejected injection never becomes a history entry or a submitted prompt.
+    try h.state.composer.appendSlice(gpa, "rejected");
+    h.state.cursor = h.state.composer.items.len;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
     const inj_id = h.state.req_turn_inject.?;
     const err_json = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"not running\"}}}}", .{inj_id});
     defer gpa.free(err_json);
     try handleRpcEvent(gpa, &h.state, &h.client, err_json);
-    try std.testing.expectEqual(@as(usize, 1), h.state.history.items.len);
+    try std.testing.expectEqual(@as(usize, 2), h.state.history.items.len);
     try std.testing.expectEqualStrings("initial task", h.state.history.items[0]);
+    try std.testing.expectEqualStrings("steer correction", h.state.history.items[1]);
+    try std.testing.expectEqualStrings("rejected", h.state.composer.items);
 }
 
 test "P1-07: ScrollAnchor keeps reading position anchored across fold toggle above and terminal resize" {
@@ -6857,10 +7084,7 @@ const Conf = struct {
         } else if (comp.findActiveSlashArgContext(text) != null) {
             r.composer = .arg;
             r.dismissed = s.slash_arg_dismissed;
-        } else if (text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null and
-            std.mem.indexOfScalar(u8, text, '\n') == null and
-            (!focus or std.mem.indexOfScalar(u8, text[1..], '/') == null))
-        {
+        } else if (state_mod.isSlashMenuDraft(s)) {
             var matches: [BUILTIN_SLASH_COMMANDS.len]comp.SlashCommandSpec = undefined;
             const n = if (focus) state_mod.CommandMenu.collect(s).len else comp.filterSlashCommands(text, &matches);
             if (std.mem.trimStart(u8, text, "/").len == 0) {
@@ -7132,7 +7356,8 @@ const Conf = struct {
     }
 
     /// Applies `e`, then performs the environment follow-ups the model abstracts away
-    /// (clipboard request, the session/turns response). Returns the observed side effect.
+    /// (clipboard request, successful injection, session/turns response).
+    /// Returns the observed side effect.
     fn run(c: *Conf, e: fsm.Event) !ConfFx {
         const s = &c.h.state;
         if (!(s.panel.open or s.rewind_panel_open or s.agents_modal_open)) s.panel.config_vp.selected = 0;
@@ -7147,6 +7372,17 @@ const Conf = struct {
             try c.applyEvent(e);
         } else try c.applyEvent(e);
         c.drain();
+        // The abstract running phase begins with the server's start event.
+        if (s.awaiting_turn_start) {
+            try c.eventEnvelope("{{\"type\":\"turn_started\",\"turn_id\":{d}}}", .{s.md.last_done_turn + 1});
+            c.drain();
+        }
+        // The abstract turn_inject transition models an accepted steer. The
+        // delayed, declined and failed replies have separate RPC/PTY tests.
+        if (s.req_turn_inject) |id| {
+            try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true,\"mode\":\"steer\"}}}}", .{id});
+            c.drain();
+        }
         if (s.req_session_turns != null) {
             try c.deliverTurns();
             c.drain();
@@ -8532,7 +8768,8 @@ fn expectIssue60ApprovalRendered(
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const row_1 = 1;")) != null);
 
     if (expect_more) {
-        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "more lines")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "还有 ")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "more lines")) == null);
         const omitted_line = try gpa.print("const row_{d} = {d};", .{ line_count, line_count });
         defer gpa.free(omitted_line);
         try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, omitted_line));
@@ -8641,7 +8878,8 @@ test "issue #60: focus_layout 87x31 13 diff lines with truncated=true or 2 hunks
         try h.render();
         try expectIssue60ApprovalRendered(gpa, &h, 901, 13, false);
         try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const row_13 = 13;")) != null);
-        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… diff truncated")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… 文件差异已截断")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "diff truncated")) == null);
     }
 
     // 2. Home (top_hdr_rows = 0): 2 hunks totaling 13 lines (6 + 7) => unified_rows == 14

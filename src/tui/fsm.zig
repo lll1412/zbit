@@ -1962,7 +1962,7 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .alt_enter, .ch_s => {
-                    if (!running or (s.attach and !s.aprev)) return one(s, .none);
+                    if (s.phase != .running or (s.attach and !s.aprev)) return one(s, .none);
                     s.queue -= 1;
                     s.qact = .follow;
                     s.hist = true;
@@ -1975,7 +1975,7 @@ fn mainKey(s0: State, e: Event) Out {
                         return one(s, .none);
                     }
                     if (s.qact == .steer) {
-                        if (!running or (s.attach and !s.aprev)) return one(s, .none);
+                        if (s.phase != .running or (s.attach and !s.aprev)) return one(s, .none);
                         s.queue -= 1;
                         s.qact = .follow;
                         s.hist = true;
@@ -2073,16 +2073,14 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .tab => {
-                    if (s.composer == .s1) {
-                        var t = s;
-                        t.composer = if (focus or s.subag or s.child) .s1o else .text;
-                        return one(t, .none);
-                    }
                     var t = s;
-                    t.composer = .s1o;
-                    o.add(.{ .s = canon(t), .pick = true });
                     t.composer = .text;
+                    // The first item of "/" has no inline argument list.
+                    if (s.composer == .s1) return one(t, .none);
                     o.add(.{ .s = canon(t), .pick = true });
+                    // Menu-only actions such as /width retain their picker
+                    // after Tab inserts the space. Esc still belongs to it.
+                    if (focus) o.add(.{ .s = canon(s), .pick = true });
                     t.composer = .arg;
                     t.dismissed = false;
                     o.add(.{ .s = canon(t), .pick = true });
@@ -2185,7 +2183,7 @@ fn mainKey(s0: State, e: Event) Out {
             },
             .up, .down, .tab => return one(s, .none),
             .ch_s => {
-                if (running) {
+                if (s.phase == .running) {
                     s.queue -= 1;
                     s.hist = true;
                     return one(s, .turn_inject);
@@ -2409,6 +2407,7 @@ fn submitMode(s0: State, steer_override: bool) Out {
     if (s.attach and !s.aprev) return one(s, .none); // "Importing image, try again shortly"
     if (isRunning(s)) {
         if (steer_override) {
+            if (s.phase == .interrupting) return one(s, .none);
             var o = Out.empty();
             var t = s;
             t.composer = .empty;
@@ -2471,8 +2470,14 @@ fn typed(s0: State, e: Event) Out {
                 return one(s, .none);
             }
             if (e == .space) {
-                s.composer = .text;
-                return one(s, .none);
+                // In the workbench a space after the slash is an empty menu search.
+                s.composer = if (focus) .s1o else .text;
+                o.add(.{ .s = canon(s) });
+                if (focus) {
+                    s.composer = .text;
+                    o.add(.{ .s = canon(s), .pick = true }); // inserted before slash
+                }
+                return o;
             }
             if (e == .ch_at) {
                 var t = s;
@@ -2521,6 +2526,7 @@ fn typed(s0: State, e: Event) Out {
                 o.add(.{ .s = canon(t) });
                 t.composer = .arg;
                 o.add(.{ .s = canon(t), .pick = true }); // "/model" + space -> argument picker
+                if (focus) o.add(.{ .s = canon(s), .pick = true }); // "/width " stays in the menu
                 return o;
             } else if (e == .ch_at) {
                 var t = s;
@@ -2554,7 +2560,7 @@ fn typed(s0: State, e: Event) Out {
             }
         },
         .sx => {
-            if (e == .space or (e == .ch_slash and focus)) {
+            if ((e == .space and !focus) or (e == .ch_slash and focus)) {
                 s.composer = .text;
                 return one(s, .none);
             }
@@ -2795,6 +2801,12 @@ fn composerSubmit(s: State, steer_override: bool) Out {
             addSlashMenuOutcomes(&o, s, true);
             const u = unknownSlashEnter(s, steer_override);
             for (u.slice()) |sc| o.add(.{ .s = sc.s, .fx = sc.fx, .pick = true });
+            // Moving the highlight on a bare "/" also projects to s1o. During
+            // a turn, Alt+Enter submits that unchanged draft just as in s1.
+            if (steer_override) {
+                const sub = submitMode(s, true);
+                for (sub.slice()) |sc| o.add(.{ .s = sc.s, .fx = sc.fx, .pick = true });
+            }
             return o;
         },
         .arg => {
@@ -2872,8 +2884,13 @@ fn pasteStep(s0: State) Out {
         },
         .s1, .s1o, .sx => {
             // "pasted text" contains a space: "/modelpasted text" vs "/model pasted text"
+            if (s.layout == .focus) {
+                var search = s;
+                search.composer = .sx;
+                o.add(.{ .s = canon(search) });
+            }
             s.composer = .text;
-            o.add(.{ .s = canon(s) });
+            o.add(.{ .s = canon(s), .pick = s.layout == .focus });
             if (s0.composer == .s1o) {
                 var t = s;
                 t.composer = .arg;

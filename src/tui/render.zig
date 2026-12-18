@@ -162,6 +162,80 @@ fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, token
     }
 }
 
+// Only touch the live answer's last two rows. Reading the already painted
+// cells keeps wrapping, terminal grapheme widths, links and hit areas intact.
+fn paintStreamGlow(
+    body: vaxis.Window,
+    tokens: ThemeTokens,
+    state: *TuiAppState,
+    fresh: bool,
+    scroll: usize,
+    banner: u16,
+    marker_x: u16,
+    card_x: u16,
+    card_w: u16,
+) void {
+    const glow = &state.pacer.glow;
+    if (!fresh and glow.len == 0) return;
+    const cache = &state.row_cache;
+    const end = layout.cacheTotalRows(cache) -| cache.footer_rows.len;
+    const now = state.md.clock_override_ms orelse nowTuiMs(state.io_opt orelse return);
+    if (fresh) {
+        // A soft wrap can finish the previous row and start the next in
+        // the same paint. Never replay the rest of a catch-up batch.
+        const wrapped = glow.edge != null and glow.edge.?.row == end -| 2;
+        var idx = @max(scroll, if (wrapped) end -| 2 else end -| 1);
+        while (idx < end) : (idx += 1) {
+            const vr = layout.cacheVisualRowAt(cache, idx);
+            const left = switch (vr.vkind) {
+                .paragraph => card_x,
+                .heading => card_x +| body.gwidth(vr.prefix),
+                .list_item => marker_x +| body.gwidth(vr.prefix),
+                .code_line => card_x +| layout.codeStartCol(vr.code_gutter_w),
+                else => continue,
+            };
+            const y: u16 = @intCast(idx - scroll + banner);
+            var right = card_x +| (if (vr.vkind == .code_line) card_w -| 2 else @min(card_w, layout.prose_max_cols));
+            while (right > left) : (right -= 1) {
+                const cell = body.readCell(right - 1, y) orelse break;
+                if (!std.mem.eql(u8, cell.char.grapheme, " ") and cell.char.grapheme.len != 0) break;
+            }
+            glow.add(idx, left, right, now);
+        }
+    }
+
+    var live: usize = 0;
+    for (glow.bands[0..glow.len]) |b| {
+        const age = now - b.at_ms;
+        if (age < 0 or age >= 120 or b.row < @max(scroll, end -| 2) or b.row >= end) continue;
+        switch (layout.cacheVisualRowAt(cache, b.row).vkind) {
+            .paragraph, .heading, .list_item, .code_line => {},
+            else => continue,
+        }
+        const y: u16 = @intCast(b.row - scroll + banner);
+        var tinted = false;
+        var x = b.left;
+        while (x < b.right) : (x += 1) {
+            var cell = body.readCell(x, y) orelse continue;
+            if (cell.link.uri.len != 0 or !cell.style.fg.eql(tokens.fg_primary) or
+                cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " ")) continue;
+            const ink = tokens.streamInk(@intCast(age), b.right - 1 - x);
+            if (ink.eql(cell.style.fg)) continue;
+            cell.style.fg = ink;
+            body.writeCell(x, y, cell);
+            tinted = true;
+        }
+        if (tinted) {
+            glow.bands[live] = b;
+            live += 1;
+        }
+    }
+    glow.len = live;
+    // Let regular token paints carry the effect. Between deltas, schedule
+    // only the short fade, without introducing another timer or thread.
+    if (live != 0) glow.next_ns = (now + 20) * std.time.ns_per_ms;
+}
+
 /// A decode speed needs at least a quarter second of streaming behind it; a ten-token
 /// tool-call reply that took a millisecond would read "~10000 tok/s". `tokens / speed` is the
 /// sample length in seconds, so `tokens * 4 < speed` means it was shorter than 0.25 s.
@@ -304,19 +378,243 @@ fn paintFoldTree(body: vaxis.Window, tokens: ThemeTokens, vr: VisualRow, row: u1
     body.writeCell(x, row, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = style });
 }
 
+const LiveStep = struct {
+    label: []const u8,
+    detail: []const u8 = "",
+    kind: enum { thought, tool, command } = .tool,
+    symbol: ?[]const u8 = null,
+    failed: bool = false,
+};
+
+fn oneLine(fa: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const clean = try theme.sanitizeTerminalText(fa, text);
+    std.mem.replaceScalar(u8, clean, '\n', ' ');
+    std.mem.replaceScalar(u8, clean, '\t', ' ');
+    return std.mem.trim(u8, clean, " ");
+}
+
+fn toolStep(fa: std.mem.Allocator, lang: theme.Language, step: *const md_mod.RenderedLine) !LiveStep {
+    const shell = md_mod.isShellToolName(step.text);
+    const target = if (std.mem.eql(u8, step.text, "todo") and std.mem.startsWith(u8, step.tool_target, "{")) "" else step.tool_target;
+    const clean = try oneLine(fa, target);
+    const failed = step.kind == .tool_err;
+    const action = md_mod.toolAction(lang, step.text);
+    const label = if (step.kind == .tool_running) action else if (step.cancelled)
+        lang.text("Cancelled", "已取消")
+    else if (failed)
+        (if (shell) lang.text("Command failed", "命令失败") else try lang.print(fa, "{s} failed", "{s}失败", .{action}))
+    else if (shell)
+        lang.text("Command finished", "命令完成")
+    else if (std.mem.eql(u8, step.text, "read"))
+        lang.text("Read", "已读取")
+    else
+        try lang.print(fa, "{s} finished", "{s}完成", .{action});
+    const detail = if (failed and step.exit_code != null)
+        try lang.print(fa, "{s} · exit {d}", "{s} · 退出码 {d}", .{ clean, step.exit_code.? })
+    else
+        clean;
+    return .{ .label = label, .detail = detail, .kind = if (shell) .command else .tool, .failed = failed };
+}
+
+// One row per turn. Read the current operation from the transcript at paint
+// time: changing a spinner or appending a delta never invalidates history.
+fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, number: usize) !LiveStep {
+    const lang = state.language();
+    const m = md.metricsFor(number) orelse return .{ .label = "" };
+    // A steer creates another prompt inside the same server turn. Only
+    // the most recent prompt can own the live marker and any pending input.
+    if (m.outcome == null and number != md.turn_starts.items.len)
+        return .{ .symbol = "↳", .label = lang.text("Continued below", "已在下方继续") };
+    const working: LiveStep = .{ .label = lang.text("Working", "处理中") };
+    switch (state.turnPhase(m)) {
+        .stopping => return .{ .label = lang.text("Stopping", "正在停止") },
+        .ended => return switch (m.outcome.?) {
+            .completed => .{ .label = lang.text("Reply complete", "回复完成"), .symbol = Glyph.done },
+            .failed => .{ .label = lang.text("Turn failed", "本轮出错"), .symbol = Glyph.failed, .failed = true },
+            .interrupted => .{ .label = lang.text("Stopped", "已停止"), .symbol = "■" },
+        },
+        .waiting => {
+            if (state.pending_approval) |*pa| {
+                const action = md_mod.toolAction(lang, pa.toolName());
+                const target = try oneLine(fa, try approvalSummary(fa, lang, pa));
+                return .{ .symbol = Glyph.question, .label = lang.text("Approval", "等待确认"), .detail = if (target.len == 0 or target[0] == '{') action else try fa.print("{s} {s}", .{ action, target }) };
+            }
+            if (state.pending_question) |*pq| return .{ .symbol = Glyph.question, .label = lang.text("Question", "等待回答"), .detail = try oneLine(fa, pq.question_buf[0..pq.question_len]) };
+        },
+        .running => {},
+    }
+    if (md.active_tools.getLastOrNull()) |tool| {
+        if (tool.line_idx < md.lines.items.len and md.lines.items[tool.line_idx].stable_id == tool.stable_id)
+            return toolStep(fa, lang, &md.lines.items[tool.line_idx]);
+    }
+    const lines = md.lines.items[md.last_turn_start_li..];
+    switch (m.action) {
+        .processing => {},
+        .replying => return .{ .label = lang.text("Replying", "正在回复") },
+        .tool => if (m.last_tool) |offset| {
+            const i = @as(isize, @intCast(md.last_turn_start_li)) + offset;
+            if (i >= 0 and i < md.lines.items.len) {
+                const line = &md.lines.items[@intCast(i)];
+                const visible = state.timeline_prefs.detail.category(layout.toolCategory(line.text)).placement != .hidden;
+                if (line.kind == .tool_err or (line.kind == .tool_ok and visible))
+                    return toolStep(fa, lang, line);
+            }
+        },
+        .thinking => {
+            const visible = state.timeline_prefs.detail.thinking.placement != .hidden;
+            var text: []const u8 = if (visible and md.in_thinking) std.mem.trim(u8, md.line_buf.items, " \t\r\n") else "";
+            if (visible and text.len == 0) {
+                if (m.last_thought) |i| {
+                    if (i < lines.len and lines[i].kind == .thinking) text = std.mem.trim(u8, lines[i].text, " \t\r\n");
+                }
+            }
+            return .{ .label = md_mod.thinking(lang), .kind = .thought, .detail = text };
+        },
+    }
+    return working;
+}
+
+fn receipt(fa: std.mem.Allocator, win: vaxis.Window, m: *const md_mod.TurnMetrics, width: u16) ![]const u8 {
+    const model = try oneLine(fa, m.model[0..m.model_len]);
+    var buf: [32]u8 = undefined;
+    const ms = m.elapsed_ms orelse 0;
+    const elapsed = if (ms < 100) try fa.print("{d}ms", .{ms}) else formatDurationCompact(&buf, ms);
+    const rate = m.receipt_rate orelse if (m.rate_estimated or m.output_estimated) 0 else turnRate(m.*);
+    const unit: []const u8 = if (width < 36) "t/s" else "tok/s";
+    var suffix = if (rate == 0) try fa.print(" · {s}", .{elapsed}) else try fa.print(" · {s} · {d} {s}", .{ elapsed, rate, unit });
+    if (win.gwidth(suffix) + 6 > width) suffix = try fa.print(" · {s}", .{elapsed});
+    const budget = width -| win.gwidth(suffix);
+    if (budget < 2) return clipSliceToCols(win, elapsed, width);
+    const id = try truncateUtf8ToWidth(fa, model, budget);
+    return fa.print("{s}{s}", .{ id, suffix });
+}
+
+/// Borrowed from the selected transcript or the frame arena. No per-delta
+/// layout rebuild, new rows or pointers into the growable line buffer.
+fn liveWorkbenchStep(
+    fa: std.mem.Allocator,
+    state: *const TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
+    cache: *const state_mod.VisualRowCache,
+    running: bool,
+    vr: VisualRow,
+) !?LiveStep {
+    if (vr.vkind == .turn_progress) return try turnStep(fa, state, md, vr.turn_num);
+    if (md.metricsFor(vr.turn_num)) |m| if (m.hasProgress()) {
+        // Details remain available during a stop or an approval. Only the
+        // turn's progress row announces the current operation.
+        if (vr.vkind == .thinking_header and vr.is_active)
+            return .{ .label = state.language().text("Reasoning", "思考过程"), .symbol = Glyph.dot };
+        return null;
+    };
+    if (vr.turn_num != cache.total_turns or (vr.progress_line == null and !vr.is_active)) return null;
+    // Usage can close a thought one event before a tool starts. Keep this
+    // header live until the next visible operation, prose, or turn completion.
+    if (!vr.is_active and (!running or vr.in_group or md.hasActiveActivity() or
+        std.mem.trimStart(u8, md.line_buf.items, " \t\r").len != 0 or
+        state.pending_approval != null or state.pending_question != null)) return null;
+
+    const lang = state.language();
+    var committed: []const u8 = "";
+    if (vr.progress_line) |li| {
+        if (li >= md.lines.items.len) return null;
+        const step = &md.lines.items[li];
+        switch (step.kind) {
+            .tool_running, .tool_ok, .tool_err => return try toolStep(fa, lang, step),
+            .thinking => committed = step.text,
+            else => return null,
+        }
+    }
+    if (vr.fold_key == null or !vr.fold_is_folded or (vr.vkind != .thinking_header and vr.vkind != .activity_summary) or
+        state.timeline_prefs.detail.thinking.placement == .hidden) return null;
+    const pending = if (md.in_thinking) std.mem.trim(u8, md.line_buf.items, " \t\r\n") else "";
+    return .{
+        .label = md_mod.thinking(lang),
+        .detail = if (pending.len != 0) pending else std.mem.trim(u8, committed, " \t\r\n"),
+        .kind = .thought,
+    };
+}
+
+// Keep the writing edge visible. Bound work on a very long unbroken line,
+// and trim by terminal graphemes rather than cutting a wide character in half.
+fn liveLineTail(fa: std.mem.Allocator, win: vaxis.Window, line: []const u8, cols: u16) ![]const u8 {
+    if (cols == 0) return "";
+    var start = line.len -| (@as(usize, cols) * 16 + 64);
+    while (start < line.len and line[start] & 0xc0 == 0x80) start += 1;
+    var tail = line[start..];
+    if (std.mem.indexOfScalar(u8, tail, '\t') != null) {
+        const clean = try fa.dupe(u8, tail);
+        std.mem.replaceScalar(u8, clean, '\t', ' ');
+        tail = clean;
+    }
+    var width = win.gwidth(tail);
+    if (start == 0 and width <= cols) return tail;
+    const room = cols -| win.gwidth("…");
+    var iter = vaxis.unicode.graphemeIterator(tail);
+    while (iter.next()) |g| {
+        width -|= win.gwidth(g.bytes(tail));
+        if (width <= room) return fa.print("…{s}", .{tail[g.start + g.len ..]});
+    }
+    return "";
+}
+
+// Keep the actual command visible when a long working directory would
+// consume the entire row. The original tool summary remains in the transcript.
+fn toolPreview(fa: std.mem.Allocator, win: vaxis.Window, step: LiveStep, cols: u16) ![]const u8 {
+    var text = step.detail;
+    if (win.gwidth(text) <= cols) return text;
+    if (step.kind == .command and std.mem.startsWith(u8, text, "cd ")) {
+        if (std.mem.indexOf(u8, text, " && ")) |i| {
+            // Only elide a simple directory operand. Preserve compound
+            // commands, substitutions and quoted separators on narrow screens.
+            if (i > 3 and win.gwidth(text[0..i]) > 5 and
+                std.mem.indexOfAny(u8, text[3..i], " \t#;&|$()<>\\'\"\x60\r\n") == null)
+                text = try fa.print("cd …{s}", .{text[i..]});
+        }
+    }
+    if (win.gwidth(text) <= cols) return text;
+    return fa.print("{s}…", .{clipSliceToCols(win, text, cols -| win.gwidth("…"))});
+}
+
 // Pending, thinking and grouped actions share one marker cell. The label
 // always starts in the prose column, even on the first and last frames.
-fn renderWorkbenchActivity(body: vaxis.Window, tokens: ThemeTokens, state: *const TuiAppState, vr: VisualRow, row: u16, x: u16, width: u16) void {
+fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTokens, state: *const TuiAppState, vr: VisualRow, row: u16, x: u16, width: u16, live: ?LiveStep) !void {
     const win = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(row), .width = width, .height = 1 });
     const col: u16 = if (vr.in_group) Layout.timeline_col_offset else 0;
     // Expanded groups keep the live spinner on the parent only.
-    const glyph: []const u8 = if (vr.is_active) (if (vr.in_group) Glyph.dot else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
-    const fg = if (vr.level == 2) tokens.err else if (vr.is_active) tokens.accent else tokens.fg_secondary;
-    const style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = vr.is_active };
+    const symbol = if (live) |step| step.symbol else null;
+    const active = vr.is_active or (live != null and symbol == null);
+    const glyph: []const u8 = symbol orelse if (active) (if (vr.in_group) Glyph.dot else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
+    const fg = if (active) tokens.accent else if (vr.level == 2 or (live != null and live.?.failed)) tokens.err else tokens.fg_secondary;
+    var style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = active };
     _ = win.printSegment(.{ .text = glyph, .style = style }, .{ .col_offset = col, .wrap = .none });
-    if (vr.text.len == 0) return;
+    const label = if (live) |step| step.label else vr.text;
+    if (label.len == 0) return;
     const text_x = col + Layout.timeline_col_offset;
-    _ = win.printSegment(.{ .text = clipSliceToCols(win, vr.text, width -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
+    var end = width;
+    if (vr.vkind == .turn_progress) {
+        if (live.?.failed) style.fg = tokens.err;
+        const lang = state.language();
+        const hint = if (width < 50) (if (vr.fold_is_folded) "▸" else "▾") else if (vr.fold_is_folded)
+            lang.text("▸ Show steps", "▸ 展开过程")
+        else
+            lang.text("▾ Hide steps", "▾ 收起过程");
+        const hint_x = width -| win.gwidth(hint);
+        if (hint_x > text_x + win.gwidth(label) + 2) {
+            _ = win.printSegment(.{ .text = hint, .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .col_offset = hint_x, .wrap = .none });
+            end = hint_x - 1;
+        }
+    }
+    _ = win.printSegment(.{ .text = clipSliceToCols(win, label, end -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
+    const step = live orelse return;
+    const detail_x = text_x +| win.gwidth(label) +| 1;
+    if (step.detail.len == 0 or detail_x >= end) return;
+    const room = end - detail_x;
+    const shown = if (step.kind == .thought)
+        try liveLineTail(fa, win, step.detail, room)
+    else
+        try toolPreview(fa, win, step, room);
+    _ = win.printSegment(.{ .text = shown, .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .col_offset = detail_x, .wrap = .none });
 }
 
 fn renderTimelineActivityBar(
@@ -329,7 +627,6 @@ fn renderTimelineActivityBar(
     card_x: u16,
     card_w: u16,
 ) !void {
-    if (state.focus_layout) return renderWorkbenchActivity(body, tokens, state, vr, row, card_x, card_w);
     const at = state.row_cache.active_thinking;
     const base_txt: []const u8 = if (vr.is_active and at.grouped_header_active) blk: {
         if (state.md.activeThinkingElapsedMs()) |ems| {
@@ -405,7 +702,6 @@ fn renderTimelineThinkingHeader(
     card_x: u16,
     card_w: u16,
 ) !void {
-    if (state.focus_layout) return renderWorkbenchActivity(body, tokens, state, vr, row, card_x, card_w);
     // Transient pre-token "Working · 0.xs" uses clean canvas shimmer without a fold strip
     if (vr.fold_key == null) {
         const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas, .italic = true };
@@ -618,6 +914,7 @@ fn renderTimelineToolCard(
     body: vaxis.Window,
     tokens: ThemeTokens,
     state: *const TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
     vr: VisualRow,
     row: u16,
     card_x: u16,
@@ -671,7 +968,8 @@ fn renderTimelineToolCard(
 
     const meta = vr.tool_meta orelse state_mod.ToolRowMeta{ .tool_name = vr.text };
     if (state.focus_layout) {
-        const icon = if (meta.cancelled) Glyph.stopped else if (vr.level == 0 and !vr.in_group) state.activityMark() else if (vr.level == 2) Glyph.failed else md_mod.toolSemanticIcon(meta.tool_name);
+        const has_progress = if (md.metricsFor(vr.turn_num)) |m| m.hasProgress() else false;
+        const icon = if (meta.cancelled) Glyph.stopped else if (vr.level == 0 and !vr.in_group and !has_progress) state.activityMark() else if (vr.level == 2) Glyph.failed else md_mod.toolSemanticIcon(meta.tool_name);
         const fg = if (meta.cancelled) tokens.warn else if (vr.level == 1) toolCategoryIconColor(meta.tool_name, vr.level, tokens) else state_fg;
         _ = row_win.printSegment(.{ .text = icon, .style = .{ .fg = fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
         col +|= Layout.timeline_col_offset;
@@ -1037,7 +1335,14 @@ fn renderImagePreview(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
 }
 
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
+    layout.advanceFoldMotion(state);
     const tokens = state.tokens();
+    const glow = &state.pacer.glow;
+    if (!state.motion() or !state.pacer.smooth or tokens.mode == .no_color or !state.auto_scroll or
+        state.child_view.active or state.isModalOpen() or state.focus_key != null) glow.* = .{};
+    const fresh_text = glow.fresh;
+    glow.fresh = false;
+    glow.next_ns = 0;
     try syncCursorColor(vx, tty_w, state, tokens);
     const win = vx.window();
     if (state.pending_approval != null or state.pending_question != null) state.preview = null;
@@ -1364,7 +1669,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         const has_pending_thinking = tl_md.in_thinking and (tl_md.line_buf.items.len > 0 or tl_md.active_thinking_seg != null);
         const child_is_running = if (is_root_tl)
-            state.is_running
+            state.is_running or state.pacer.finish != .none
         else if (state.findSubagent(state.child_view.sessionId())) |sub|
             sub.status.isActive()
         else
@@ -1390,6 +1695,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try layout.rebuildVisualRowCacheFor(l0, state, tl_md, tl_cache, is_root_tl, cache_key, body_text_w, card_w);
         }
         try layout.rebuildTailRowsFor(l0, state, tl_md, tl_cache, child_is_running, body_text_w, card_w);
+        const previous_hidden = tl_cache.hidden_rows;
+        if (is_root_tl) try layout.projectFoldMotion(l0, state);
 
         const total = layout.cacheTotalRows(tl_cache);
         tl_vp.total_items = total;
@@ -1408,6 +1715,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .text = try truncateUtf8ToWidth(fa, empty_msg, card_w),
                 .style = msg_st,
             }, .{ .row_offset = 0, .col_offset = card_x });
+        } else if (is_root_tl and total == 0 and state.req_session_resume != null) {
+            try drawField(fa, body, 0, card_x, card_x + card_w, state.language().text("Resuming session…", "正在恢复会话…"), .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas });
         } else if (is_root_tl and total == 0 and chrome.welcomeVisible(state)) {
             if (!state.focus_layout) {
                 try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w, sidebar_visible);
@@ -1424,7 +1733,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             (tl_cache.tail_valid != prev_tail_valid) or
             (tl_cache.tail_body_w != prev_tail_bw) or
             (tl_cache.tail_card_w != prev_tail_cw);
-        if (!tl_auto.* and (cache_rebuilt or tail_rebuilt)) {
+        if (!tl_auto.* and (cache_rebuilt or tail_rebuilt or previous_hidden != tl_cache.hidden_rows)) {
             // A sticky prompt consumes a row. Clamping to the full body here
             // loses the bottom line when the banner survives a fold toggle.
             const prev_h = if (tl_cache.last_vis_body_h == 0) body_h else tl_cache.last_vis_body_h;
@@ -1464,7 +1773,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             0;
         // A fold only pauses following when its details push content off-screen.
         // Restore it as soon as the end fits again, unless the user scrolled.
-        if (tl_cache.follow_after_fold and scroll_off + vis_body_h >= total) {
+        const revealing = is_root_tl and state.fold_motion != null and state.fold_motion.?.opening;
+        if (tl_cache.follow_after_fold and !revealing and scroll_off + vis_body_h >= total) {
             tl_cache.follow_after_fold = false;
             tl_auto.* = true;
             tl_anchor.* = null;
@@ -1526,6 +1836,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             idx += 1;
         }) {
             var vr = layout.cacheVisualRowAt(tl_cache, idx);
+            if (state.fold_motion) |motion| {
+                if (vr.fold_key == motion.key) vr.fold_is_folded = !motion.opening;
+            }
             if (idx + 1 < total) {
                 const next_vr = layout.cacheVisualRowAt(tl_cache, idx + 1);
                 if (vr.vkind == .thinking_header and vr.fold_rail == .none and next_vr.vkind == .thinking_line) {
@@ -1537,14 +1850,28 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     vr.outer_rail = .middle;
                 }
             }
-            if (vr.is_active) has_visible_shimmer = true;
+            const live = if (state.focus_layout) try liveWorkbenchStep(fa, state, tl_md, tl_cache, child_is_running, vr) else null;
+            if (vr.is_active or (live != null and live.?.symbol == null)) has_visible_shimmer = true;
             const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
             if (hit_opt) |hp| {
                 hp.fold_key = vr.fold_key;
+                hp.source_id = vr.source_id;
+                hp.no_focus = vr.no_focus;
                 hp.fold_is_folded = vr.fold_is_folded;
             }
-            switch (vr.vkind) {
+            if (live != null or (state.focus_layout and (vr.vkind == .activity_summary or vr.vkind == .thinking_header))) {
+                try renderWorkbenchActivity(fa, body, tokens, state, vr, row, marker_x, marked_w, live);
+            } else switch (vr.vkind) {
                 .blank => {},
+                .turn_progress => unreachable,
+                .turn_tools, .turn_meta => {
+                    const metrics = tl_md.metricsFor(vr.turn_num) orelse continue;
+                    const msg = if (vr.vkind == .turn_tools)
+                        try state.language().print(fa, "Tool calls {d}", "工具调用 {d} 次", .{metrics.tool_count})
+                    else
+                        try receipt(fa, body, metrics, card_w);
+                    _ = body.printSegment(.{ .text = clipSliceToCols(body, msg, card_w), .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = card_x, .wrap = .none });
+                },
                 .user_padding => {
                     const pad = body.child(.{ .x_off = @intCast(marker_x), .y_off = @intCast(row), .width = marked_w, .height = 1 });
                     pad.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sentMessageStyle(tokens, true) });
@@ -1589,7 +1916,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         }
                     }
                 },
-                .tool_header => try renderTimelineToolCard(fa, body, tokens, state, vr, row, marker_x, marked_w),
+                .tool_header => try renderTimelineToolCard(fa, body, tokens, state, tl_md, vr, row, marker_x, marked_w),
                 .subagent_card => try renderTimelineSubagentCard(fa, body, tokens, state, vr, row, marker_x, marked_w),
                 .subagent_detail => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
@@ -1675,7 +2002,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
                         const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
                         if (vr.fold_rail == .none and !vr.in_group) {
-                            _ = diff_mod.draw(row_win, tokens, lay.*, vr.diff_idx);
+                            _ = diff_mod.drawWithOptions(row_win, tokens, lay.*, .{ .lang = state.language(), .scroll = vr.diff_idx, .show_overflow = false });
                             continue;
                         }
                         const rail_fg: vaxis.Color = if (vr.level == 2) tokens.err else tokens.border_focus;
@@ -1696,7 +2023,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         const dw = card_w -| body_x;
                         if (dw > 0) {
                             const diff_win = body.child(.{ .x_off = @intCast(card_x + body_x), .y_off = @intCast(row), .width = dw, .height = 1 });
-                            _ = diff_mod.draw(diff_win, tokens, lay.*, vr.diff_idx);
+                            _ = diff_mod.drawWithOptions(diff_win, tokens, lay.*, .{ .lang = state.language(), .scroll = vr.diff_idx, .show_overflow = false });
                         }
                     }
                 },
@@ -1792,6 +2119,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout);
             }
         }
+        if (is_root_tl) paintStreamGlow(body, tokens, state, fresh_text, scroll_off, top_banner_rows, marker_x, card_x, card_w);
     }
 
     // The highlighted step owns Enter. When it disappears, return the
@@ -2014,31 +2342,28 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try renderAgentsModal(fa, win, tokens.forOverlay(), state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
             state.modal_rect = .{ .x0 = comp_x, .y0 = top_hdr_rows, .x1 = comp_x +| comp_w, .y1 = win.height -| composer_chrome_from_bottom, .active = true };
         } else if (state.review_line) |idx| {
-            if (idx >= state.md.lines.items.len) {
-                state.review_line = null;
-            } else {
+            if (state.reviewAt(idx)) |ln| {
                 const h = @min(Layout.focus_panel_height, win.height -| (top_hdr_rows + composer_chrome_from_bottom));
                 const y = win.height - composer_chrome_from_bottom - h;
                 const area = panelWindow(win, tokens, .{ .x_off = 0, .y_off = @intCast(y), .width = comp_w, .height = h, .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_card }, .glyphs = .single_rounded } });
                 area.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-                const ln = state.md.lines.items[idx];
                 try drawField(fa, area, 0, 1, area.width, try state.language().print(fa, "Diff · {s}", "文件差异 · {s}", .{ln.tool_target}), .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true });
                 if (try diff_mod.parseText(fa, ln.display_json)) |d| {
                     const lay = try diff_mod.layoutRows(fa, &d, .{ .split = false, .show_toggle_hint = false });
                     const body = area.child(.{ .x_off = 0, .y_off = 2, .width = area.width, .height = area.height -| 3 });
                     state.review_offset = @min(state.review_offset, lay.rows.len -| body.height);
-                    _ = diff_mod.draw(body, tokens, lay, state.review_offset);
+                    _ = diff_mod.drawWithOptions(body, tokens, lay, .{ .lang = state.language(), .scroll = state.review_offset, .show_overflow = false });
                 } else try drawField(fa, area, 2, 1, area.width, state.language().text("No diff available", "该条记录没有可显示的差异"), tokens.cardStyle());
                 const footer_text = if (state.is_running) state.language().text("←→ Change   ↑↓ Scroll   Esc Back", "←→ 切换变更   ↑↓ 滚动   Esc 返回") else state.language().text("←→ Change   ↑↓ Scroll   r Rewind   Esc Back", "←→ 切换变更   ↑↓ 滚动   r 回退   Esc 返回");
                 try drawField(fa, area, area.height -| 1, 1, area.width, footer_text, tokens.cardStyle());
                 bindFooter(state, area, area.height -| 1, 1, footer_text, .{ .kind = .review, .key = 0 });
                 state.modal_rect = .{ .x0 = 0, .y0 = y, .x1 = comp_w, .y1 = y + h, .active = true };
-            }
+            } else state.review_line = null;
         }
     } else if (state.pending_approval != null) {
-        renderTinyTerminalNotice(win, tokens, "Approval pending (resize terminal >= 12 rows)");
+        renderTinyTerminalNotice(win, tokens, state.language().text("Approval pending (resize terminal >= 12 rows)", "等待授权，请把终端放大至 12 行"));
     } else if (state.pending_question != null) {
-        renderTinyTerminalNotice(win, tokens, "Question pending (resize terminal >= 12 rows)");
+        renderTinyTerminalNotice(win, tokens, state.language().text("Question pending (resize terminal >= 12 rows)", "等待回答，请把终端放大至 12 行"));
     }
     try renderImagePreview(fa, win, state, tokens);
     state.presented_approval_id = rendered_approval_id;
@@ -2833,6 +3158,27 @@ fn referenceLabel(lang: theme.Language, comptime prefix: []const u8) []const u8 
 }
 
 // Borrow the same editor and hit regions as the conversation composer.
+// The workspace has a stable line of its own. Leave at least half the usable
+// width for a long path, and give any unused cells to the branch.
+fn renderHomeWorkspace(fa: std.mem.Allocator, row: vaxis.Window, t: ThemeTokens, state: *const TuiAppState) !void {
+    const path = if (state.workspaceAbs().len > 0) state.workspaceAbs() else state.workspaceName();
+    const branch = state.workspace_branch_buf[0..state.workspace_branch_len];
+    const muted: vaxis.Style = .{ .fg = t.fg_muted, .bg = t.bg_canvas };
+    const secondary: vaxis.Style = .{ .fg = t.fg_secondary, .bg = t.bg_canvas };
+    var path_width: usize = row.width;
+    if (branch.len != 0) {
+        const label = "git ";
+        const available = row.width -| (label.len + 2);
+        const budget = available - @min(row.gwidth(path), (available + 1) / 2);
+        const shown = try chrome.tailTruncate(fa, branch, budget);
+        const start = row.width -| row.gwidth(shown);
+        try drawField(fa, row, 0, start -| label.len, start, label, muted);
+        try drawField(fa, row, 0, start, row.width, shown, secondary);
+        path_width = start -| (label.len + 2);
+    }
+    try drawField(fa, row, 0, 0, path_width, try chrome.tailTruncate(fa, path, path_width), secondary);
+}
+
 fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Window, t: ThemeTokens, state: *TuiAppState, x: u16, y: u16) !void {
     const lang = state.language();
     const completing = state.popup_rect.active;
@@ -2844,7 +3190,9 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
     const w = card.width;
     const info_y = card.height - 1;
     _ = try renderModelInfo(fa, card, t, state, info_y, Layout.composerPromptCols(state.focus_layout), w -| 1);
-    const foot_y = y + card.height + 1;
+    const workspace_y = win.height - 1;
+    const foot_y = @min(y + card.height + 1, workspace_y - 2);
+    try renderHomeWorkspace(fa, win.child(.{ .x_off = @intCast(x), .y_off = @intCast(workspace_y), .width = w, .height = 1 }), t, state);
     const foot = win.child(.{ .x_off = @intCast(x), .y_off = @intCast(foot_y), .width = w, .height = 2 });
     const meta: vaxis.Style = .{ .fg = t.fg_secondary, .bg = t.bg_canvas };
     const key: vaxis.Style = .{ .fg = t.fg_primary, .bg = t.bg_canvas };
@@ -2863,12 +3211,9 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
     const label = if (stashed) (if (empty) recall else lang.text(" Swap", " 交换")) else if (empty) (if (wide) lang.text(" Commands", " 命令") else lang.text(" Cmds", " 命令")) else if (comp.resolveSlashCommand(state.composer.items) != null) lang.text(" Run", " 执行") else lang.text(" Send", " 发送");
     const size = foot.gwidth(action) + (if (labeled) foot.gwidth(label) else 0);
     const left = if (start >= size + 8) start - size - 2 else start;
-    // Reserve the widest action and all three gaps even while typing, so the path stays put.
-    const actions_w = foot.gwidth("Ctrl+S") + foot.gwidth(recall) + 3 * 2;
     const ref_label = referenceLabel(lang, "@ ");
-    const ref = if (wide and start >= actions_w + foot.gwidth(ref_label) + 4) ref_label else "@";
+    const ref = if (left >= foot.gwidth(ref_label) + 2) ref_label else "@";
     const ref_start = left -| (foot.gwidth(ref) + 2);
-    const path_end = if (wide) start -| (actions_w + foot.gwidth(ref)) else ref_start -| 4;
     if (!completing and empty and ref_start > 0) {
         try drawField(fa, foot, 0, ref_start, left, ref, meta);
         state.reference_rect = .{ .active = true, .x0 = x + ref_start, .x1 = x + ref_start + foot.gwidth(ref), .y0 = foot_y, .y1 = foot_y + 1 };
@@ -2878,10 +3223,6 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
         if (labeled) try drawField(fa, foot, 0, left + action.len, start, label, meta);
         if (!stashed and empty) state.commands_rect = .{ .active = true, .x0 = x + left, .x1 = x + left + size, .y0 = foot_y, .y1 = foot_y + 1 };
     }
-    const path = if (state.workspaceAbs().len > 0) state.workspaceAbs() else state.workspaceName();
-    const cwd = if (state.workspace_branch_len > 0) try fa.print("{s}:{s}", .{ path, state.workspace_branch_buf[0..state.workspace_branch_len] }) else path;
-    try drawField(fa, foot, 0, 0, path_end, try chrome.tailTruncate(fa, cwd, path_end), meta);
-
     const notice = try focusNotice(fa, state);
     if (notice.len > 0) {
         try drawField(fa, foot, 1, 0, w, notice, .{ .fg = t.accent, .bg = t.bg_canvas });
@@ -3450,6 +3791,7 @@ fn localizedNotice(raw: []const u8) []const u8 {
         .{ .en = "allowed for session", .zh = "本次会话已允许" },
         .{ .en = "allowed once", .zh = "本次已允许" },
         .{ .en = "approval already resolved", .zh = "授权已处理" },
+        .{ .en = "approval required", .zh = "等待授权" },
         .{ .en = "approval resolved", .zh = "授权已处理" },
         .{ .en = "approval not resolved by session (retry / interrupt)", .zh = "授权未生效，请重试或中断" },
         .{ .en = "approval send failed (retry / Esc deny / Ctrl+C interrupt)", .zh = "提交失败，Esc 拒绝，Ctrl+C 中断" },
@@ -3507,6 +3849,16 @@ fn localizedNotice(raw: []const u8) []const u8 {
         .{ .en = "modify workspace file", .zh = "修改工作区文件" },
         .{ .en = "file modification outside workspace", .zh = "修改工作区以外的文件" },
         .{ .en = "execute shell command", .zh = "执行终端命令" },
+        .{ .en = "execute shell command (OS sandboxed)", .zh = "在系统沙箱内执行命令" },
+        .{ .en = "discover and refresh MCP server tools", .zh = "查询并刷新 MCP 工具列表" },
+        .{ .en = "MCP external tool call requires approval", .zh = "调用外部 MCP 工具需要确认" },
+        .{ .en = "unable to resolve file modification path; requires approval", .zh = "无法确认要修改的文件路径" },
+        .{ .en = "repeated identical tool calls", .zh = "多次重复调用同一个工具，参数相同" },
+        .{ .en = "repeating multi-step tool cycle", .zh = "正在重复执行同一组操作" },
+        .{ .en = "consecutive tool errors without progress", .zh = "工具接连出错，任务没有进展" },
+        .{ .en = "loop detected", .zh = "检测到重复操作" },
+        .{ .en = "token budget reached; allow (+50% budget) or deny to stop", .zh = "已用完令牌预算，继续将增加预算" },
+        .{ .en = "reached step checkpoint; allow (+50 steps) or deny to stop", .zh = "已达到步数上限，继续将增加 50 步" },
         .{ .en = "terminate background job", .zh = "停止后台任务" },
         .{ .en = "external privileged tool", .zh = "外部工具需要额外权限" },
         .{ .en = "external side-effect tool", .zh = "外部工具会修改状态" },
@@ -3668,8 +4020,10 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     const icon: vaxis.Style = .{ .fg = tokens.link, .bg = tokens.bg_surface, .bold = true };
     const speed_end = x + 5;
     const rate_w = bar.gwidth(rate);
-    try drawField(fa, bar, 0, speed_end - rate_w, speed_end, rate, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true });
-    try drawField(fa, bar, 0, speed_end + 1, x + speed_cols - 1, if (compact) "t/s" else "tok/s", secondary);
+    if (m == null or m.?.outcome == null) {
+        try drawField(fa, bar, 0, speed_end - rate_w, speed_end, rate, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true });
+        try drawField(fa, bar, 0, speed_end + 1, x + speed_cols - 1, if (compact) "t/s" else "tok/s", secondary);
+    }
     if (w < 36) return header_text;
     const ctx = x + speed_cols;
     const hit = ctx + context_cols;
@@ -3969,6 +4323,79 @@ fn renderStatusBar(
 
 const approval_target_indent: u16 = 10;
 const approval_target_max_rows: usize = 4;
+const roots_reason = "bash requested extra_write_roots: [";
+const unrestricted_reason = "bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)";
+const fallback_reason = "OS sandbox unavailable; approve unsandboxed one-shot fallback";
+const cwd_reason = "bash requested cwd outside workspace";
+
+fn approvalTool(lang: theme.Language, name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "doom_loop")) return lang.text("Repeated actions", "重复操作");
+    if (std.mem.eql(u8, name, "step_checkpoint")) return lang.text("Step limit", "步数上限");
+    if (std.mem.eql(u8, name, "budget_limit")) return lang.text("Token budget", "令牌预算");
+    if (std.mem.eql(u8, name, "mcp_call")) return lang.text("Call MCP tool", "调用 MCP 工具");
+    if (std.mem.eql(u8, name, "mcp_search")) return lang.text("Find MCP tools", "查找 MCP 工具");
+    return if (lang == .zh) md_mod.toolAction(lang, name) else name;
+}
+
+fn approvalReason(fa: std.mem.Allocator, lang: theme.Language, ap: *const PendingApproval, command: ?diff_mod.Command) ![]const u8 {
+    const reason = ap.reasonSlice();
+    if (std.mem.eql(u8, ap.toolName(), "bash")) {
+        if (std.mem.startsWith(u8, reason, roots_reason)) {
+            // The full, separate path rows supersede this bounded, comma-joined copy.
+            if (command != null and command.?.roots.len > 0) return "";
+            if (command == null and std.mem.indexOf(u8, ap.argsSummary(), "[extra_write_roots: ") != null)
+                return lang.text("Additional write access requested", "申请写入额外目录");
+            return lang.print(fa, "Write access to [{s}", "申请写入 [{s}", .{reason[roots_reason.len..]});
+        }
+        if (std.mem.eql(u8, reason, unrestricted_reason)) {
+            if (command != null and command.?.unrestricted) return "";
+            return lang.text("Run outside the OS sandbox", "在系统沙箱外执行命令");
+        }
+        if (std.mem.eql(u8, reason, cwd_reason)) return lang.text("Working directory is outside the workspace", "工作目录位于工作区外");
+        if (std.mem.eql(u8, reason, fallback_reason))
+            return lang.text("OS sandbox unavailable. This run will be unsandboxed.", "系统沙箱不可用，本次将在沙箱外执行");
+        if (command != null and std.mem.eql(u8, reason, "execute shell command")) return "";
+    }
+    return if (lang == .zh) localizedNotice(reason) else reason;
+}
+
+// Summary-only requests can lack a preview. Only translate a generated prefix
+// when the escalation reason corroborates it. Keep all values and shell text.
+fn approvalSummary(fa: std.mem.Allocator, lang: theme.Language, ap: *const PendingApproval) ![]const u8 {
+    const raw = ap.argsSummary();
+    // Only format a complete, known argument shape. An extension, extra option
+    // or truncated payload must keep its original details visible.
+    if (std.mem.eql(u8, ap.toolName(), "job") and std.mem.eql(u8, ap.reasonSlice(), "terminate background job")) {
+        const Job = struct { action: []const u8, job_id: []const u8 };
+        const job = std.json.parseFromSliceLeaky(Job, fa, raw, .{}) catch return raw;
+        if (std.mem.eql(u8, job.action, "kill") and job.job_id.len > 0)
+            return lang.print(fa, "Job {s}", "任务 {s}", .{try theme.sanitizeTerminalText(fa, job.job_id)});
+    }
+    if (std.mem.eql(u8, ap.toolName(), "mcp_search") and std.mem.eql(u8, ap.reasonSlice(), "discover and refresh MCP server tools")) {
+        const Search = struct { server: []const u8 = "", query: []const u8, refresh: bool };
+        const search = std.json.parseFromSliceLeaky(Search, fa, raw, .{}) catch return raw;
+        if (!search.refresh) return raw;
+        const server = if (search.server.len > 0) try theme.sanitizeTerminalText(fa, search.server) else lang.text("All configured servers", "所有已配置的服务器");
+        if (search.query.len == 0) return server;
+        return lang.print(fa, "{s} · Search “{s}”", "{s} · 搜索“{s}”", .{ server, try theme.sanitizeTerminalText(fa, search.query) });
+    }
+    if (!std.mem.eql(u8, ap.toolName(), "bash") or !ap.is_escalation) return raw;
+    const reason = ap.reasonSlice();
+    const roots = std.mem.startsWith(u8, reason, roots_reason);
+    const unrestricted = std.mem.eql(u8, reason, unrestricted_reason);
+    if (!roots and !unrestricted and !std.mem.eql(u8, reason, cwd_reason)) return raw;
+    const cwd = "[cwd: ";
+    const has_cwd = std.mem.startsWith(u8, raw, cwd);
+    const prefix = if (roots) "[extra_write_roots: " else if (unrestricted) "[sandbox_unrestricted]" else "";
+    const label = if (roots) lang.text("[Write access: ", "[额外写入 ") else lang.text("[Outside sandbox]", "[沙箱外执行]");
+    const body = if (has_cwd) raw[cwd.len..] else raw;
+    if (prefix.len > 0) {
+        const pos = std.mem.indexOf(u8, body, prefix) orelse return raw;
+        if (pos == 0 or (has_cwd and std.mem.endsWith(u8, body[0..pos], "] ")))
+            return fa.print("{s}{s}{s}{s}", .{ if (has_cwd) lang.text("[Directory: ", "[工作目录 ") else "", body[0..pos], label, body[pos + prefix.len ..] });
+    }
+    return if (has_cwd) lang.print(fa, "[Directory: {s}", "[工作目录 {s}", .{body}) else raw;
+}
 
 /// Wraps the approval target (command or path) to `width` columns, keeping at most
 /// `max_rows` rows. A cut is always marked with `…` on the last row.
@@ -4025,22 +4452,36 @@ pub fn renderApprovalPanel(
         return;
     }
     if (fullscreen) {
-        return renderApprovalFullscreen(lang == .zh, fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w, top_hdr_rows);
+        return renderApprovalFullscreen(lang, fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w, top_hdr_rows);
     }
+    const is_guardrail = std.mem.eql(u8, ap.toolName(), "doom_loop") or
+        std.mem.eql(u8, ap.toolName(), "step_checkpoint") or
+        std.mem.eql(u8, ap.toolName(), "budget_limit");
+    const is_diff = preview != null and preview.?.* == .diff;
+    const command: ?diff_mod.Command = if (preview != null and preview.?.* == .command) preview.?.command else null;
+    const command_only = command != null and std.mem.eql(u8, ap.toolName(), "bash");
+    const reason = if (command_only) "" else try approvalReason(fa, lang, ap, null);
     const act_count: usize = if (ap.is_escalation) 3 else 4;
     // The command or path being authorised must stay readable: wrap it over up to
     // `approval_target_max_rows` rows instead of cutting its tail off with `…`.
     const has_source: usize = @intFromBool(ap.has_session_id or ap.role().len > 0);
-    const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
+    const has_reason: usize = @intFromBool(reason.len > 0);
     const active_note: usize = @intFromBool(ap.deny_note_active);
-    const base_core: usize = 8 + has_source + has_reason + act_count + active_note;
+    // On short screens spend the two spacer rows on the scope and command.
+    const tight = command_only and focus and avail_h < 16;
+    const chrome_rows: usize = if (tight) 5 else if (command_only) 7 else 8;
+    const base_core = chrome_rows + has_source + has_reason + act_count + active_note;
     // A centered modal also dims one row below itself, which must stay above the prompt row.
     // `composer_chrome_from_bottom` counts the footer rows; the prompt and the composer's bottom
     // rule add two more, so height <= win.height - 2 * (footer + 2) - 1. Docked panels use `avail_h`.
     const room_h: usize = if (focus) @as(usize, win.height) -| (2 * (@as(usize, composer_chrome_from_bottom) + 2)) -| 1 else avail_h;
+    // Only drop an identical path if this frame has space to show it in full in the diff header.
+    const path_in_header = is_diff and avail_h >= base_core + 5 and
+        std.mem.eql(u8, ap.argsSummary(), preview.?.diff.path) and utf8DisplayWidth(ap.argsSummary()) + 46 <= comp_w;
+    const target = if (command_only or path_in_header or (is_guardrail and std.mem.eql(u8, ap.argsSummary(), "{}"))) "" else try approvalSummary(fa, lang, ap);
     const target_cap: usize = std.math.clamp(room_h -| base_core, 1, approval_target_max_rows);
     const target_w: usize = @as(usize, comp_w) -| approval_target_indent -| 2;
-    const target_lines = try approvalTargetLines(fa, ap.argsSummary(), target_w, target_cap);
+    const target_lines = try approvalTargetLines(fa, target, target_w, target_cap);
     const has_args: usize = target_lines.len;
     // Pre-reserve the idle deny-note row only when a spare row remains after wrapping `Target:`.
     const has_deny_note: usize = if (ap.deny_note_active) 1 else @intFromBool(focus and avail_h >= 18 and base_core + has_args < room_h);
@@ -4049,14 +4490,16 @@ pub fn renderApprovalPanel(
     var block: ?ApprovalPreviewBlock = null;
     if (preview) |pvw| {
         const room: usize = @min(@as(usize, avail_h) -| base_h, 16);
-        if (room >= 4) {
-            block = try getOrBuildApprovalPreviewBlock(fa, pv_state, pvw, @as(usize, comp_w) -| 4, room - 1);
+        if (command != null or room >= 4) {
+            const limit = if (command != null) @max(room, 1) else room - 1;
+            block = try getOrBuildApprovalPreviewBlock(fa, lang, ap, pv_state, pvw, @as(usize, comp_w) -| 4, limit);
         }
     }
     // Both layouts share a viewport sized for the unified diff. Counting the
     // source rows avoids building the other layout just to measure it.
     const preview_h: usize = if (block) |b| size: {
-        if (!focus or !b.is_diff) break :size b.rows + 2;
+        if (!b.is_diff) break :size b.rows;
+        if (!focus) break :size b.rows + 2;
         const d = preview.?.diff;
         var unified_rows = (d.hunks.len -| 1) + @as(usize, @intFromBool(d.truncated));
         for (d.hunks) |hunk| unified_rows +|= hunk.lines.len;
@@ -4078,10 +4521,21 @@ pub fn renderApprovalPanel(
     const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
-    const is_guardrail = std.mem.eql(u8, ap.toolName(), "doom_loop") or
-        std.mem.eql(u8, ap.toolName(), "step_checkpoint") or
-        std.mem.eql(u8, ap.toolName(), "budget_limit");
-    const title = if (is_guardrail)
+    // Whenever we crop access details, keep the scope visible independently
+    // of how many rows the directory, command and truncation hint consume.
+    const scope_in_title = command_only and block != null and block.?.rows > 0 and
+        (block.?.body.cmd[0].kind == .command or block.?.body.cmd[block.?.rows - 1].kind == .notice);
+    const title = if (scope_in_title and std.mem.eql(u8, ap.reasonSlice(), fallback_reason))
+        lang.text(" ! Unsandboxed · OS sandbox unavailable", " ! 沙箱外执行 · 系统沙箱不可用")
+    else if (scope_in_title and (command.?.unrestricted or std.mem.eql(u8, ap.reasonSlice(), unrestricted_reason)))
+        lang.text(" ! Outside the OS sandbox", " ! 在系统沙箱外执行")
+    else if (scope_in_title and (command.?.roots.len > 0 or std.mem.startsWith(u8, ap.reasonSlice(), roots_reason)))
+        lang.text(" ! Extra write access · f full", " ! 额外写入 · f 全屏查看")
+    else if (scope_in_title and std.mem.eql(u8, ap.reasonSlice(), cwd_reason))
+        lang.text(" ! Outside workspace · f full", " ! 工作区外执行 · f 全屏查看")
+    else if (scope_in_title and ap.is_escalation and ap.reasonSlice().len != 0)
+        try fa.print(" ! {s}", .{try oneLine(fa, try approvalReason(fa, lang, ap, null))})
+    else if (is_guardrail)
         (lang.text(" ! Loop / Limit Guardrail", " ! 循环或用量限制"))
     else if (ap.is_escalation)
         (lang.text(" ! Escalation Required", " ! 需要更高权限"))
@@ -4111,13 +4565,13 @@ pub fn renderApprovalPanel(
         try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_card);
     }
 
-    var cur_row: u16 = 2;
+    var cur_row: u16 = if (tight) 1 else 2;
     if (has_source == 1 and cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
         const src_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
         var col: u16 = 0;
         printSegAdv(mwin, (lang.text("  Agent:  ", "  代理    ")), lbl_st, cur_row, &col, @intCast(inner_w));
-        const role_str = if (ap.role().len > 0) ap.role() else "subagent";
+        const role_str = if (ap.role().len > 0) ap.role() else lang.text("subagent", "子代理");
         const src_txt = if (ap.has_session_id)
             try fa.print("[{s}] {s}", .{ role_str, ap.sessionId() })
         else
@@ -4125,44 +4579,48 @@ pub fn renderApprovalPanel(
         printSegAdv(mwin, try truncateUtf8ToWidth(fa, src_txt, inner_w -| col), src_st, cur_row, &col, @intCast(inner_w));
         cur_row += 1;
     }
-    if (cur_row < body_limit) {
+    if (!command_only and cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
         const val_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
         var col: u16 = 0;
-        printSegAdv(mwin, (lang.text("  Tool:   ", "  工具    ")), lbl_st, cur_row, &col, @intCast(inner_w));
-        printSegAdv(mwin, try truncateUtf8ToWidth(fa, if (lang == .zh) md_mod.toolAction(.zh, ap.toolName()) else ap.toolName(), inner_w -| col), val_st, cur_row, &col, @intCast(inner_w));
+        printSegAdv(mwin, if (is_guardrail) lang.text("  Limit:  ", "  类型    ") else lang.text("  Tool:   ", "  工具    "), lbl_st, cur_row, &col, @intCast(inner_w));
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, approvalTool(lang, ap.toolName()), inner_w -| col), val_st, cur_row, &col, @intCast(inner_w));
         cur_row += 1;
     }
-    if (ap.argsSummary().len > 0 and cur_row < body_limit) {
+    if (has_args > 0 and cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
         var col: u16 = 0;
         printSegAdv(mwin, (lang.text("  Target: ", "  目标    ")), lbl_st, cur_row, &col, @intCast(inner_w));
-        // Re-wrap at the real window width; the sizing above used the card width minus borders.
-        const lines = try approvalTargetLines(fa, ap.argsSummary(), inner_w -| col, has_args);
-        for (lines, 0..) |line, li| {
+        for (target_lines, 0..) |line, li| {
             if (cur_row >= body_limit) break;
             if (li > 0) col = approval_target_indent;
             printSegAdv(mwin, line, tokens.cardStyle(), cur_row, &col, @intCast(inner_w));
             cur_row += 1;
         }
     }
-    if (ap.reasonSlice().len > 0 and cur_row < body_limit) {
+    if (reason.len > 0 and cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
         const reason_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .italic = true };
         var col: u16 = 0;
         printSegAdv(mwin, (lang.text("  Reason: ", "  原因    ")), lbl_st, cur_row, &col, @intCast(inner_w));
-        printSegAdv(mwin, try truncateUtf8ToWidth(fa, if (lang == .zh) localizedNotice(ap.reasonSlice()) else ap.reasonSlice(), inner_w -| col), reason_st, cur_row, &col, @intCast(inner_w));
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, reason, inner_w -| col), reason_st, cur_row, &col, @intCast(inner_w));
         cur_row += 1;
     }
 
     if (block) |b| {
-        if (cur_row + 1 < body_limit) cur_row += 1;
-        const pw = mwin.child(.{ .x_off = 1, .y_off = @intCast(cur_row), .width = mwin.width -| 2, .height = @intCast(1 + b.rows) });
-        const pvw_hdr = pw.child(.{ .x_off = 0, .y_off = 0, .width = pw.width, .height = 1 });
-        pvw_hdr.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
-        try renderApprovalPreviewHeader(lang == .zh, fa, pvw_hdr, tokens, b, hdr_bg);
-        if (b.rows > 0) drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0, 0);
-        cur_row += @intCast(1 + b.rows);
+        if (b.is_diff and cur_row + 1 < body_limit) {
+            cur_row += 1;
+            const hdr = mwin.child(.{ .x_off = 1, .y_off = @intCast(cur_row), .width = mwin.width -| 2, .height = 1 });
+            hdr.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
+            try renderApprovalPreviewHeader(lang, fa, hdr, tokens, b, hdr_bg);
+            cur_row += 1;
+        }
+        const rows: u16 = @intCast(@min(body_limit -| cur_row, b.rows));
+        if (rows > 0) {
+            const pw = mwin.child(.{ .x_off = 1, .y_off = @intCast(cur_row), .width = mwin.width -| 2, .height = rows });
+            drawApprovalPreviewBody(pw, lang, tokens, b, 0, 0);
+            cur_row += rows;
+        }
     }
 
     const guard_actions = [3][]const u8{
@@ -4244,13 +4702,21 @@ pub fn renderApprovalPanel(
         else
             (lang.text("↑/↓ select · y allow · a session · n/Esc deny · d note · Enter", "↑↓ 选择 · y 允许 · a 本次会话 · n/Esc 拒绝 · d 说明"));
         if (focus and !ap.deny_note_active and !is_guardrail and actions_visible) {
-            break :blk if (preview != null)
+            if (preview != null and inner_w < 36)
+                break :blk lang.text("f full · Esc deny", "f 全屏 · Esc 拒绝");
+            if (preview != null and inner_w < 60)
+                break :blk lang.text("f full · Esc deny · Enter confirm", "f 全屏 · Esc 拒绝 · Enter 确认");
+            break :blk if (is_diff)
                 (lang.text("↑↓ select · Enter confirm · Esc deny · t layout · f full", "↑↓ 选择 · Enter 确认 · Esc 拒绝 · t 布局 · f 全屏"))
+            else if (command != null)
+                lang.text("↑↓ select · Enter confirm · Esc deny · f full", "↑↓ 选择 · Enter 确认 · Esc 拒绝 · f 全屏")
             else
                 (lang.text("↑↓ select · Enter confirm · Esc deny", "↑↓ 选择 · Enter 确认 · Esc 拒绝"));
         }
-        break :blk if (preview != null and !ap.deny_note_active)
-            try fa.print("t split · f full · {s}", .{hint})
+        break :blk if (is_diff and !ap.deny_note_active)
+            try lang.print(fa, "t split · f full · {s}", "t 布局 · f 全屏 · {s}", .{hint})
+        else if (command != null and !ap.deny_note_active)
+            try lang.print(fa, "f full · {s}", "f 全屏 · {s}", .{hint})
         else
             hint;
     } else "";
@@ -4273,13 +4739,13 @@ const ApprovalPreviewBlock = struct {
     removed: usize = 0,
     new_file: bool = false,
     split: bool = false,
-    body: union(enum) { diff: diff_mod.Layout, cmd: []const []const u8 },
+    body: union(enum) { diff: diff_mod.Layout, cmd: []const CommandRow },
     /// Body rows (header excluded).
     rows: usize,
 };
 
 fn renderApprovalPreviewHeader(
-    focus: bool,
+    lang: theme.Language,
     fa: std.mem.Allocator,
     hdr_win: vaxis.Window,
     tokens: ThemeTokens,
@@ -4287,20 +4753,12 @@ fn renderApprovalPreviewHeader(
     bg: vaxis.Color,
 ) !void {
     const w: u16 = hdr_win.width;
-    if (!b.is_diff) {
-        const txt = try truncateUtf8ToWidth(fa, b.header, w);
-        _ = hdr_win.printSegment(.{
-            .text = txt,
-            .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = bg, .bold = true },
-        }, .{});
-        return;
-    }
     var col: u16 = 0;
     const base_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = if (tokens.workbench) tokens.link else tokens.fg_primary, .bg = bg, .bold = true };
-    const path_txt = try fa.print(Glyph.dot ++ " {s}  ", .{if (b.path.len > 0) b.path else "(file)"});
+    const path_txt = try fa.print(Glyph.dot ++ " {s}  ", .{if (b.path.len > 0) b.path else lang.text("(file)", "（文件）")});
     const add_txt = try fa.print("+{d} ", .{b.added});
     const rem_txt = try fa.print("−{d}", .{b.removed});
-    const mode_hint = if (b.split) (if (focus) "[t] 并排    " else "[t] split   ") else (if (focus) "[t] 统一    " else "[t] unified ");
+    const mode_hint = if (b.split) lang.text("[t] split   ", "[t] 并排    ") else lang.text("[t] unified ", "[t] 统一    ");
     const reserve = utf8DisplayWidth(add_txt) + utf8DisplayWidth(rem_txt) + (if (b.new_file) @as(usize, 12) else 0) + 2;
     printSegAdv(hdr_win, try truncateUtf8ToWidth(fa, path_txt, w -| @as(u16, @intCast(@min(w, reserve)))), base_st, 0, &col, w);
     const ok_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.ok, .bg = bg, .bold = true };
@@ -4309,7 +4767,7 @@ fn renderApprovalPreviewHeader(
     printSegAdv(hdr_win, rem_txt, err_st, 0, &col, w);
     if (b.new_file) {
         const nf_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = tokens.fg_secondary, .bg = bg };
-        printSegAdv(hdr_win, (if (focus) "  （新文件）" else "  (new file)"), nf_st, 0, &col, w);
+        printSegAdv(hdr_win, lang.text("  (new file)", "  （新文件）"), nf_st, 0, &col, w);
     }
     const hint_w = utf8DisplayWidth(mode_hint);
     if (w > col + hint_w + 2) {
@@ -4321,9 +4779,135 @@ fn renderApprovalPreviewHeader(
     }
 }
 
-/// `max_rows` caps body rows (0 = unlimited); capped bodies end with `… N more lines`.
+const CommandRow = state_mod.ApprovalPreview.CommandRow;
+const command_indent = 10;
+
+fn appendCommandField(
+    arena: std.mem.Allocator,
+    rows: *std.ArrayList(CommandRow),
+    field: CommandRow,
+    width: usize,
+) !void {
+    var it = std.mem.splitScalar(u8, field.text, '\n');
+    const first = rows.items.len;
+    while (it.next()) |ln| {
+        for (try wrapTextToWidth(arena, ln, width -| command_indent)) |line| {
+            const continued = rows.items.len != first;
+            try rows.append(arena, .{ .label = if (continued) "" else field.label, .text = line, .kind = field.kind, .continued = continued });
+        }
+    }
+}
+
+// Use the exact directory from the execution plan. Legacy previews only
+// carry it in a bounded summary, so require the complete matching suffix.
+fn approvalDirectory(arena: std.mem.Allocator, cmd: diff_mod.Command, summary: []const u8) ![]const u8 {
+    const cwd = cmd.cwd;
+    if (cmd.resolved_cwd.len != 0) {
+        if (std.mem.eql(u8, cwd, cmd.resolved_cwd)) return cwd;
+        return arena.print("{s} → {s}", .{ cwd, cmd.resolved_cwd });
+    }
+    const prefix = "[cwd: ";
+    if (!std.mem.startsWith(u8, summary, prefix)) return cwd;
+    const value = summary[prefix.len..];
+    if (!std.mem.startsWith(u8, value, cwd) or !std.mem.startsWith(u8, value[cwd.len..], " -> ")) return cwd;
+    const rest = value[cwd.len + " -> ".len ..];
+    const command = std.mem.trim(u8, cmd.text, " \t\r\n");
+    // A UTF-8 cut at 220 bytes can drop up to three more bytes.
+    if (!cmd.truncated and summary.len < 217 and std.mem.endsWith(u8, rest, command)) {
+        const suffix = if (cmd.unrestricted) "] [sandbox_unrestricted] " else if (cmd.roots.len != 0)
+            try arena.print("] [extra_write_roots: {s}] ", .{try std.mem.join(arena, ", ", cmd.roots)})
+        else
+            "] ";
+        const before = rest[0 .. rest.len - command.len];
+        if (std.mem.endsWith(u8, before, suffix)) {
+            const path = try theme.sanitizeTerminalText(arena, before[0 .. before.len - suffix.len]);
+            return arena.print("{s} → {s}", .{ cwd, path });
+        }
+    }
+    return arena.print("{s} → …", .{cwd});
+}
+
+fn commandRows(
+    arena: std.mem.Allocator,
+    lang: theme.Language,
+    ap: *const PendingApproval,
+    cmd: diff_mod.Command,
+    width: usize,
+    max_rows: usize,
+) ![]const CommandRow {
+    var rows: std.ArrayList(CommandRow) = .empty;
+    const reason = try approvalReason(arena, lang, ap, cmd);
+    if (reason.len > 0 and std.mem.eql(u8, ap.toolName(), "bash")) {
+        const sandboxed = std.mem.eql(u8, ap.reasonSlice(), "execute shell command (OS sandboxed)");
+        try appendCommandField(arena, &rows, .{
+            .label = if (sandboxed) lang.text("Access", "执行权限") else lang.text("Reason", "原因"),
+            .text = if (sandboxed) lang.text("Inside the OS sandbox", "在系统沙箱内执行") else try theme.sanitizeTerminalText(arena, reason),
+            .kind = if (ap.is_escalation) .permission else .directory,
+        }, width);
+    }
+    if (cmd.unrestricted) {
+        try appendCommandField(arena, &rows, .{
+            .label = lang.text("Access", "执行权限"),
+            .text = lang.text("Outside the OS sandbox", "在系统沙箱外执行"),
+            .kind = .permission,
+        }, width);
+    }
+    for (cmd.roots, 0..) |root, i| {
+        try appendCommandField(arena, &rows, .{
+            .label = if (i == 0) lang.text("Write to", "额外写入") else try lang.print(arena, "Path {d}", "路径 {d}", .{i + 1}),
+            .text = root,
+            .kind = .permission,
+        }, width);
+    }
+    if (cmd.cwd.len > 0) {
+        try appendCommandField(arena, &rows, .{
+            .label = lang.text("Directory", "工作目录"),
+            .text = try approvalDirectory(arena, cmd, ap.argsSummary()),
+            .kind = .directory,
+        }, width);
+    }
+    const start = rows.items.len;
+    // Don't spend the only visible command row on blank lines or indentation.
+    // Fullscreen preserves the original multiline command.
+    const shown = if (max_rows == 0) cmd.text else std.mem.trimStart(u8, cmd.text, " \t\r\n");
+    try appendCommandField(arena, &rows, .{ .label = lang.text("Command", "执行命令"), .text = shown, .kind = .command }, width);
+    if (cmd.truncated) try rows.append(arena, .{ .kind = .notice, .text = lang.text("… Command preview truncated", "… 命令预览已截断") });
+    if (max_rows == 0 or rows.items.len <= max_rows) return rows.items;
+    // Keep the command in view even when the directory list fills the panel.
+    // Fullscreen uses the same rows without the viewport cap.
+    if (max_rows == 1) {
+        rows.items[0] = rows.items[start];
+        try markPartialCommandRow(arena, &rows.items[0], width);
+        return rows.items[0..1];
+    }
+    const pin = start >= max_rows - 1;
+    const cut = max_rows - 1 - @as(usize, @intFromBool(pin));
+    if (cut > 0 and rows.items[cut].continued)
+        try markPartialCommandRow(arena, &rows.items[cut - 1], width);
+    if (pin) {
+        rows.items[cut] = rows.items[start];
+        if (start + 1 < rows.items.len and rows.items[start + 1].continued)
+            try markPartialCommandRow(arena, &rows.items[cut], width);
+    }
+    rows.items[max_rows - 1] = .{
+        .kind = .notice,
+        .text = if (cmd.truncated)
+            lang.text("… Preview truncated · f full", "… 预览已截断 · f 全屏查看")
+        else
+            try lang.print(arena, "… {d} more lines · f full", "… 还有 {d} 行 · f 全屏查看", .{rows.items.len - max_rows + 1}),
+    };
+    return rows.items[0..max_rows];
+}
+
+fn markPartialCommandRow(arena: std.mem.Allocator, row: *CommandRow, width: usize) !void {
+    row.text = try truncateUtf8ToWidth(arena, try arena.print("{s}…", .{row.text}), width -| command_indent);
+}
+
+/// max_rows caps body rows (0 = unlimited).
 fn buildApprovalPreviewBlock(
     fa: std.mem.Allocator,
+    lang: theme.Language,
+    ap: *const PendingApproval,
     pvw: *const diff_mod.Preview,
     split_toggled: bool,
     width: usize,
@@ -4336,10 +4920,10 @@ fn buildApprovalPreviewBlock(
             const split = diff_mod.chooseSplit(width, split_toggled);
             const lay = try diff_mod.layoutRows(fa, dd, .{ .split = split, .max_rows = if (max_rows > 1) max_rows - 1 else max_rows });
             const header = try fa.print(Glyph.dot ++ " {s}  +{d} −{d}{s}", .{
-                if (d.path.len > 0) d.path else "(file)",
+                if (d.path.len > 0) d.path else lang.text("(file)", "（文件）"),
                 d.added,
                 d.removed,
-                if (d.new_file) "  (new file)" else "",
+                if (d.new_file) lang.text("  (new file)", "  （新文件）") else "",
             });
             return .{
                 .header = header,
@@ -4353,32 +4937,17 @@ fn buildApprovalPreviewBlock(
                 .rows = lay.rows.len,
             };
         },
-        .command => |text| {
-            var lines: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.splitScalar(u8, text, '\n');
-            while (it.next()) |raw| {
-                const ln = std.mem.trimEnd(u8, raw, "\r");
-                if (ln.len == 0) {
-                    try lines.append(fa, "");
-                    continue;
-                }
-                for (try wrapTextToWidth(fa, ln, @max(@as(usize, 8), width))) |w| try lines.append(fa, w);
-            }
-            var rows = lines.items;
-            if (max_rows > 1 and rows.len > max_rows) {
-                const rest = rows.len - (max_rows - 1);
-                rows = rows[0 .. max_rows - 1];
-                try lines.resize(fa, max_rows - 1);
-                try lines.append(fa, try fa.print("… {d} more lines", .{rest}));
-                rows = lines.items;
-            }
-            return .{ .header = "$ command", .body = .{ .cmd = rows }, .rows = rows.len };
+        .command => |cmd| {
+            const rows = try commandRows(fa, lang, ap, cmd, width, max_rows);
+            return .{ .header = lang.text("Command preview", "命令预览"), .body = .{ .cmd = rows }, .rows = rows.len };
         },
     }
 }
 
 fn getOrBuildApprovalPreviewBlock(
     fa: std.mem.Allocator,
+    lang: theme.Language,
+    ap: *const PendingApproval,
     pv_state: *state_mod.ApprovalPreview,
     pvw: *const diff_mod.Preview,
     width: usize,
@@ -4389,6 +4958,7 @@ fn getOrBuildApprovalPreviewBlock(
         .command => false,
     };
     if (pv_state.layout_valid and
+        pv_state.layout_lang == lang and
         pv_state.layout_split == split and
         pv_state.layout_width == width and
         pv_state.layout_max_rows == max_rows)
@@ -4410,14 +4980,16 @@ fn getOrBuildApprovalPreviewBlock(
         };
     }
 
-    const base_alloc = pv_state.alloc orelse return buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, width, max_rows);
+    const base_alloc = pv_state.alloc orelse return buildApprovalPreviewBlock(fa, lang, ap, pvw, pv_state.split_toggled, width, max_rows);
+    pv_state.layout_valid = false;
     if (pv_state.layout_arena == null) {
         pv_state.layout_arena = std.heap.ArenaAllocator.init(base_alloc);
     } else {
         _ = pv_state.layout_arena.?.reset(.{ .retain_with_limit = 512 * 1024 });
     }
     const la = pv_state.layout_arena.?.allocator();
-    const blk = try buildApprovalPreviewBlock(la, pvw, pv_state.split_toggled, width, max_rows);
+    const blk = try buildApprovalPreviewBlock(la, lang, ap, pvw, pv_state.split_toggled, width, max_rows);
+    pv_state.layout_lang = lang;
     pv_state.layout_valid = true;
     pv_state.layout_split = split;
     pv_state.layout_width = width;
@@ -4436,9 +5008,10 @@ fn getOrBuildApprovalPreviewBlock(
     return blk;
 }
 
-fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize, hscroll: usize) void {
+fn drawApprovalPreviewBody(pw: vaxis.Window, lang: theme.Language, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize, hscroll: usize) void {
     switch (b.body) {
         .diff => |lay| _ = diff_mod.drawWithOptions(pw, tokens, lay, .{
+            .lang = lang,
             .scroll = scroll,
             .hscroll = hscroll,
             .show_overflow = true,
@@ -4453,7 +5026,17 @@ fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPre
             }) {
                 const row = pw.child(.{ .y_off = y, .height = 1 });
                 row.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
-                _ = row.printSegment(.{ .text = lines[i], .style = st }, .{ .wrap = .none });
+                const line = lines[i];
+                const label_st: vaxis.Style = .{
+                    .fg = if (line.kind == .permission) tokens.warn else tokens.fg_secondary,
+                    .bg = tokens.bg_card,
+                    .bold = true,
+                };
+                if (line.label.len > 0) _ = row.printSegment(.{ .text = line.label, .style = label_st }, .{ .wrap = .none });
+                _ = row.printSegment(.{ .text = line.text, .style = if (line.kind == .notice) tokens.mutedStyle(tokens.bg_card) else st }, .{
+                    .col_offset = if (line.kind == .notice) 0 else command_indent,
+                    .wrap = .none,
+                });
             }
         },
     }
@@ -4461,7 +5044,7 @@ fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPre
 
 /// Fullscreen approval preview (`f`): whole area below the top session header; scroll state is clamped here.
 fn renderApprovalFullscreen(
-    focus: bool,
+    lang: theme.Language,
     fa: std.mem.Allocator,
     win: vaxis.Window,
     tokens: ThemeTokens,
@@ -4472,11 +5055,12 @@ fn renderApprovalFullscreen(
     comp_w: u16,
     top_hdr_rows: u16,
 ) !void {
+    const zh = lang == .zh;
     const h: u16 = win.height -| (top_hdr_rows + 1); // keep the top session header (if visible) and status bar row visible
     if (h < 6) {
         if (h > 0 and comp_w > 0) {
             const tiny_w = win.child(.{ .x_off = @intCast(margin_x), .y_off = @intCast(top_hdr_rows), .width = comp_w, .height = 1 });
-            renderTinyTerminalNotice(tiny_w, tokens, (if (focus) "授权预览需要更多行" else "Approval preview (terminal too short)"));
+            renderTinyTerminalNotice(tiny_w, tokens, lang.text("Approval preview (terminal too short)", "授权预览需要更多行"));
         }
         return;
     }
@@ -4491,7 +5075,7 @@ fn renderApprovalFullscreen(
     });
     mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const inner_w: usize = mwin.width;
-    const b = try getOrBuildApprovalPreviewBlock(fa, pv_state, pvw, inner_w -| 2, 0);
+    const b = try getOrBuildApprovalPreviewBlock(fa, lang, ap, pv_state, pvw, inner_w -| 2, 0);
     const body_h: usize = @as(usize, mwin.height) -| 2;
     const max_scroll = b.rows -| body_h;
     pv_state.scroll = @min(pv_state.scroll, max_scroll);
@@ -4506,9 +5090,11 @@ fn renderApprovalFullscreen(
         const max_hs = max_lw -| @min(max_lw, text_vis_w);
         pv_state.hscroll = @min(pv_state.hscroll, max_hs);
     }
-    const title = if (pv_state.hscroll > 0)
+    const title = if (!b.is_diff)
+        try fa.print(" {s} {s}  [{d}-{d}/{d}]", .{ if (ap.is_escalation) "!" else "?", b.header, @min(pv_state.scroll + 1, b.rows), @min(pv_state.scroll + body_h, b.rows), b.rows })
+    else if (pv_state.hscroll > 0)
         try fa.print(" ? {s} · {s}  [{d}-{d}/{d} +{d}]", .{
-            if (focus) md_mod.toolAction(.zh, ap.toolName()) else ap.toolName(),
+            approvalTool(lang, ap.toolName()),
             b.header,
             @min(pv_state.scroll + 1, b.rows),
             @min(pv_state.scroll + body_h, b.rows),
@@ -4517,7 +5103,7 @@ fn renderApprovalFullscreen(
         })
     else
         try fa.print(" ? {s} · {s}  [{d}-{d}/{d}]", .{
-            if (focus) md_mod.toolAction(.zh, ap.toolName()) else ap.toolName(),
+            approvalTool(lang, ap.toolName()),
             b.header,
             @min(pv_state.scroll + 1, b.rows),
             @min(pv_state.scroll + body_h, b.rows),
@@ -4530,18 +5116,20 @@ fn renderApprovalFullscreen(
         .style = .{ .fg = border_fg, .bg = hdr_bg, .bold = true },
     }, .{});
     const body = mwin.child(.{ .x_off = 1, .y_off = 1, .width = mwin.width -| 2, .height = @intCast(body_h) });
-    drawApprovalPreviewBody(body, tokens, b, pv_state.scroll, pv_state.hscroll);
+    drawApprovalPreviewBody(body, lang, tokens, b, pv_state.scroll, pv_state.hscroll);
     const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
     foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
     // Fullscreen consumes decision keys. Return to the approval panel before deciding.
     const full_hint = if (ap.submit_state == .submitting)
-        (if (focus) "正在提交决定…" else "Submitting decision… · please wait")
+        (if (zh) "正在提交决定…" else "Submitting decision… · please wait")
     else if (ap.submit_state == .failed)
-        (if (focus) "提交失败，按 Esc 返回重试" else "Esc back · submit failed, retry in panel")
+        (if (zh) "提交失败，按 Esc 返回重试" else "Esc back · submit failed, retry in panel")
+    else if (!b.is_diff)
+        lang.text("f/Esc back · ↑↓ scroll · Home/End jump", "f/Esc 返回 · ↑↓ 滚动 · Home/End 跳转")
     else if (inner_w >= 64)
-        (if (focus) "f/Esc 返回 · ↑↓ 滚动 · ←→ 平移 · t 布局 · Home/End 跳转" else "f/Esc back · ↑↓ scroll · ←→ pan · t layout · Home/End jump")
+        (if (zh) "f/Esc 返回 · ↑↓ 滚动 · ←→ 平移 · t 布局 · Home/End 跳转" else "f/Esc back · ↑↓ scroll · ←→ pan · t layout · Home/End jump")
     else
-        (if (focus) "f/Esc 返回 · ↑↓ 滚动 · ←→ 平移 · t 布局" else "f/Esc back · ↑↓ scroll · ←→ pan · t layout");
+        (if (zh) "f/Esc 返回 · ↑↓ 滚动 · ←→ 平移 · t 布局" else "f/Esc back · ↑↓ scroll · ←→ pan · t layout");
     const hint_shown = try truncateUtf8ToWidth(fa, full_hint, @max(@as(usize, 4), inner_w -| 2));
     renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
 }

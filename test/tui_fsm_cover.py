@@ -301,6 +301,10 @@ class Driver:
         self._used_locked_preset = False
         self.w = get_worker()
         self.mock = self.w.mock
+        # Building a worker's first session template resets the mock and opens
+        # models_gate. Finish it before applying this case's probe controls.
+        session = root in ("idle_session", "running_session")
+        info = self.w.restore_session_root(layout) if session and not (live_snapshots and layout == "focus") else None
         self.mock.reset()
         if hold_probe:
             self.mock.models_gate.clear()
@@ -308,8 +312,8 @@ class Driver:
         self.hold_file.unlink(missing_ok=True)
         self.hold_attachment = hold_attachment
         self.temp_h: Harness | None = None
-        if root in ("idle_session", "running_session"):
-            if live_snapshots and layout == "focus":
+        if session:
+            if info is None:
                 # Focus rewind witnesses assume a 2-turn session (`[Turn 0, Turn 1 (sel=1, edited>0), Turn 2]`).
                 self.temp_h = Harness(
                     self.mock,
@@ -327,7 +331,6 @@ class Driver:
                 self.temp_h.env["ZBIT_HOLD_ATTACHMENT"] = str(self.hold_file)
                 self.p = self.temp_h.session(cols, rows)
             else:
-                info = self.w.restore_session_root(layout)
                 if permission != "auto":
                     cfg_p = info["root"] / "cfg" / "config.json"
                     cobj = json.loads(cfg_p.read_text())
@@ -444,8 +447,8 @@ class Driver:
         return None
 
     def apply(self, event_id: str, target_state: str = "") -> None:
-        if event_id == "_open_permissions":
-            self.p.write(b"/permissions ")
+        if event_id in ("_open_permissions", "_type_help"):
+            self.p.write(b"/permissions " if event_id == "_open_permissions" else b"/help")
             self.settle(0.08, 0.02)
             return
         if event_id in EXTERNAL_SKIP_EVENTS:
@@ -857,6 +860,12 @@ def _normalize_prefix(layout: str, prefix: list[str], t: dict) -> list[str]:
     if layout == "classic" and t.get("fx") == "config_set" and t["event"] in ("enter", "alt_enter") and "cmd_model" in out:
         idx = len(out) - 1 - out[::-1].index("cmd_model")
         out = out[: idx + 1] + ["tab"] + out[idx + 1 :]
+    # A bare slash with another item highlighted is also s1o, but a space
+    # keeps that search open. Use an exact command for the plain draft edge.
+    if (layout == "focus" and t["from"] == "slash_popup" and t["event"] == "space"
+            and (t["to"].endswith("_typing") or t["to"] == "interrupting")
+            and out[-2:] == ["ch_slash", "up"]):
+        out = out[:-2] + ["_type_help"]
     # Concrete `/permissions ` representative for focus `slash_arg_popup` witnesses.
     if layout == "focus" and t["from"] == "slash_arg_popup":
         if out == ["ch_x", "enter"] or out == ["up", "enter"]:
@@ -995,9 +1004,13 @@ def _drive_once(
             permission=perm,
         )
         drv.build_root()
-        for ev in prefix:
+        for i, ev in enumerate(prefix):
             next_hint = "setup_manual" if (ev in ("rsp_probe_fail", "rpc_error") and t["from"] == "setup_manual") else ""
             drv.apply(ev, target_state=next_hint)
+            if layout == "focus" and ev == "sse_done_ok" and seq[i + 1] == "ch_r":
+                # A quiet PTY can still be showing the running review. Wait for
+                # the completed turn to enable Rewind before sending its key.
+                drv.p.wait_for(lambda s: "r Rewind" in s.full_text(), timeout=timeout, desc="review enables Rewind")
 
         # `setup_saving` completes over the in-process socketpair in <0.5ms; confirm save banner or saved notice.
         if t["from"] == "setup_saving" and t["event"] == "rsp_ok":

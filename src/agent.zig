@@ -594,9 +594,10 @@ pub const EventPayload = union(enum) {
     text_delta: []const u8,
     reasoning_delta: []const u8,
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
-    tool_start: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "" },
+    tool_start: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "", tool_index: ?u32 = null },
     tool_end: struct {
         call_id: []const u8,
+        tool_index: ?u32 = null,
         name: []const u8,
         args_summary: []const u8 = "",
         content: []const u8,
@@ -633,7 +634,7 @@ pub const EventPayload = union(enum) {
     subagent_started: SubagentLifecyclePayload,
     subagent_updated: SubagentLifecyclePayload,
     subagent_completed: SubagentLifecyclePayload,
-    done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "" },
+    done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "", summary_json: []const u8 = "", client_op_id: []const u8 = "" },
 };
 
 pub const Event = struct {
@@ -655,7 +656,7 @@ pub const InterruptScope = enum {
 
 pub const Command = union(enum) {
     send_turn: struct { client_op_id: []const u8, prompt: []const u8 },
-    inject: struct { client_op_id: []const u8, mode: InjectMode, text: []const u8 },
+    inject: struct { client_op_id: []const u8, mode: InjectMode, text: []const u8, bound_turn: ?u64 = null },
     interrupt,
     interrupt_current_turn,
     rewind: struct { turn_idx: u32, restore_files: bool },
@@ -5491,6 +5492,22 @@ pub const Session = struct {
         });
     }
 
+    /// A delayed Esc belongs to a single turn, even if the next command
+    /// has already become active by the time the request is processed.
+    pub fn interruptMatchingTurn(self: *Session, expected: u64) bool {
+        const epoch = self.cancel_scope.activeEpoch(self.io);
+        if (epoch == 0 or expected == 0) return false;
+        var targets = snapshotChildCancelTargets(self, .current_turn);
+        defer freeChildCancelTargets(self.allocs.l0, &targets);
+        self.mailbox_mutex.lockUncancelable(self.io);
+        const matches = self.active_turn_id == expected;
+        self.mailbox_mutex.unlock(self.io);
+        if (!matches or !self.cancel_scope.cancelMatchingActive(self.io, epoch)) return false;
+        self.cancelInteractionsForEpoch(epoch);
+        cancelSnapshottedChildTargets(self, targets.items);
+        return true;
+    }
+
     /// True if this session has an active turn or accepted-but-unstarted queued turns/steers/commands.
     pub fn hasCancellableWork(self: *Session) bool {
         if (self.isTurnActive()) return true;
@@ -5582,41 +5599,79 @@ pub const Session = struct {
         return false;
     }
 
+    /// The final step seals the mailbox under this same lock before emitting
+    /// done. A declined injection remains entirely owned by the caller.
+    pub fn steerIfActive(self: *Session, expected: ?u64, op: []const u8, text: []const u8) !bool {
+        // CancelScope's wake hook acquires mailbox_mutex. Never enter
+        // CancelScope from inside the mailbox critical section.
+        const epoch = self.cancel_scope.issueEpoch(self.io);
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        if (!self.turn_active_for_steer or self.active_turn_id == 0 or self.interrupted.load(.acquire)) return false;
+        if (expected) |id| if (id != self.active_turn_id) return false;
+        try self.enqueueInjection(.{ .client_op_id = op, .mode = .steer, .text = text, .bound_turn = self.active_turn_id }, epoch);
+        return true;
+    }
+
+    // An accepted steer can still be pending when the model fails or the
+    // user interrupts. Do not let the idle actor start it as a new request.
+    fn finishSteerWindow(self: *Session, turn_id: u64) void {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        if (self.active_turn_id != turn_id) return;
+        self.active_turn_id = 0;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        // A parent can already have received the completion and queued
+        // the next objective. Its step-zero steering window belongs to the
+        // queued envelope, not to the turn whose defer is running now.
+        self.turn_active_for_steer = for (self.follow_up_queue.items) |item| {
+            if (item.is_envelope) break true;
+        } else false;
+        var keep: usize = 0;
+        for (self.steer_queue.items) |st| {
+            if (st.bound_turn == turn_id) {
+                self.allocs.l0.free(st.client_op_id);
+                self.allocs.l0.free(st.text);
+            } else {
+                self.steer_queue.items[keep] = st;
+                keep += 1;
+            }
+        }
+        self.steer_queue.items.len = keep;
+    }
+
+    fn enqueueInjection(self: *Session, ij: @FieldType(Command, "inject"), ep: u64) !void {
+        const l0 = self.allocs.l0;
+        const op_copy = try l0.dupe(u8, ij.client_op_id);
+        errdefer l0.free(op_copy);
+        const txt_copy = try l0.dupe(u8, ij.text);
+        errdefer l0.free(txt_copy);
+
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const size = try self.queueItemBytes(op_copy, txt_copy, null);
+        switch (ij.mode) {
+            .follow_up => try self.follow_up_queue.append(l0, .{
+                .client_op_id = op_copy,
+                .text = txt_copy,
+                .wire_bytes = size,
+                .enqueue_epoch = ep,
+            }),
+            .steer => try self.steer_queue.append(l0, .{
+                .client_op_id = op_copy,
+                .text = txt_copy,
+                .bound_turn = ij.bound_turn,
+                .wire_bytes = size,
+                .enqueue_epoch = ep,
+            }),
+        }
+        self.cmd_cond.signal(self.io);
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;
-
-        switch (cmd) {
-            .inject => |ij| {
-                const op_copy = try l0.dupe(u8, ij.client_op_id);
-                errdefer l0.free(op_copy);
-                const txt_copy = try l0.dupe(u8, ij.text);
-                errdefer l0.free(txt_copy);
-                const ep = self.cancel_scope.issueEpoch(self.io);
-
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
-                const size = try self.queueItemBytes(op_copy, txt_copy, null);
-                switch (ij.mode) {
-                    .follow_up => try self.follow_up_queue.append(l0, .{
-                        .client_op_id = op_copy,
-                        .text = txt_copy,
-                        .wire_bytes = size,
-                        .enqueue_epoch = ep,
-                    }),
-                    .steer => try self.steer_queue.append(l0, .{
-                        .client_op_id = op_copy,
-                        .text = txt_copy,
-                        .wire_bytes = size,
-                        .enqueue_epoch = ep,
-                    }),
-                }
-                self.cmd_cond.signal(self.io);
-                return;
-            },
-            else => {},
-        }
-
         const owned: OwnedCommand = switch (cmd) {
             .send_turn => |st| blk: {
                 const op_copy = try l0.dupe(u8, st.client_op_id);
@@ -5629,7 +5684,7 @@ pub const Session = struct {
                     .enqueue_epoch = ep,
                 } };
             },
-            .inject => unreachable,
+            .inject => |ij| return self.enqueueInjection(ij, self.cancel_scope.issueEpoch(self.io)),
             .interrupt => blk: {
                 var targets = snapshotChildCancelTargets(self, .whole_tree);
                 defer freeChildCancelTargets(l0, &targets);
@@ -5817,7 +5872,11 @@ pub const Session = struct {
                 if (se.summary.len > 0) l0.free(se.summary);
                 if (se.call_id.len > 0) l0.free(se.call_id);
             },
-            .done => |d| if (d.err_msg.len > 0) l0.free(d.err_msg),
+            .done => |d| {
+                if (d.err_msg.len > 0) l0.free(d.err_msg);
+                if (d.summary_json.len > 0) l0.free(d.summary_json);
+                if (d.client_op_id.len > 0) l0.free(d.client_op_id);
+            },
             else => {},
         }
     }
@@ -5932,8 +5991,13 @@ pub const Session = struct {
     }
 
     pub fn cancelPendingInteractions(self: *Session) void {
+        self.cancelInteractionsForEpoch(null);
+    }
+
+    fn cancelInteractionsForEpoch(self: *Session, epoch: ?u64) void {
         self.interact_mutex.lockUncancelable(self.io);
         defer self.interact_mutex.unlock(self.io);
+        if (epoch) |target| if (self.cancel_scope.activeEpoch(self.io) != target) return;
         if (self.pending_approval_id != null and self.pending_approval_decision == null) {
             // Release both the session waiter and the subscriber's pending state.
             emitEvent(self, .{ .approval_resolved = .{ .approval_id = self.pending_approval_id.?, .decision = .denied } }) catch {};
@@ -7491,10 +7555,10 @@ fn stageWalHydrationFromRecordsWithBlobs(
                         tc_owned = try l0.dupe(u8, tc_json);
                     }
                 }
-                if (content.len == 0 and tc_owned.len == 0) {
-                    if (tc_owned.len > 0) l0.free(tc_owned);
-                    continue;
-                }
+                // Even an empty stop can carry the confirmed receipt for the turn.
+                const summary = try restoreReplySummary(l0, obj.get("turn_summary"), recs[ridx..]);
+                errdefer if (summary.len != 0) l0.free(summary);
+                if (content.len == 0 and tc_owned.len == 0 and summary.len == 0) continue;
                 const role_d = try l0.dupe(u8, "assistant");
                 errdefer l0.free(role_d);
                 const content_d = try l0.dupe(u8, content);
@@ -7508,6 +7572,7 @@ fn stageWalHydrationFromRecordsWithBlobs(
                     .role = role_d,
                     .content = content_d,
                     .tool_calls_json = tc_owned,
+                    .display_json = summary,
                     .est_tokens = estimateTokens(content) + tc_tokens,
                 });
             },
@@ -7981,6 +8046,8 @@ fn writeTranscriptEntryJson(
         if (e.duration_ms) |ms| try writer.print(",\"duration_ms\":{d}", .{ms});
         if (e.display_json.len > 0) try writer.print(",\"display\":{s}", .{e.display_json});
     }
+    if (e.kind == .assistant and e.display_json.len > 0)
+        try writer.print(",\"turn_summary\":{s}", .{e.display_json});
     try writer.writeAll(",\"content\":\"");
     try std.json.Stringify.encodeJsonStringChars(content_prefix, .{}, writer);
     if (content_suffix.len > 0) {
@@ -8391,6 +8458,7 @@ const OwnedFollowUp = struct {
 const OwnedSteer = struct {
     client_op_id: []u8,
     text: []u8,
+    bound_turn: ?u64 = null,
     wire_bytes: usize = 0,
     enqueue_epoch: u64 = 0,
     is_envelope: bool = false,
@@ -8514,6 +8582,8 @@ const HistoryEntry = struct {
     tool_call_id: []u8 = &.{},
     tool_name: []u8 = &.{},
     tool_args_summary: []u8 = &.{},
+    // Transcript-only JSON: tool display or final assistant receipt.
+    // Never serialized into the model's input messages.
     display_json: []u8 = &.{},
     duration_ms: ?u64 = null,
     tool_calls_json: []u8 = &.{},
@@ -8718,7 +8788,9 @@ fn freeSessionLineage(l0: std.mem.Allocator, lin: SessionLineage) void {
 
 fn sessionCancelWakeCb(ctx: *anyopaque, epoch: u64) void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    self.net_cancel.triggerEpoch(self.io, epoch);
+    if (epoch > self.cancel_scope.cancelledThrough()) {
+        self.net_cancel.triggerSingle(self.io, epoch);
+    } else self.net_cancel.triggerEpoch(self.io, epoch);
     self.jobs.wakeWaiters();
     wakeMailboxWaiters(self);
     if (self.shared) |sr| {
@@ -9281,7 +9353,7 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
             finalizeChildPreLoopStatus(self, attempted_turn_id, st, @errorName(err));
         }
         if (!emitted_done) {
-            emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
+            emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err), .client_op_id = input_meta.message_id } }) catch {};
             emitTerminalTurnFailureSample(self, attempted_turn_id, err == error.Canceled);
         }
     };
@@ -9346,7 +9418,7 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
             const nm = try l0.dupe(u8, ts.name);
             errdefer l0.free(nm);
             const as: []const u8 = if (ts.args_summary.len > 0) try l0.dupe(u8, ts.args_summary) else "";
-            break :blk .{ .tool_start = .{ .call_id = cid, .name = nm, .args_summary = as } };
+            break :blk .{ .tool_start = .{ .call_id = cid, .name = nm, .args_summary = as, .tool_index = ts.tool_index } };
         },
         .tool_end => |te| blk: {
             const cid = try l0.dupe(u8, te.call_id);
@@ -9360,6 +9432,7 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
             const dj: []const u8 = if (te.display_json.len > 0) try l0.dupe(u8, te.display_json) else "";
             break :blk .{ .tool_end = .{
                 .call_id = cid,
+                .tool_index = te.tool_index,
                 .name = nm,
                 .args_summary = as,
                 .content = cnt,
@@ -9435,11 +9508,19 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
                 else => unreachable,
             };
         },
-        .done => |d| .{ .done = .{
-            .turn_id = d.turn_id,
-            .ok = d.ok,
-            .err_msg = if (d.err_msg.len > 0) try l0.dupe(u8, d.err_msg) else "",
-        } },
+        .done => |d| blk: {
+            const msg = if (d.err_msg.len > 0) try l0.dupe(u8, d.err_msg) else "";
+            errdefer if (msg.len > 0) l0.free(msg);
+            const op = if (d.client_op_id.len > 0) try l0.dupe(u8, d.client_op_id) else "";
+            errdefer if (op.len > 0) l0.free(op);
+            break :blk .{ .done = .{
+                .turn_id = d.turn_id,
+                .ok = d.ok,
+                .err_msg = msg,
+                .client_op_id = op,
+                .summary_json = if (d.summary_json.len > 0) try l0.dupe(u8, d.summary_json) else "",
+            } };
+        },
         else => payload,
     };
 }
@@ -10535,6 +10616,19 @@ fn extractToolDisplayTarget(
     if (std.mem.eql(u8, tool_name, "bash")) {
         if (extractJsonStrField(alloc, args_json, "command")) |cmd| {
             defer alloc.free(cmd);
+            // Keep the command in the display summary even if a working
+            // directory alone would exhaust the byte budget. Execution and
+            // approvals continue to use the original arguments.
+            const line = std.mem.trim(u8, cmd, " \t\r\n");
+            if (line.len > 72 and std.mem.startsWith(u8, line, "cd ")) {
+                if (std.mem.indexOf(u8, line, " && ")) |sep| {
+                    if (sep > 24 and std.mem.indexOfAny(u8, line[3..sep], " \t#;&|$()<>\\'\"\x60\r\n") == null) {
+                        const preview = try alloc.print("cd …{s}", .{line[sep..]});
+                        defer alloc.free(preview);
+                        return collapseInlineWhitespaceTruncated(alloc, preview, 72);
+                    }
+                }
+            }
             return collapseInlineWhitespaceTruncated(alloc, cmd, 72);
         }
     } else if (std.mem.eql(u8, tool_name, "read") or std.mem.eql(u8, tool_name, "write") or std.mem.eql(u8, tool_name, "edit")) {
@@ -10751,6 +10845,7 @@ fn awaitInteractiveApproval(
     args_json: []const u8,
     is_escalation: bool,
     reason: []const u8,
+    bash_cwd: ?[]const u8,
 ) !ApprovalWaitOutcome {
     const l0 = self.allocs.l0;
     if (!is_escalation) {
@@ -10792,7 +10887,7 @@ fn awaitInteractiveApproval(
     self.interact_mutex.unlock(self.io);
 
     // In-memory preview (diff / full command); never writes the file. Failures just omit the preview.
-    const preview_json: []const u8 = (tools.buildApprovalPreviewJsonWithCwd(self.io, l2, self.toolBaseCwd(), tool_name, args_json) catch null) orelse "";
+    const preview_json: []const u8 = (tools.buildApprovalPreviewForPlan(self.io, l2, self.toolBaseCwd(), tool_name, args_json, bash_cwd) catch null) orelse "";
     try emitEvent(self, .{ .approval_required = .{
         .approval_id = aid,
         .tool_name = tool_name,
@@ -11824,9 +11919,92 @@ fn appendUserSteerNote(self: *Session, alloc: std.mem.Allocator, note: []const u
     try self.appendL1TailNote(wrapped);
 }
 
+// Keep optional presentation data with the final assistant step. This is
+// the record followed by transcript paging, branch restores and -c.
+fn restoreReplySummary(alloc: std.mem.Allocator, value: ?std.json.Value, tail: []const store.WalRecord) ![]u8 {
+    const v = value orelse return &.{};
+    if (v != .object) return &.{};
+    // A crash can leave only the first record of the final two-record batch.
+    // Use the original order here, since active history excludes turn_end.
+    if (tail.len < 2) return &.{};
+    const step = tail[0];
+    const end = tail[1];
+    if (end.kind != .turn_end or end.turn_id != step.turn_id or end.branch_generation != step.branch_generation or
+        end.step_idx != step.step_idx or end.attempt_id != step.attempt_id) return &.{};
+    const terminal = std.json.parseFromSlice(struct { status: []const u8 }, alloc, end.payload_json, .{ .ignore_unknown_fields = true }) catch return &.{};
+    defer terminal.deinit();
+    if (!std.mem.eql(u8, terminal.value.status, "completed")) return &.{};
+    const model = v.object.get("model") orelse return &.{};
+    const elapsed = v.object.get("elapsed_ms") orelse return &.{};
+    const rate = v.object.get("tok_per_sec") orelse return &.{};
+    if (model != .string or model.string.len > 128 or elapsed != .integer or elapsed.integer < 0 or
+        rate != .integer or rate.integer < 0 or rate.integer > std.math.maxInt(u32)) return &.{};
+    return std.json.Stringify.valueAlloc(alloc, .{ .model = model.string, .elapsed_ms = elapsed.integer, .tok_per_sec = rate.integer }, .{});
+}
+
+test "reply summary needs its matching completed WAL closing record" {
+    const a = std.testing.allocator;
+    const v = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"model":"test","elapsed_ms":1400,"tok_per_sec":27}
+    , .{});
+    defer v.deinit();
+    var batch = [_]store.WalRecord{
+        .{ .seq = 2, .kind = .step_assistant, .turn_id = 3 },
+        .{ .seq = 3, .kind = .turn_end, .turn_id = 3, .payload_json = "{\"status\":\"interrupted\"}" },
+    };
+    try std.testing.expectEqual(0, (try restoreReplySummary(a, v.value, batch[0..1])).len);
+    try std.testing.expectEqual(0, (try restoreReplySummary(a, v.value, &batch)).len);
+    batch[1].payload_json = "{\"status\":\"completed\"}";
+    batch[1].turn_id = 4;
+    try std.testing.expectEqual(0, (try restoreReplySummary(a, v.value, &batch)).len);
+    batch[1].turn_id = 3;
+    const summary = try restoreReplySummary(a, v.value, &batch);
+    defer a.free(summary);
+    try std.testing.expect(summary.len > 0);
+}
+
+const ReplyRate = struct {
+    tokens: u64 = 0,
+    seconds: f64 = 0,
+    reliable: bool = true,
+
+    fn add(self: *ReplyRate, step: ModelStepResult) void {
+        if (step.estimated or step.speed <= 0 or !std.math.isFinite(step.speed)) {
+            self.reliable = false;
+            return;
+        }
+        self.tokens +|= step.output;
+        self.seconds += @as(f64, @floatFromInt(step.output)) / step.speed;
+    }
+
+    fn measured(self: ReplyRate) u32 {
+        if (!self.reliable or self.seconds < 0.25) return 0;
+        const rate = @round(@as(f64, @floatFromInt(self.tokens)) / self.seconds);
+        return if (rate <= std.math.maxInt(u32)) @intFromFloat(rate) else 0;
+    }
+};
+
+test "reply rate weights decode time across calls and omits estimates and brief bursts" {
+    var rate: ReplyRate = .{};
+    var step: ModelStepResult = .{ .eff_attempt = 1, .step_asst_payload = "{}", .model = "model", .output = 10, .speed = 100, .estimated = false };
+    rate.add(step);
+    try std.testing.expectEqual(0, rate.measured());
+    step.output = 300;
+    step.speed = 300;
+    rate.add(step);
+    try std.testing.expectEqual(282, rate.measured());
+    step.estimated = true;
+    rate.add(step);
+    try std.testing.expectEqual(0, rate.measured());
+}
+
 const ModelStepResult = struct {
     eff_attempt: u64,
     step_asst_payload: []const u8,
+    model: []const u8,
+    output: u64,
+    speed: f64,
+    estimated: bool,
 };
 
 const TurnExit = struct {
@@ -12266,6 +12444,10 @@ fn runModelStep(
     return .{ .ok = .{
         .eff_attempt = stats.attempt_id,
         .step_asst_payload = asst_payload,
+        .model = if (ext_mod.containsPotentialSecret(cfg_snap.model, extra_secrets)) "" else clampUtf8Bytes(cfg_snap.model, 128),
+        .output = out_stats.usage.completion_tokens,
+        .speed = out_stats.tok_per_sec,
+        .estimated = out_stats.rate_estimated or out_stats.usage.completion_estimated,
     } };
 }
 
@@ -12274,18 +12456,20 @@ fn recordToolRejection(
     l2: std.mem.Allocator,
     turn_id: u64,
     step_idx: u32,
-    call_id: []const u8,
-    name: []const u8,
+    call: *const CollectedCall,
     args_summary: []const u8,
     effective_args: []const u8,
     err_msg: []const u8,
     step_outcomes: *std.ArrayList(StepToolDigest),
     pre_committed: *std.ArrayList(DeferredToolWal),
 ) !void {
+    const call_id = call.id;
+    const name = call.name;
     const payload = try makeToolCommittedPayload(l2, true, name, args_summary, true, err_msg);
     try pre_committed.append(l2, .{ .call_id = call_id, .payload = payload });
     try emitEvent(self, .{ .tool_end = .{
         .call_id = call_id,
+        .tool_index = call.index,
         .name = name,
         .args_summary = args_summary,
         .content = err_msg,
@@ -12421,24 +12605,24 @@ fn executeToolBatchWithCancel(
 
     for (calls) |tc| {
         var target_summary = try extractToolDisplayTarget(self.io, l2, eff_cwd, tc.name, tc.args.items);
-        try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary } });
+        try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary, .tool_index = tc.index } });
 
         if ((cancel_token != null and cancel_token.?.isCancelled()) or self.interrupted.load(.acquire)) {
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, "[TOOL_CANCELLED] Cancelled by interrupt.", &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, tc.args.items, "[TOOL_CANCELLED] Cancelled by interrupt.", &step_outcomes, &pre_committed);
             continue;
         }
 
         // 0. Runtime frozen-Registry membership check BEFORE any validation/approval/dispatch.
         if (self.reg.isAllowedAtRuntime(tc.name) == null) {
             const denied = try l2.print("[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{tc.name});
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, denied, &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, tc.args.items, denied, &step_outcomes, &pre_committed);
             continue;
         }
 
         // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
         if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, tc.args.items)) |malformed_msg| {
             step_had_malformed = true;
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
             continue;
         }
 
@@ -12448,7 +12632,7 @@ fn executeToolBatchWithCancel(
         const decision = self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
         switch (decision) {
             .deny => |reason| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
                 continue;
             },
             .ask => |reason| {
@@ -12457,7 +12641,7 @@ fn executeToolBatchWithCancel(
             .modify => |new_args| {
                 if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                     step_had_malformed = true;
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                     continue;
                 }
                 effective_args = new_args;
@@ -12474,7 +12658,7 @@ fn executeToolBatchWithCancel(
             const mcp_dec = try evalMcpTargetRuleHooks(self, l2, effective_args);
             switch (mcp_dec) {
                 .deny => |reason| {
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
                     continue;
                 },
                 .ask => |reason| {
@@ -12483,14 +12667,14 @@ fn executeToolBatchWithCancel(
                 .modify => |new_args| {
                     if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                         step_had_malformed = true;
-                        try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
+                        try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                         continue;
                     }
                     // Re-verify modified target against global deny/ask rules
                     const recheck = try evalMcpTargetRuleHooks(self, l2, new_args);
                     switch (recheck) {
                         .deny => |r| {
-                            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, r, &step_outcomes, &pre_committed);
+                            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, new_args, r, &step_outcomes, &pre_committed);
                             continue;
                         },
                         .ask => |r| {
@@ -12511,7 +12695,7 @@ fn executeToolBatchWithCancel(
         // 3. Durable outcome_unknown 恢复期阻塞（含共享工作区子代理写围栏，冲突/写入/外部调用必须先对账）
         if ((self.unknown_calls.items.len > 0 or self.child_workspace_unknown_count.load(.acquire) > 0) and !isPureReadOnlyCall(l2, tc.name, effective_args)) {
             const blocked_msg = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Mutating/exclusive tool blocked while unresolved outcome_unknown call(s) remain from WAL replay. Inspect state and call reconcileUnknownCall first. Do NOT retry identical arguments.";
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
             continue;
         }
 
@@ -12527,13 +12711,13 @@ fn executeToolBatchWithCancel(
         var pinned_mcp_opt: ?PinnedMcpCall = null;
         if (std.mem.eql(u8, tc.name, "mcp_call")) {
             if (try validateMcpCallPreDispatch(self, l2, effective_args)) |pre_err| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
                 continue;
             }
             pinned_mcp_opt = try snapshotMcpCallIdentity(self, l2, effective_args);
         } else if (std.mem.eql(u8, tc.name, "mcp_search")) {
             if (try validateMcpSearchPreDispatch(self, l2, effective_args)) |pre_err| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
                 continue;
             }
         }
@@ -12552,7 +12736,7 @@ fn executeToolBatchWithCancel(
             const plan = try planBashExecution(self, l2, effective_args, hook_ask_reason);
             switch (plan) {
                 .reject => |rej_msg| {
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, rej_msg, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, rej_msg, &step_outcomes, &pre_committed);
                     continue;
                 },
                 .decision => |dec| {
@@ -12564,13 +12748,14 @@ fn executeToolBatchWithCancel(
                             effective_args,
                             dec.outcome == .escalate,
                             dec.reason,
+                            dec.cwd_canon,
                         );
                         if (!wait_res.allowed) {
                             const denied_msg = if (wait_res.note.len > 0)
                                 try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
                             else
                                 try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, dec.reason });
-                            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
+                            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
                             continue;
                         }
                     }
@@ -12587,12 +12772,12 @@ fn executeToolBatchWithCancel(
                 }
                 const raw_p = extractJsonStrField(l2, effective_args, "path") orelse {
                     const bind_err = "[TOOL_DENIED code=TARGET_BIND_FAILED] Missing target path for approval binding.";
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
                     continue;
                 };
                 const ws_abs = resolveWorkspaceRootAbs(self.io, l2, eff_cwd) catch |err| {
                     const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to resolve workspace for '{s}' ({s}).", .{ raw_p, @errorName(err) });
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
                     continue;
                 };
                 approved_target = tools.captureApprovedTargetBinding(self.io, l2, ws_abs, raw_p) catch |err| blk: {
@@ -12600,7 +12785,7 @@ fn executeToolBatchWithCancel(
                         if (err == error.Unsupported) break :blk null;
                     }
                     const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to bind target identity for '{s}' ({s}).", .{ raw_p, @errorName(err) });
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
                     continue;
                 };
             }
@@ -12616,13 +12801,14 @@ fn executeToolBatchWithCancel(
                     effective_args,
                     verdict.outcome == .escalate,
                     verdict.reason,
+                    null,
                 );
                 if (!wait_res.allowed) {
                     const denied_msg = if (wait_res.note.len > 0)
                         try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
                     else
                         try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
                     continue;
                 }
             }
@@ -12630,13 +12816,13 @@ fn executeToolBatchWithCancel(
         if (std.mem.eql(u8, tc.name, "task")) {
             var parsed_opts = parseTaskToolOpts(self, l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid task arguments: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             parsed_opts.call_id = tc.id;
             var wt_opt = prepareWorktreeForSpawnOpts(self, self.allocs.l0, parsed_opts) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Failed to prepare worktree isolation: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             defer if (wt_opt) |*wt| wt.deinit(self.allocs.l0);
@@ -12664,7 +12850,7 @@ fn executeToolBatchWithCancel(
                     error.CompactTierBackgroundDenied => "[TOOL_DENIED code=COMPACT_TIER] background=true is not enabled in compact task-only tier.",
                     else => try l2.print("[SUBAGENT_ERROR] Cannot resolve subagent config: {s}", .{@errorName(err)}),
                 };
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             errdefer {
@@ -12693,7 +12879,7 @@ fn executeToolBatchWithCancel(
         } else if (std.mem.eql(u8, tc.name, "send_input")) {
             const parsed_send = parseSendInputToolArgs(l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid send_input arguments: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             has_side_effect = true;
@@ -12711,7 +12897,7 @@ fn executeToolBatchWithCancel(
         } else if (std.mem.eql(u8, tc.name, "wait_agent")) {
             const parsed_wait = parseWaitAgentToolArgs(l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid wait_agent arguments: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             try pending_waits.append(l2, .{
@@ -13222,6 +13408,7 @@ fn executeToolBatchWithCancel(
         for (unified.items) |u| {
             try emitEvent(self, .{ .tool_end = .{
                 .call_id = u.call_id,
+                .tool_index = u.tool_index,
                 .name = u.name,
                 .args_summary = u.args_summary,
                 .content = u.content,
@@ -13266,7 +13453,7 @@ fn resolveGuardrailGate(
     reason: []const u8,
 ) !bool {
     if (isInteractiveMode(self)) {
-        const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason);
+        const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason, null);
         if (wait_res.allowed) return true;
         if (wait_res.note.len > 0) {
             try appendUserSteerNote(self, l2, wait_res.note);
@@ -13398,11 +13585,7 @@ fn executeTurnWithInput(
         self.active_turn_branch_gen = self.branch_generation;
         self.mailbox_mutex.unlock(self.io);
     }
-    defer {
-        self.mailbox_mutex.lockUncancelable(self.io);
-        if (self.active_turn_id == turn_id) self.active_turn_id = 0;
-        self.mailbox_mutex.unlock(self.io);
-    }
+    defer self.finishSteerWindow(turn_id);
 
     self.net_cancel.prepareEpoch(self.io, cancel_token.epoch);
 
@@ -13431,7 +13614,7 @@ fn executeTurnWithInput(
             self.turn_active_for_steer = false;
             self.mailbox_mutex.unlock(self.io);
             emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err), .client_op_id = input_meta.message_id } });
             return err;
         };
     } else {
@@ -13440,7 +13623,7 @@ fn executeTurnWithInput(
             self.turn_active_for_steer = false;
             self.mailbox_mutex.unlock(self.io);
             emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err), .client_op_id = input_meta.message_id } });
             return err;
         };
     }
@@ -13537,6 +13720,7 @@ fn executeTurnLoop(
     var loop_guard: LoopGuard = .{};
     var effective_max_steps: u32 = init_max_steps;
     var effective_budget_tokens: u64 = init_budget_tokens;
+    var reply_rate: ReplyRate = .{};
 
     var step_idx: u32 = 0;
     while (step_idx < effective_max_steps) : (step_idx += 1) {
@@ -13618,6 +13802,7 @@ fn executeTurnLoop(
             },
         };
 
+        reply_rate.add(step_res);
         if (step_ctx.calls.items.len == 0) {
             // Atomically check if any accepted `steer` arrived before sealing this turn.
             const has_pending_steer = blk: {
@@ -13674,8 +13859,17 @@ fn executeTurnLoop(
             }
 
             const completed_payload = try makeTurnEndPayload(l2, .completed, "");
+            const elapsed = @max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - self.last_turn_start_ms);
+            const summary = try std.json.Stringify.valueAlloc(l2, .{
+                .model = step_res.model,
+                .elapsed_ms = elapsed,
+                .tok_per_sec = reply_rate.measured(),
+            }, .{});
+            // The step payload is a closed JSON object built by makeStepAssistantPayloadForSession.
+            const original = step_res.step_asst_payload;
+            const final_payload = try l2.print("{s},\"turn_summary\":{s}}}", .{ original[0 .. original.len - 1], summary });
             appendWalBatch(self, &.{
-                makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
+                makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", final_payload),
                 makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
             }) catch |err| {
                 if (err == error.WalPoisoned) wal_poisoned.* = true;
@@ -13685,13 +13879,22 @@ fn executeTurnLoop(
             };
             self.last_turn_end_status = .completed;
             self.last_turn_unclosed = false;
+            {
+                self.history_mutex.lockUncancelable(self.io);
+                defer self.history_mutex.unlock(self.io);
+                if (self.history.items.len != 0) {
+                    const last = &self.history.items[self.history.items.len - 1];
+                    if (last.kind == .assistant and last.turn_id == turn_id and last.step_idx == step_idx)
+                        last.display_json = l0.dupe(u8, summary) catch &.{};
+                }
+            }
             try self.turn_checkpoints.append(l0, .{
                 .turn_idx = @intCast(turn_id),
                 .msg_count = self.history.items.len,
                 .edit_snapshot_idx = self.jobs.edit_snapshots.items.len,
             });
             emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = true } });
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = true, .summary_json = summary } });
             return;
         }
 
@@ -14035,7 +14238,30 @@ fn serializeToolCallsArrayRedacted(l0: std.mem.Allocator, calls: []const Collect
     return w.toOwnedSlice();
 }
 
+test "empty assistant receipts stay in the transcript and out of model input" {
+    const a = std.testing.allocator;
+    var segments = mem_mod.SegmentStore.init();
+    defer segments.deinit(a);
+    var role = "assistant".*;
+    var summary = "{\"elapsed_ms\":350}".*;
+    var entry: HistoryEntry = .{ .turn_id = 7, .step_idx = 1, .kind = .assistant, .role = &role, .content = &.{} };
+    try appendSerializedHistoryEntry(&segments, a, &entry);
+    try std.testing.expectEqual(0, segments.total_bytes);
+    var reply = "answer".*;
+    entry.content = &reply;
+    try appendSerializedHistoryEntry(&segments, a, &entry);
+    const before = segments.total_bytes;
+    try std.testing.expect(before > 0);
+    entry.content = &.{};
+    entry.display_json = &summary;
+    try appendSerializedHistoryEntry(&segments, a, &entry);
+    try std.testing.expectEqual(before, segments.total_bytes);
+}
+
 fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.Allocator, entry: *const HistoryEntry) !void {
+    // An empty stop can own a display receipt, but content:null is only
+    // valid with tool calls. Apply this before writing even a separator.
+    if (entry.kind == .assistant and entry.content.len == 0 and entry.tool_calls_json.len == 0) return;
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
     if (segments.total_bytes > 0) try w.writer.writeByte(',');
@@ -20567,6 +20793,45 @@ test "rewindToTurnWithFiles rejects tampered blob digest without clobbering work
     try std.testing.expectEqualStrings("second original\n", second_restored);
 }
 
+test "bound steers expire on turn exit even when interrupted before the next step" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(a);
+    var ext = try ext_mod.ExtManager.load(a, io, "/tmp/proj", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(a, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer sess.deinit();
+    sess.active_turn_id = 42;
+    sess.turn_active_for_steer = true;
+    const older_follow_up = sess.cancel_scope.issueEpoch(io);
+    const token = sess.cancel_scope.beginEpoch(io, 0);
+    defer sess.cancel_scope.clearActiveEpoch(io, token.epoch);
+    try std.testing.expect(try sess.steerIfActive(42, "one", "never start later"));
+    try sess.pushCommand(.{ .inject = .{ .client_op_id = "legacy", .mode = .steer, .text = "independent" } });
+    try std.testing.expect(try sess.steerIfActive(null, "two", "also bound"));
+    try std.testing.expect(!sess.interruptMatchingTurn(41));
+    try std.testing.expect(!token.isCancelled());
+    try std.testing.expect(sess.interruptMatchingTurn(42));
+    try std.testing.expect(token.isCancelled());
+    try std.testing.expect(sess.net_cancel.isCancelledFor(token.epoch));
+    try std.testing.expect(!sess.cancel_scope.isCancelledFor(older_follow_up));
+    try std.testing.expect(!sess.net_cancel.isCancelledFor(older_follow_up));
+    try std.testing.expect(!try sess.steerIfActive(42, "stopping", "keep in draft"));
+    try std.testing.expectEqual(3, sess.steer_queue.items.len);
+    sess.finishSteerWindow(42);
+    try std.testing.expectEqual(1, sess.steer_queue.items.len);
+    try std.testing.expectEqualStrings("independent", sess.steer_queue.items[0].text);
+    try std.testing.expect(!try sess.steerIfActive(42, "late", "stale"));
+    sess.cancel_scope.clearActiveEpoch(io, token.epoch);
+    const next = sess.cancel_scope.beginEpoch(io, older_follow_up);
+    defer sess.cancel_scope.clearActiveEpoch(io, next.epoch);
+    sess.net_cancel.prepareEpoch(io, next.epoch);
+    try std.testing.expect(!next.isCancelled() and !sess.interrupted.load(.acquire));
+    try std.testing.expect(!sess.net_cancel.isCancelledFor(next.epoch));
+}
+
 test "steer injects <user_steer> into L1 tail on next step without altering in-flight step 0" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -21472,6 +21737,17 @@ test "extractToolDisplayTarget formats workspace-relative paths and collapses ba
     const t_bash = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"  git status\\n  && echo ok  \"}");
     defer gpa.free(t_bash);
     try std.testing.expectEqualStrings("git status && echo ok", t_bash);
+    const long_cd = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"cd /workspace/a-long-folder/another-long-folder/project/fixtures/src && sed -n 1p example.txt\"}");
+    defer gpa.free(long_cd);
+    try std.testing.expectEqualStrings("cd … && sed -n 1p example.txt", long_cd);
+    const quoted = try extractToolDisplayTarget(io, gpa, ws_abs, "bash",
+        \\{"command":"cd '/workspace/very-long-directory && archive' && printf 'this is a sufficiently long command'"}
+    );
+    defer gpa.free(quoted);
+    try std.testing.expect(std.mem.startsWith(u8, quoted, "cd '/workspace/very-long-directory && archive'"));
+    const chained = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"cd /workspace && echo step-one && echo this-line-is-long-enough-to-truncate-at-the-end\"}");
+    defer gpa.free(chained);
+    try std.testing.expect(std.mem.startsWith(u8, chained, "cd /workspace && echo step-one") and chained.len <= 72);
 }
 
 test "switchToWal hydrates empty-tool-output session (405233 shape) and continues next turn cleanly" {
@@ -27505,14 +27781,20 @@ test "PR2 pre-loop child failure delivers completion and startNewSessionWal rese
 
     // Queue follow_up objective + pre-start steer BEFORE Session.run starts
     {
-        try prestart_child.mutex.lock(io);
-        defer prestart_child.mutex.unlock(io);
+        // The previous turn has sealed its mailbox, but has yet to run its
+        // defer. A follow_up delivered in that interval reopens the window.
+        prestart_child.active_turn_id = 1;
         try prestart_child.follow_up_queue.append(gpa, .{
             .client_op_id = try gpa.dupe(u8, "fu_pre_1"),
             .text = try gpa.dupe(u8, "second objective"),
             .is_envelope = true,
             .input_mode = .follow_up,
         });
+        prestart_child.turn_active_for_steer = true;
+        prestart_child.finishSteerWindow(1);
+        try std.testing.expect(prestart_child.turn_active_for_steer);
+        try std.testing.expectEqual(0, prestart_child.active_turn_id);
+        try std.testing.expect(!try prestart_child.steerIfActive(1, "late", "old turn"));
         try prestart_child.steer_queue.append(gpa, .{
             .client_op_id = try gpa.dupe(u8, "st_pre_1"),
             .text = try gpa.dupe(u8, "prestart hint"),
@@ -28512,7 +28794,7 @@ test "D-1: pending approval snapshot tracks real args_sha256, redacts secrets in
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const res = try awaitInteractiveApproval(sess, arena.allocator(), "write", args, true, "secret sk-test-secret-987654321");
+    const res = try awaitInteractiveApproval(sess, arena.allocator(), "write", args, true, "secret sk-test-secret-987654321", null);
     try g.await(io);
     try std.testing.expect(ok);
     try std.testing.expect(res.allowed);

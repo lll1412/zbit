@@ -55,6 +55,9 @@ pub const VisualRowKind = enum {
     subagent_detail,
     diff_row,
     turn_files,
+    turn_progress,
+    turn_tools,
+    turn_meta,
     heading,
     code_open,
     code_line,
@@ -87,6 +90,8 @@ pub const LinkHit = struct {
 
 pub const VisibleRowHit = struct {
     fold_key: ?u64 = null,
+    source_id: u64 = 0,
+    no_focus: bool = false,
     fold_is_folded: bool = false,
     review_turn: ?usize = null,
     link_count: u8 = 0,
@@ -94,6 +99,8 @@ pub const VisibleRowHit = struct {
 
     pub fn clear(self: *VisibleRowHit) void {
         self.fold_key = null;
+        self.source_id = 0;
+        self.no_focus = false;
         self.fold_is_folded = false;
         self.review_turn = null;
         self.link_count = 0;
@@ -385,6 +392,9 @@ pub const VisualRow = struct {
     links: []const DetectedLink = &.{},
     /// Structured tool header data or the aggregate +/- counts of a changed-files row.
     tool_meta: ?ToolRowMeta = null,
+    /// Index in this transcript, never a pointer into the growable line buffer.
+    /// The running tool or the last visible step in the current activity group.
+    progress_line: ?usize = null,
     subagent_meta: ?SubagentRowMeta = null,
     has_review_diff: bool = false,
     /// `.code_open`: total source lines in block; `.code_line`: 1-based line number (0 = wrapped continuation).
@@ -619,6 +629,8 @@ pub const TableGeometry = struct {
 };
 
 pub const VisualRowCache = struct {
+    pub const HiddenRun = struct { raw: usize, visible: usize, len: usize };
+
     roomy: bool = false,
     tail_table: TableGeometry = .{},
     arena: ?std.heap.ArenaAllocator = null,
@@ -668,6 +680,10 @@ pub const VisualRowCache = struct {
 
     // Last rendered viewport snapshot for ScrollAnchor vs user scroll disambiguation
     follow_after_fold: bool = false,
+    // A single turn can interleave text and several groups of hidden rows.
+    // Borrow only coordinates from the root timeline, never text or cells.
+    hidden_runs: []const HiddenRun = &.{},
+    hidden_rows: usize = 0,
     last_scroll_offset: usize = 0,
     last_vis_body_h: u16 = 0,
     last_total_rows: usize = 0,
@@ -715,6 +731,8 @@ pub const VisualRowCache = struct {
         self.tail_rows = &.{};
         self.total_turns = 0;
         self.last_turn_id = 0;
+        self.hidden_runs = &.{};
+        self.hidden_rows = 0;
         self.follow_after_fold = false;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
@@ -895,11 +913,39 @@ pub const FramePacing = struct {
     }
 };
 
+/// Short-lived foreground accents in transcript coordinates. They own no
+/// text and are never part of the stream queue or its completion condition.
+pub const StreamGlow = struct {
+    pub const Band = struct { row: usize, left: u16, right: u16, at_ms: i64 };
+    bands: [8]Band = undefined,
+    len: usize = 0,
+    edge: ?struct { row: usize, col: u16 } = null,
+    fresh: bool = false,
+    next_ns: i64 = 0,
+
+    pub fn add(self: *StreamGlow, row: usize, left: u16, right: u16, now: i64) void {
+        var start = left;
+        if (self.edge) |prev| {
+            if (prev.row == row) start = @max(start, prev.col);
+        }
+        self.edge = .{ .row = row, .col = right };
+        if (right <= start) return;
+        if (self.len == self.bands.len) {
+            std.mem.copyForwards(Band, self.bands[0 .. self.len - 1], self.bands[1..]);
+            self.len -= 1;
+        }
+        self.bands[self.len] = .{ .row = row, .left = @max(start, right -| 20), .right = right, .at_ms = now };
+        self.len += 1;
+    }
+};
+
 pub const StreamPacer = struct {
     pub const compact_threshold: usize = 4096;
     smooth: bool = true,
-    // Keep a stable stride through a burst. A partial final line is committed
-    // only after its last visible slice, even when stats and done arrive together.
+    glow: StreamGlow = .{},
+    // Last measured prose width. This is a pacing hint only, never a wrap point.
+    columns: usize = 80,
+    // Display cells per paint, reset when the queue drains.
     stride: usize = 0,
     finish: enum { none, boundary, completed } = .none,
 
@@ -914,6 +960,7 @@ pub const StreamPacer = struct {
     }
 
     pub fn clearRetainingCapacity(self: *StreamPacer) void {
+        self.glow = .{};
         self.stride = 0;
         self.finish = .none;
         self.text_buf.clearRetainingCapacity();
@@ -956,21 +1003,65 @@ pub const StreamPacer = struct {
         return self.think_buf.capacity + self.text_buf.capacity;
     }
 
-    // At 60 Hz reveal two graphemes per frame for short deltas and spread a
-    // burst over at most twelve frames. Keep the same time budget at 30 Hz.
-    fn sliceLen(self: *StreamPacer, remaining: []const u8, slow: bool) usize {
-        self.stride = @max(self.stride, (remaining.len + 11) / 12);
+    // A completed row can be committed in one paint. When there are more
+    // rows than ticks left, commit the excess together once. Keep the tail
+    // moving one row at a time instead of jumping several rows on every tick.
+    fn sliceLen(self: *StreamPacer, remaining: []const u8, slow: bool, fast: bool) usize {
         const scale: usize = if (slow) 2 else 1;
-        const target = self.stride * scale;
-        if (target >= remaining.len) return remaining.len;
-        var iter = vaxis.unicode.graphemeIterator(remaining);
-        var count: usize = 0;
-        while (iter.next()) |g| {
-            count += 1;
-            const end = g.start + g.len;
-            if (count >= 2 * scale and end >= target) return end;
+        const ticks: usize = (if (self.finish != .none or fast) @as(usize, 6) else 12) / scale;
+        // The renderer halves the frame rate under sustained load. Cover two
+        // ordinary ticks then, keeping the same catch-up budget in wall time.
+        const width = @max(self.columns, 1) * scale;
+        // Walk only the newest rows. Include soft wraps in the budget, even
+        // when the producer combines the last paragraph and done in one event.
+        var head_len = remaining.len;
+        var available = ticks;
+        while (true) {
+            const end = head_len - @as(usize, @intFromBool(remaining[head_len - 1] == '\n'));
+            const nl = std.mem.lastIndexOfScalar(u8, remaining[0..end], '\n') orelse break;
+            const cols = theme.utf8DisplayWidth(remaining[nl + 1 .. end]);
+            available -|= @max(1, (cols + width - 1) / width);
+            head_len = nl + 1;
+            if (available <= 1) {
+                self.stride = 0;
+                return head_len;
+            }
         }
-        return remaining.len;
+
+        const head = remaining[0..head_len];
+        const cells = theme.utf8DisplayWidth(head);
+        if (head[head.len - 1] == '\n' and cells <= width and
+            (head_len < remaining.len or fast or cells <= 8 * scale))
+        {
+            self.stride = 0;
+            return head_len;
+        }
+
+        // Finish short replies quickly while allowing one paint per wrapped row.
+        const frames = if (self.finish == .none) available else @min(available, (ticks + 1) / 2);
+        const base: usize = if (fast) 8 else 4;
+        self.stride = @min(width, @max(self.stride, base * scale, (cells + frames - 1) / frames));
+        const target = @max(self.stride, cells -| width * (available - 1));
+        if (cells <= target) return head_len;
+        var iter = vaxis.unicode.graphemeIterator(head);
+        var used: usize = 0;
+        while (iter.next()) |g| {
+            const end = g.start + g.len;
+            used += theme.utf8DisplayWidth(head[g.start..end]);
+            if (used < target) continue;
+            // Avoid revealing a short fragment just before the word wraps.
+            // Bound the lookahead for identifiers, paths and unbroken text.
+            if (!fast and std.ascii.isAlphanumeric(head[end - 1])) {
+                var start = g.start;
+                while (start > 0 and end - start < 16 and std.ascii.isAlphanumeric(head[start - 1])) start -= 1;
+                var stop = end;
+                while (stop < head.len and stop - start < 16 and std.ascii.isAlphanumeric(head[stop])) stop += 1;
+                if (used + (stop - end) <= width and
+                    (stop == head.len or head[stop] == ' ' or head[stop] == '\n')) return stop;
+            }
+            return end;
+        }
+        return head_len;
     }
 
     pub fn stepDrain(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState, slow: bool) !bool {
@@ -983,8 +1074,9 @@ pub const StreamPacer = struct {
         const buf = if (thinking) &self.think_buf else &self.text_buf;
         const head = if (thinking) &self.think_head else &self.text_head;
         const remaining = buf.items[head.*..];
-        const slice = remaining[0..self.sliceLen(remaining, slow)];
-        if (thinking) try md.feedThinking(alloc, slice) else try md.feedText(alloc, slice);
+        const slice = remaining[0..self.sliceLen(remaining, slow, thinking or md.in_code_fence)];
+        if (thinking) try md.feedThinking(alloc, slice) else try md.feedReply(alloc, slice);
+        if (!thinking) self.glow.fresh = true;
         head.* += slice.len;
         compactIfNeeded(buf, head);
         if (buf.items.len == 0) self.stride = 0;
@@ -1012,9 +1104,10 @@ pub const StreamPacer = struct {
     }
 
     pub fn flushAll(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
+        self.glow = .{};
         try self.flushThinking(alloc, md);
         if (self.text_head < self.text_buf.items.len) {
-            try md.feedText(alloc, self.text_buf.items[self.text_head..]);
+            try md.feedReply(alloc, self.text_buf.items[self.text_head..]);
         }
         self.text_buf.clearRetainingCapacity();
         self.text_head = 0;
@@ -1203,6 +1296,12 @@ test "PendingApproval keeps long targets whole up to 1 KiB and marks the cut wit
 /// Preview (diff or full command) attached to the current approval request. Owns its own arena;
 /// matched to a PendingApproval by `approval_id`, so stale data is ignored once the approval changes.
 pub const ApprovalPreview = struct {
+    pub const CommandRow = struct {
+        label: []const u8 = "",
+        text: []const u8,
+        kind: enum { command, directory, permission, notice },
+        continued: bool = false,
+    };
     alloc: ?std.mem.Allocator = null,
     arena: ?std.heap.ArenaAllocator = null,
     approval_id: u64 = 0,
@@ -1217,6 +1316,7 @@ pub const ApprovalPreview = struct {
     // Cached diff/command layout so shimmer/scroll frames do not recompute LCS DP
     layout_arena: ?std.heap.ArenaAllocator = null,
     layout_valid: bool = false,
+    layout_lang: theme.Language = .en,
     layout_split: bool = false,
     layout_width: usize = 0,
     layout_max_rows: usize = 0,
@@ -1227,7 +1327,7 @@ pub const ApprovalPreview = struct {
     layout_removed: usize = 0,
     layout_new_file: bool = false,
     layout_diff: diff_mod.Layout = .{},
-    layout_cmd: []const []const u8 = &.{},
+    layout_cmd: []const CommandRow = &.{},
     layout_rows: usize = 0,
     layout_hits: usize = 0,
 
@@ -1559,9 +1659,27 @@ pub const UnknownOpMeta = struct {
 };
 
 pub const TuiAppState = struct {
+    pub const FoldMotion = struct {
+        key: u64,
+        turn: usize,
+        opening: bool,
+        global: bool,
+        start_ms: i64,
+        from: u16,
+
+        pub fn fraction(self: FoldMotion, now: i64) u16 {
+            const duration: u32 = if (self.opening) 160 else 120;
+            const elapsed: u32 = @intCast(std.math.clamp(now - self.start_ms, 0, duration));
+            const delta: u16 = @intCast(elapsed * 1000 / duration);
+            return if (self.opening) @min(1000, self.from + delta) else self.from -| delta;
+        }
+    };
     focus_layout: bool = false,
     metric_index: ?usize = null,
     stash: Draft = .{},
+    // Keep earlier clients' diffs in the review order without inserting
+    // phantom tool calls into our optimistic prompt or its live timeline.
+    shared_diffs: std.ArrayList(SharedDiff) = .empty,
     review_line: ?usize = null,
     review_offset: usize = 0,
     retry_prompt: ?[]u8 = null,
@@ -1637,13 +1755,21 @@ pub const TuiAppState = struct {
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
-    pending_steer_prompt: ?[]u8 = null,
+    pending_steers: RunningQueue = .{},
+    awaiting_turn_start: bool = false,
+    targeted_steer: bool = false,
+    pending_op: [28]u8 = @splat(0),
+    preceding_turn: ?u64 = null,
+    preceding_seq: ?u64 = null,
+    steer_draft_pending: bool = false,
     deferred_initial_prompt: ?[]u8 = null,
     session_epoch: u64 = 1,
     switching_session: bool = false,
     active_turn_epoch: ?u64 = null,
     turn_interrupt_requested: bool = false,
+    deferred_turn_stop: bool = false,
     queue_auto_paused: bool = false,
+    queue_recovery_pending: bool = false,
     auto_scroll: bool = true,
     scroll_anchor: ?ScrollAnchor = null,
     is_running: bool = false,
@@ -1656,6 +1782,8 @@ pub const TuiAppState = struct {
     focus_key: ?u64 = null,
     follow_before_inspect: bool = false,
     shimmer_enabled: bool = true,
+    fold_motion: ?FoldMotion = null,
+    fold_ranges: std.ArrayList(VisualRowCache.HiddenRun) = .empty,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
     ctx_pct: u32 = 0,
@@ -1818,6 +1946,7 @@ pub const TuiAppState = struct {
         note: []const u8 = "",
     } = null,
     custom_commands: std.ArrayList(CustomCommandItem) = .empty,
+    completed_action: ?[]const u8 = null,
     loaded_rules: std.ArrayList(RuleHookSummary) = .empty,
     ctx_telemetry: ContextTelemetry = .{},
     selected_provider_idx: usize = 0,
@@ -1927,6 +2056,7 @@ pub const TuiAppState = struct {
     // Paste markers and accepted references belong to the text, not to the editor.
     pub const Draft = struct {
         text: std.ArrayList(u8) = .empty,
+        completed_action: ?[]const u8 = null,
         cursor: usize = 0,
         pastes: std.ArrayList([]u8) = .empty,
         spans: std.ArrayList(comp.TokenSpan) = .empty,
@@ -1941,6 +2071,7 @@ pub const TuiAppState = struct {
 
         pub fn exchange(self: *Draft, app: *TuiAppState) void {
             std.mem.swap(std.ArrayList(u8), &self.text, &app.composer);
+            std.mem.swap(?[]const u8, &self.completed_action, &app.completed_action);
             std.mem.swap(usize, &self.cursor, &app.cursor);
             std.mem.swap(std.ArrayList([]u8), &self.pastes, &app.pastes);
             std.mem.swap(std.ArrayList(comp.TokenSpan), &self.spans, &app.accepted_at_spans);
@@ -1985,10 +2116,8 @@ pub const TuiAppState = struct {
             alloc.free(p);
             self.pending_turn_prompt = null;
         }
-        if (self.pending_steer_prompt) |p| {
-            alloc.free(p);
-            self.pending_steer_prompt = null;
-        }
+        self.clearPendingSteers(alloc);
+        self.pending_steers.deinit(alloc);
         if (self.deferred_initial_prompt) |p| {
             alloc.free(p);
             self.deferred_initial_prompt = null;
@@ -2038,6 +2167,7 @@ pub const TuiAppState = struct {
         self.model_picker.deinit(alloc);
         self.queue.deinit(alloc);
         self.pacer.deinit(alloc);
+        self.fold_ranges.deinit(alloc);
         self.row_cache.deinit();
         self.path_exists_cache.deinit(alloc);
         self.md.deinit(alloc);
@@ -2145,7 +2275,7 @@ pub const TuiAppState = struct {
     }
 
     pub fn isWelcomeVisible(self: *const TuiAppState) bool {
-        return self.md.lines.items.len == 0 and self.md.line_buf.items.len == 0 and !self.is_running;
+        return self.req_session_resume == null and self.md.lines.items.len == 0 and self.md.line_buf.items.len == 0 and !self.is_running;
     }
 
     pub fn sessionsNextCursor(self: *const TuiAppState) []const u8 {
@@ -2236,9 +2366,20 @@ pub const TuiAppState = struct {
         return self.shimmer_enabled and !self.no_color and self.pending_approval == null and self.pending_question == null;
     }
 
+    pub const TurnPhase = enum { running, waiting, stopping, ended };
+
+    pub fn turnPhase(self: *const TuiAppState, m: *const md_mod.TurnMetrics) TurnPhase {
+        if (m.outcome != null) return .ended;
+        if (self.turn_interrupt_requested) return .stopping;
+        if (self.pending_approval != null or self.pending_question != null) return .waiting;
+        return .running;
+    }
+
     pub fn activityMark(self: *const TuiAppState) []const u8 {
         if (self.pending_approval != null or self.pending_question != null) return theme.Glyph.question;
-        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else theme.Glyph.active;
+        if (!self.shimmer_enabled) return theme.Glyph.active;
+        const frames = [_][]const u8{ "◐", "◓", "◑", "◒" };
+        return frames[self.shimmer_phase % frames.len];
     }
 
     /// The transcript, agents list and sidebar share one immutable_shared mark.
@@ -2733,8 +2874,60 @@ pub const TuiAppState = struct {
         self.retry_prompt = null;
     }
 
+    const ReviewDiff = struct { tool_target: []const u8, display_json: []const u8 };
+    const SharedDiff = struct { index: usize, diff: ReviewDiff };
+
+    pub fn reviewLen(self: *const TuiAppState) usize {
+        return self.md.lines.items.len + self.shared_diffs.items.len;
+    }
+
+    /// Path and serialized hunks are copied_by_callee.
+    pub fn addSharedDiff(self: *TuiAppState, alloc: std.mem.Allocator, path: []const u8, json: []const u8) !void {
+        const target = try alloc.dupe(u8, path);
+        errdefer alloc.free(target);
+        const display = try alloc.dupe(u8, json);
+        errdefer alloc.free(display);
+        try self.shared_diffs.append(alloc, .{
+            .index = self.reviewLen(),
+            .diff = .{ .tool_target = target, .display_json = display },
+        });
+    }
+
+    /// Convert a transcript hit to its position in the merged review order.
+    pub fn reviewIndex(self: *const TuiAppState, line: usize) usize {
+        var index = line;
+        for (self.shared_diffs.items) |entry| {
+            if (entry.index > index) break;
+            index += 1;
+        }
+        return index;
+    }
+
+    /// Result is borrowed_in_cb from the transcript or a shared diff.
+    pub fn reviewAt(self: *const TuiAppState, index: usize) ?ReviewDiff {
+        const shared = self.shared_diffs.items;
+        var lo: usize = 0;
+        var hi = shared.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (shared[mid].index == index) return shared[mid].diff;
+            if (shared[mid].index < index) lo = mid + 1 else hi = mid;
+        }
+        const li = index - lo;
+        if (li >= self.md.lines.items.len) return null;
+        const line = &self.md.lines.items[li];
+        if (!line.hasReviewDiff()) return null;
+        return .{ .tool_target = line.tool_target, .display_json = line.display_json };
+    }
+
     pub fn clearDraftMemory(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.clearRetry(alloc);
+        for (self.shared_diffs.items) |entry| {
+            alloc.free(entry.diff.tool_target);
+            alloc.free(entry.diff.display_json);
+        }
+        self.shared_diffs.deinit(alloc);
+        self.shared_diffs = .empty;
         self.review_line = null;
         self.stash.deinit(alloc);
         self.command_origin.deinit(alloc);
@@ -2747,6 +2940,7 @@ pub const TuiAppState = struct {
     }
 
     pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.completed_action = null;
         self.composer.clearRetainingCapacity();
         self.composer_view_top = 0;
         self.composer_view_left = 0;
@@ -2781,19 +2975,54 @@ pub const TuiAppState = struct {
         }
     }
 
-    pub fn setPendingSteerPrompt(self: *TuiAppState, alloc: std.mem.Allocator, prompt: []const u8) !void {
-        if (self.pending_steer_prompt) |old| {
-            alloc.free(old);
-            self.pending_steer_prompt = null;
-        }
-        self.pending_steer_prompt = try alloc.dupe(u8, prompt);
+    /// Only a clean finish and explicit refusal permit automatic delivery.
+    pub fn requeueSteers(state: *TuiAppState, l0: std.mem.Allocator) !void {
+        const pending = &state.pending_steers;
+        const count = pending.items.items.len;
+        if (count == 0 or state.req_turn_inject != null) return;
+        const queue = &state.queue;
+        try queue.items.insertSlice(l0, 0, pending.items.items);
+        if (queue.focused and queue.items.items.len > count) queue.viewport.selected += count;
+        queue.viewport.total_items = queue.items.items.len;
+        queue.viewport.ensureVisible(4);
+        pending.items.clearRetainingCapacity(); // owned_transfer to the regular queue
+        pending.clear(l0);
     }
 
-    pub fn clearPendingSteerPrompt(self: *TuiAppState, alloc: std.mem.Allocator) void {
-        if (self.pending_steer_prompt) |old| {
-            alloc.free(old);
-            self.pending_steer_prompt = null;
-        }
+    pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.req_turn_inject = null;
+        self.awaiting_turn_start = false;
+        self.deferred_turn_stop = false;
+        self.preceding_turn = null;
+        self.steer_draft_pending = false;
+        self.queue_recovery_pending = false;
+        self.pending_steers.clear(alloc);
+    }
+
+    /// Failed injections go directly to the user's draft. During queue
+    /// editing the composer belongs to the selected item, so use its parked
+    /// counterpart. Never put an uncertain instruction in the send queue.
+    pub fn restoreSteerDraft(self: *TuiAppState, alloc: std.mem.Allocator) !void {
+        self.steer_draft_pending = false;
+        const text = (try comp.drainFollowUps(&self.pending_steers, alloc)) orelse return;
+        defer alloc.free(text);
+        if (self.editing_queue) {
+            try comp.appendDraftBlock(&self.queue_draft.text, alloc, text);
+            self.queue_draft.cursor = self.queue_draft.text.items.len;
+            self.queue_draft.completed_action = null;
+        } else try self.appendReturnedDraft(alloc, text);
+    }
+
+    pub fn appendReturnedDraft(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+        self.command_origin.deinit(alloc);
+        self.completed_action = null;
+        try comp.appendDraftBlock(&self.composer, alloc, text);
+        self.cursor = self.composer.items.len;
+        self.history_idx = null;
+        self.unknown_slash_confirm_hash = 0;
+        self.slash_popup_dismissed = false;
+        self.slash_arg_dismissed = false;
+        self.at_popup_dismissed = false;
     }
 
     pub fn reapOpenChildren(self: *TuiAppState) void {
@@ -2987,7 +3216,8 @@ pub const TuiAppState = struct {
     }
 
     pub fn clearFoldOverrides(self: *TuiAppState) void {
-        if (self.fold_overrides.count() > 0) {
+        if (self.fold_motion != null or self.fold_overrides.count() > 0) {
+            self.fold_motion = null;
             self.fold_overrides.clearRetainingCapacity();
             self.fold_override_gen +%= 1;
         }
@@ -2996,10 +3226,15 @@ pub const TuiAppState = struct {
     pub fn setGlobalDetailFold(self: *TuiAppState, fold: GlobalDetailFold) void {
         self.global_detail_fold = fold;
         self.details_expanded = (fold == .expanded);
-        self.row_cache.invalidate();
+        // Every layout cache keys on this generation. Keep the last frame
+        // readable until Ctrl+O has located the on-screen disclosure.
+        self.fold_override_gen +%= 1;
     }
 
     pub fn effectiveDefaultExpanded(self: *const TuiAppState, cat_details: theme.TimelineExpansion) bool {
+        if (self.fold_motion) |m| {
+            if (m.global and !m.opening) return true;
+        }
         return switch (self.global_detail_fold) {
             .inherit => cat_details == .expanded,
             .collapsed => false,
@@ -3015,14 +3250,12 @@ pub const TuiAppState = struct {
         for (self.md.attempt_line_mark..self.md.lines.items.len) |li| {
             const sid = self.md.lines.items[li].stable_id;
             for (tags) |tag| {
-                const k_li = (@as(u64, tag) << 48) | (@as(u64, li) & 0x0000_FFFF_FFFF_FFFF);
-                if (self.fold_overrides.remove(k_li)) changed = true;
-                if (self.focus_key != null and self.focus_key.? == k_li) self.focus_key = null;
-                if (sid != 0) {
-                    const k_sid = (@as(u64, tag) << 48) | (sid & 0x0000_FFFF_FFFF_FFFF);
-                    if (self.fold_overrides.remove(k_sid)) changed = true;
-                    if (self.focus_key != null and self.focus_key.? == k_sid) self.focus_key = null;
-                }
+                // An index is only a fallback. Removing both keys can erase a
+                // surviving prompt whose stable id happens to equal this index.
+                const id = if (sid != 0) sid else @as(u64, li);
+                const key = (@as(u64, tag) << 48) | (id & 0x0000_FFFF_FFFF_FFFF);
+                if (self.fold_overrides.remove(key)) changed = true;
+                if (self.focus_key == key) self.focus_key = null;
             }
         }
         if (changed) self.fold_override_gen +%= 1;
@@ -3537,6 +3770,25 @@ pub const TuiAppState = struct {
         if (self.md.currentMetrics()) |m| {
             m.tracked = true;
             m.started_ms = self.md.currentMs();
+            m.setModel(self.activeModel());
+            if (self.is_running and self.md.turn_metrics.items.len > 1) {
+                const prev = self.md.turn_metrics.items[self.md.turn_metrics.items.len - 2];
+                if (prev.outcome == null and prev.started_ms != null) {
+                    m.continues_previous = true;
+                    m.server_turn = prev.server_turn;
+                    m.last_accounted_seq = prev.last_accounted_seq;
+                    m.last_unsequenced_end = prev.last_unsequenced_end;
+                    m.started_ms = prev.started_ms;
+                    m.tool_count = prev.tool_count;
+                    if (prev.action == .tool) {
+                        const start = self.md.turn_starts.items[self.md.turn_starts.items.len - 2];
+                        const shift: isize = @intCast(self.md.last_turn_start_li - start);
+                        if (prev.last_tool) |offset| m.last_tool = offset - shift;
+                        m.action = .tool;
+                    }
+                    self.md.markAttemptBoundary();
+                }
+            }
         }
     }
 
@@ -4186,8 +4438,14 @@ pub const CommandMenu = struct {
     items: [BUILTIN_SLASH_COMMANDS.len + 32 + 3 + comp.ConfigFieldId.count + discoverable.len + timeline_options.len]Item = undefined,
     len: usize = 0,
 
+    // Palette-only actions such as /files still need an exact match on Enter
+    // after Tab has written the separator. Leave multi-word searches intact.
+    fn matchesName(item: Item, q: []const u8) bool {
+        return std.mem.eql(u8, item.name, std.mem.trimEnd(u8, q, " "));
+    }
+
     fn rank(item: Item, q: []const u8) u8 {
-        if (std.mem.eql(u8, item.name, q)) return 0;
+        if (matchesName(item, q)) return 0;
         if (std.ascii.eqlIgnoreCase(item.name, q)) return 1;
         if (item.action == .builtin) {
             const spec = BUILTIN_SLASH_COMMANDS[@backingInt(item.action.builtin)];
@@ -4226,7 +4484,7 @@ pub const CommandMenu = struct {
     }
 
     fn add(self: *CommandMenu, item: Item, q: []const u8, extra: []const u8) void {
-        if (q.len > 0 and !containsAsciiIgnoreCase(item.name, q) and !containsAsciiIgnoreCase(item.label, q) and
+        if (q.len > 0 and !matchesName(item, q) and !containsAsciiIgnoreCase(item.name, q) and !containsAsciiIgnoreCase(item.label, q) and
             !containsAsciiIgnoreCase(item.shortcut, q) and !containsAsciiIgnoreCase(extra, q))
         {
             if (item.action != .builtin) return;
@@ -4308,6 +4566,7 @@ pub const CommandMenu = struct {
         const limit = menu.len + 32;
         for (state.custom_commands.items, 0..) |cc, index| {
             if (menu.len == limit) break;
+            if (completedAction(state, cc.name)) continue;
             if (!state.focus_layout and q.len > 0 and std.mem.indexOf(u8, cc.name, q) == null) continue;
             menu.add(.{ .action = .{ .custom = index }, .name = cc.name, .label = if (cc.description.len > 0) cc.description else lang.text("Custom command", "自定义命令") }, q, "");
         }
@@ -4317,11 +4576,23 @@ pub const CommandMenu = struct {
 
 pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
     if (state.isModalOpen() or state.queue.focused or state.slash_popup_dismissed) return false;
+    return isSlashMenuDraft(state);
+}
+
+fn completedAction(state: *const TuiAppState, name: []const u8) bool {
+    const selected = state.completed_action orelse return false;
+    const text = state.composer.items;
+    return state.focus_layout and std.mem.eql(u8, name, selected) and text.len == name.len + 2 and
+        text[0] == '/' and text[text.len - 1] == ' ' and std.mem.eql(u8, name, text[1 .. text.len - 1]);
+}
+
+pub fn isSlashMenuDraft(state: *const TuiAppState) bool {
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     const text = state.composer.items;
     if (std.mem.indexOfScalar(u8, text, '\n') != null) return false;
     if (state.focus_layout and std.mem.indexOfScalar(u8, text[1..], '/') != null) return false;
     if (std.mem.indexOfScalar(u8, text, ' ')) |space| {
+        if (completedAction(state, text[1..space])) return true;
         if (!state.focus_layout or comp.resolveSlashCommand(text) != null or state.findCustomCommand(text[1..space]) != null) return false;
         // Keep failed shortcut searches local even when they contain spaces.
     }
@@ -4552,6 +4823,9 @@ pub fn collectSlashArgOptions(
 /// drops pending modals and appends the disconnect notice to the transcript. `state` is mutated in place.
 pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.is_running = false;
+    state.turn_interrupt_requested = false;
+    state.req_session_resume = null;
+    state.switching_session = false;
     state.active_turn_epoch = null;
     state.req_turn_send = null;
     state.req_turn_inject = null;
@@ -4561,7 +4835,13 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.pending_model_req_id = null;
     state.pending_provider_req_id = null;
     state.clearPendingTurnPrompt(l0);
-    state.clearPendingSteerPrompt(l0);
+    // An interrupted transport cannot confirm the last injection. Retain
+    // the input for manual inspection, without automatically resending it.
+    if (state.pending_steers.items.items.len > 0) {
+        state.queue_auto_paused = true;
+        try state.restoreSteerDraft(l0);
+    }
+    state.clearPendingSteers(l0);
     state.clearAllInteractions(l0);
     state.shimmer_active.store(false, .release);
     try flushStreamPacer(l0, state);
@@ -4610,6 +4890,9 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
     const norm = try comp.normalizePasteText(l0, raw_txt);
     defer l0.free(norm);
     if (norm.len == 0) return;
+    // Bracketed paste is its own event, outside keyboard dispatch. A later
+    // backspace must not silently restore a prior palette selection.
+    state.completed_action = null;
     if (state.composer.items.len == 0) state.clearPastes(l0);
     if (comp.pasteIsLarge(norm)) {
         const owned = try l0.dupe(u8, norm);
@@ -4692,6 +4975,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     if (clean_buf.items.len == 0) return;
 
     try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
+    state.completed_action = null;
     comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, clean_buf.items.len);
     state.cursor += clean_buf.items.len;
     state.cancelSlashConfirmation();
@@ -4976,13 +5260,19 @@ test "Wave 2a state: O(1) history ring wraps above max and StreamPacer compacts 
     defer gpa.free(big_chunk);
     @memset(big_chunk, 'x');
     try state.pacer.enqueueText(gpa, big_chunk);
-    // A paced burst advances by a fixed stride, compacting halfway through.
-    for (0..5) |_| try std.testing.expect(try state.pacer.stepDrain(gpa, &md, false));
-    try std.testing.expect(state.pacer.text_head >= StreamPacer.compact_threshold);
+    // Check the compaction threshold independently of how many rows fit a frame.
+    state.pacer.text_head = StreamPacer.compact_threshold;
+    StreamPacer.compactIfNeeded(&state.pacer.text_buf, &state.pacer.text_head);
+    try std.testing.expectEqual(StreamPacer.compact_threshold, state.pacer.text_head);
+    state.pacer.text_head = big_chunk.len / 2;
+    StreamPacer.compactIfNeeded(&state.pacer.text_buf, &state.pacer.text_head);
+    try std.testing.expectEqual(big_chunk.len / 2, state.pacer.text_buf.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
     try std.testing.expect(try state.pacer.stepDrain(gpa, &md, false));
     try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
-    try std.testing.expect(state.pacer.text_buf.items.len < big_chunk.len);
+    try std.testing.expect(state.pacer.text_buf.items.len <= 11 * state.pacer.columns);
     while (try state.pacer.stepDrain(gpa, &md, false)) {}
+    try std.testing.expectEqualStrings(big_chunk[big_chunk.len / 2 ..], md.line_buf.items);
     try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
 }
 
@@ -5142,6 +5432,52 @@ test "a burst drains at a steady rate in grapheme clusters with bounded catch-up
         try std.testing.expectEqual(@as(usize, if (slow) 6 else 12), frames);
         try std.testing.expectEqualStrings(&burst, md.line_buf.items);
     }
+}
+
+test "stream pacing keeps available words intact, never waits for input and shortens the final tail" {
+    const alloc = std.testing.allocator;
+    var pacer = StreamPacer{};
+    defer pacer.deinit(alloc);
+    var md = MarkdownStreamState.init();
+    defer md.deinit(alloc);
+    try pacer.enqueueText(alloc, "甲");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expectEqualStrings("甲", md.line_buf.items);
+    try pacer.enqueueText(alloc, " configuration ok");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expectEqualStrings("甲 configuration", md.line_buf.items);
+    try pacer.flushAll(alloc, &md);
+    try md.flushPending(alloc);
+
+    // The provider has signalled completion. A moderate tail still gets
+    // intermediate paints without making the user wait a full live burst.
+    const final: [120]u8 = @splat('x');
+    try pacer.enqueueText(alloc, &final);
+    pacer.finish = .completed;
+    for (0..3) |_| try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expect(!pacer.hasPending());
+    try std.testing.expectEqualStrings(&final, md.lines.items[md.lines.items.len - 1].text);
+}
+
+test "a flood of newlines catches up once then reveals stable rows without losing any" {
+    const alloc = std.testing.allocator;
+    var pacer = StreamPacer{};
+    defer pacer.deinit(alloc);
+    var md = MarkdownStreamState.init();
+    defer md.deinit(alloc);
+    for (0..48) |_| try pacer.enqueueText(alloc, "行\n");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    var n = md.lines.items.len;
+    try std.testing.expect(n > 1 and n < 48);
+    var paints: usize = 1;
+    while (try pacer.stepDrain(alloc, &md, false)) {
+        paints += 1;
+        n += 1;
+        try std.testing.expectEqual(n, md.lines.items.len);
+    }
+    try std.testing.expect(paints <= 12);
+    try std.testing.expectEqual(@as(usize, 48), n);
+    for (md.lines.items) |line| try std.testing.expectEqualStrings("行", line.text);
 }
 
 test "appearance: disabling pacing drains buffered UTF-8 without dropping a chunk" {

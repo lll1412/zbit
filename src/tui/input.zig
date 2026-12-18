@@ -56,7 +56,6 @@ const sendSessionTurnsRpc = rpc.sendSessionTurnsRpc;
 const sendSessionRewindRpc = rpc.sendSessionRewindRpc;
 const sendSessionRestoreBranchRpc = rpc.sendSessionRestoreBranchRpc;
 const sendPromptRpc = rpc.sendPromptRpc;
-const sendTurnInjectRpc = rpc.sendTurnInjectRpc;
 const sendOutcomeReconcileRpc = rpc.sendOutcomeReconcileRpc;
 const sendConfigSetRpc = rpc.sendConfigSetRpc;
 const sendModelSelectRpc = rpc.sendModelSelectRpc;
@@ -256,17 +255,27 @@ pub fn handleMouseEventWithClient(
                         if (hit.review_turn) |turn| {
                             const starts = state.md.turn_starts.items;
                             const end = if (turn < starts.len) starts[turn] else state.md.lines.items.len;
-                            if (turn > 0 and turn <= starts.len) selectReview(state, starts[turn - 1], end, false);
+                            if (turn > 0 and turn <= starts.len) {
+                                // A click is scoped to this transcript turn, unlike /diff.
+                                var line = end;
+                                while (line > starts[turn - 1]) {
+                                    line -= 1;
+                                    if (!state.md.lines.items[line].hasReviewDiff()) continue;
+                                    state.review_line = state.reviewIndex(line);
+                                    state.review_offset = 0;
+                                    state.immediate_render_needed = true;
+                                    break;
+                                }
+                            }
                             return;
                         }
                         if (hit.fold_key) |fk| {
                             // A click must not leave Enter bound to a different step.
-                            if (state.focus_key != fk) {
+                            if (state.focus_key != fk or hit.no_focus) {
                                 state.focus_key = null;
                                 state.follow_before_inspect = false;
                             }
-                            try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
-                            if (hit.fold_is_folded) layout_mod.anchorExpansion(state, fk);
+                            try layout_mod.toggleBlockAt(l0, state, fk, hit.fold_is_folded, hit.source_id);
                             state.immediate_render_needed = true;
                             return;
                         }
@@ -732,6 +741,13 @@ pub fn handleKeyPress(
 ) !void {
     state.hit_count = 0;
     const cancelling_text_send = state.unknown_slash_confirm_hash != 0 and key.matches(vaxis.Key.escape, .{});
+    // Keep an unedited completion through navigation or a draft exchange,
+    // but never resurrect it when the same bytes are typed again.
+    defer if (state.completed_action) |name| {
+        const text = state.composer.items;
+        if (text.len != name.len + 2 or text[0] != '/' or text[text.len - 1] != ' ' or
+            !std.mem.eql(u8, text[1 .. text.len - 1], name)) state.completed_action = null;
+    };
     if (!key.matches(vaxis.Key.enter, .{})) state.cancelSlashConfirmation();
     if (state.preview != null) {
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('i', .{ .alt = true }) or key.matches('q', .{})) state.preview = null;
@@ -751,6 +767,7 @@ pub fn handleKeyPress(
         state.clearComposerDraft(l0);
         state.queue_draft.exchange(state);
         state.editing_queue = false;
+        if (state.queue_recovery_pending and !state.queue_auto_paused) try rpc.restorePausedQueue(l0, state);
         return;
     }
     try handleKeyPressInner(l0, vx, tty_w, client, state, key);
@@ -805,14 +822,16 @@ fn handleKeyPressInner(
             return;
         }
         if (state.is_running) {
-            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {};
+            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {
+                state.setNotice(state.language().text("Stop request failed", "停止请求发送失败"));
+                return;
+            };
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.ctrl_c_armed = false;
             try restoreQueuedFollowUps(l0, state);
             try state_mod.flushStreamPacer(l0, state);
-            try state.md.finalizeIncompleteTurn(l0, .interrupted);
-            state.setNotice("interrupted");
+            state.immediate_render_needed = true;
             return;
         }
         if (state.ctrl_c_armed) {
@@ -1296,13 +1315,13 @@ fn handleKeyPressInner(
         if (key.matches(vaxis.Key.up, .{})) state.review_offset -|= 1;
         if (key.matches(vaxis.Key.down, .{})) state.review_offset +|= 1;
         if (key.matches(vaxis.Key.left, .{})) selectReview(state, 0, i, false);
-        if (key.matches(vaxis.Key.right, .{})) selectReview(state, i + 1, state.md.lines.items.len, true);
+        if (key.matches(vaxis.Key.right, .{})) selectReview(state, i + 1, state.reviewLen(), true);
         if (key.matches('r', .{}) and !state.is_running) openRewindPanel(l0, client, state);
         return;
     }
     if (state.focus_layout and !state.panel.open) {
         if (!state.queue.focused and key.matches('d', .{ .ctrl = true })) {
-            selectReview(state, 0, state.md.lines.items.len, false);
+            selectReview(state, 0, state.reviewLen(), false);
             return;
         }
         if (!state.editing_queue and key.matches('z', .{ .ctrl = true }) and state.removed_queue != null) {
@@ -1343,6 +1362,7 @@ fn handleKeyPressInner(
                     state.clearComposerDraft(l0);
                     state.queue_draft.exchange(state);
                     state.editing_queue = false;
+                    if (state.queue_recovery_pending and !state.queue_auto_paused) try rpc.restorePausedQueue(l0, state);
                     return;
                 }
                 if (key.mods.alt or key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.up or key.codepoint == vaxis.Key.down) return;
@@ -1774,7 +1794,7 @@ fn handleKeyPressInner(
                     .diff => {
                         state.clearComposerDraft(l0);
                         if (state.chrome.modified_files.items.len == 0) return state.setNotice(state.language().text("No file changes yet", "暂无文件改动"));
-                        selectReview(state, 0, state.md.lines.items.len, false);
+                        selectReview(state, 0, state.reviewLen(), false);
                     },
                     .queue => {
                         state.clearComposerDraft(l0);
@@ -1990,17 +2010,10 @@ fn handleKeyPressInner(
             return;
         }
         if (key.matches('s', .{}) and !key.mods.ctrl and !key.mods.alt and state.is_running) {
-            if (state.queue.items.items.len > 0 and cannotSteerImage(state, state.queue.items.items[@min(state.queue.viewport.selected, state.queue.items.items.len - 1)].text)) return;
-            if (state.queue.popSelected()) |item| {
-                defer l0.free(item.text);
-                try state_mod.flushStreamPacer(l0, state);
-                try state.md.flushPending(l0);
-                try state.md.appendUserMessage(l0, item.text);
-                state.beginMetrics();
-                state.auto_scroll = true;
-                state.scroll_anchor = null;
-                try sendTurnInjectRpc(l0, client, state, "steer", item.text);
-            }
+            const items = state.queue.items.items;
+            if (items.len == 0) return;
+            const text = items[@min(state.queue.viewport.selected, items.len - 1)].text;
+            if (submitSteer(l0, client, state, text)) l0.free(state.queue.popSelected().?.text);
             return;
         }
         if (key.matches(vaxis.Key.enter, .{})) {
@@ -2043,13 +2056,15 @@ fn handleKeyPressInner(
     // Priority 8: Composer
     if (key.matches(vaxis.Key.escape, .{})) {
         if (state.is_running) {
-            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {};
+            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {
+                state.setNotice(state.language().text("Stop request failed", "停止请求发送失败"));
+                return;
+            };
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
-            state.setNotice("interrupted");
+            state.immediate_render_needed = true;
             try restoreQueuedFollowUps(l0, state);
             try state_mod.flushStreamPacer(l0, state);
-            try state.md.finalizeIncompleteTurn(l0, .interrupted);
             return;
         }
         state.esc_count += 1;
@@ -2075,12 +2090,11 @@ fn handleKeyPressInner(
 }
 
 fn selectReview(state: *TuiAppState, start: usize, end: usize, forward: bool) void {
-    if (end <= start or end > state.md.lines.items.len) return;
+    if (end <= start or end > state.reviewLen()) return;
     state.immediate_render_needed = true;
     for (0..end - start) |off| {
         const i = if (forward) start + off else end - 1 - off;
-        const ln = state.md.lines.items[i];
-        if (ln.hasReviewDiff()) {
+        if (state.reviewAt(i) != null) {
             state.review_line = i;
             state.review_offset = 0;
             return;
@@ -2335,9 +2349,8 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
             }
             state.commitSlashArgPreviews();
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
-        } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
-            if (state.provider_setup != .configured) return;
-            // Custom slash command submits expanded prompt; sendPromptRpc / steer records history.
+        } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) |submitted| {
+            if (!submitted) return;
         } else if (unrecognizedCommand(state.focus_layout, text)) |bad_name| {
             // Typo guard: never silently send `/typo` to the model. Second Enter on the same text sends it.
             const h = std.hash.Wyhash.hash(0x2f, text);
@@ -2956,15 +2969,17 @@ fn completeArgument(l0: std.mem.Allocator, state: *TuiAppState, name: []const u8
 }
 
 fn completeCommand(l0: std.mem.Allocator, client_opt: ?*serve.Client, state: *TuiAppState, item: state_mod.CommandMenu.Item) !void {
-    const arguments = switch (item.action) {
-        .builtin => |id| if (state.focus_layout) id != .theme and slashCmdHasArgPicker(id) else BUILTIN_SLASH_COMMANDS[@backingInt(id)].args_hint.len > 0,
-        .custom => true,
-        else => false,
-    };
+    // Finish the name exactly as if the user had typed the space.
     state.clearComposerDraft(l0);
     try state.composer.append(l0, '/');
     try state.composer.appendSlice(l0, item.name);
-    if (arguments) try state.composer.append(l0, ' ');
+    try state.composer.append(l0, ' ');
+    // These palette actions use static names and can coexist with a project
+    // command. Preserve which entry Tab completed until the draft changes.
+    switch (item.action) {
+        .diff, .queue, .stash => state.completed_action = item.name,
+        else => {},
+    }
     state.cursor = state.composer.items.len;
     selectCurrentSlashArgOption(l0, state);
     if (item.action == .builtin and item.action.builtin == .resume_cmd) if (client_opt) |client| sendSessionsListRpc(client, state);
@@ -3038,16 +3053,22 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
 
 /// A10: Esc 中断后，把仍在队列里的 follow_up 条目取回输入框（草稿在前，空行连接）。
 fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    // In-flight steers can still be acknowledged. Keep the stopped
+    // follow-ups behind them as draft-only text until that reply or done.
+    // A later queue entry is independent of this stopped batch.
+    if (state.req_turn_inject != null and state.pending_steers.items.items.len > 0) {
+        const pending = &state.pending_steers;
+        try pending.items.ensureUnusedCapacity(l0, 1);
+        const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
+        state.steer_draft_pending = true;
+        pending.items.appendAssumeCapacity(.{ .text = joined, .session_epoch = state.session_epoch });
+        pending.viewport.total_items = pending.items.items.len;
+        return;
+    }
+    try state.restoreSteerDraft(l0);
     const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
     defer l0.free(joined);
-    state.command_origin.deinit(l0);
-    try comp.appendDraftBlock(&state.composer, l0, joined);
-    state.cursor = state.composer.items.len;
-    state.history_idx = null;
-    state.unknown_slash_confirm_hash = 0;
-    state.slash_popup_dismissed = false;
-    state.slash_arg_dismissed = false;
-    state.at_popup_dismissed = false;
+    try state.appendReturnedDraft(l0, joined);
     state.setNotice("interrupted · queued follow-ups returned to composer");
 }
 
@@ -3057,7 +3078,24 @@ fn cannotSteerImage(state: *TuiAppState, text: []const u8) bool {
     return true;
 }
 
+fn submitSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) bool {
+    if (state.turn_interrupt_requested or state.switching_session) {
+        state.setNotice(state.language().text("Turn stopping, instruction not sent", "正在停止，本次追加未发送"));
+        return false;
+    }
+    if (cannotSteerImage(state, text)) return false;
+    rpc.sendSteerRpc(l0, client, state, text) catch {
+        state.setNotice(state.language().text("Failed to send instruction", "追加指令发送失败"));
+        return false;
+    };
+    return true;
+}
+
 fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !bool {
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+        state.setNotice(state.language().text("Enter a message first", "请先输入消息"));
+        return false;
+    }
     if (state.requireProvider()) return false;
     if (state.req_attachment != null and !state.attachment_preview) {
         state.setNotice(state.language().text("Importing image, try again shortly", "图片正在导入，请稍后发送"));
@@ -3067,32 +3105,27 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         state.setNotice("session switch in progress");
         return false;
     }
-    if (state.is_running) {
+    if (!state.is_running and state.req_turn_inject != null) {
+        try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+    } else if (state.is_running) {
         const mode = state.submit_mode_override orelse state.queue.default_mode;
-        if (mode == .steer) {
-            if (cannotSteerImage(state, text)) return false;
-            try state_mod.flushStreamPacer(l0, state);
-            try state.md.flushPending(l0);
-            try state.md.appendUserMessage(l0, text);
-            state.beginMetrics();
-            if (state.timeline_prefs.scroll_on_submit) {
-                state.auto_scroll = true;
-                state.scroll_anchor = null;
-            }
-            try sendTurnInjectRpc(l0, client, state, "steer", text);
-        } else {
-            try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
-            state.setFeedback(.transient, if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");
-        }
+        if (mode == .steer) return submitSteer(l0, client, state, text);
+        try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+        state.setFeedback(.transient, if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");
     } else {
-        try sendPromptRpc(l0, client, text, state);
+        sendPromptRpc(l0, client, text, state) catch |err| {
+            if (err != error.PromptWriteFailed) return err;
+            state.setNotice(state.language().text("Message not sent", "消息发送失败，已保留草稿"));
+            return false;
+        };
     }
     return true;
 }
 
-fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !bool {
+// null means this was not a custom command. A failed submission keeps the draft.
+fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !?bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len < 2 or trimmed[0] != '/') return false;
+    if (trimmed.len < 2 or trimmed[0] != '/') return null;
     const body = trimmed[1..];
     var split_idx: usize = body.len;
     for (body, 0..) |c, i| {
@@ -3103,11 +3136,10 @@ fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, st
     }
     const name = body[0..split_idx];
     const args = std.mem.trim(u8, body[split_idx..], " \t");
-    const cc = state.findCustomCommand(name) orelse return false;
+    const cc = state.findCustomCommand(name) orelse return null;
     const expanded = try expandCustomCommandTemplate(l0, cc.template, args);
     defer l0.free(expanded);
-    _ = try submitOrQueuePrompt(l0, client, state, expanded);
-    return true;
+    return try submitOrQueuePrompt(l0, client, state, expanded);
 }
 
 fn maybeTriggerOlderMessagesLoad(l0: std.mem.Allocator, client_opt: ?*serve.Client, state: *TuiAppState) void {
@@ -3577,6 +3609,9 @@ pub fn executeSlashCommand(
                 state.switching_session = false;
                 return err;
             };
+            // /new interrupts the current turn. A busy reply must not
+            // promote an unresolved instruction to a fresh turn.
+            if (state.pending_steers.items.items.len != 0) state.steer_draft_pending = true;
             state.setNotice("starting new session...");
         },
         .resume_cmd => {
@@ -3736,13 +3771,13 @@ fn leaveInspection(state: *TuiAppState) void {
 pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxis.Key) bool {
     if (key.mods.ctrl or key.mods.alt) return false;
     const pv = &state.approval_preview;
-    if (pv.forApproval(approval_id) == null) return false;
+    const preview = pv.forApproval(approval_id) orelse return false;
     if (pv.fullscreen) {
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('f', .{})) {
             pv.fullscreen = false;
             return true;
         }
-        if (key.matches('t', .{})) {
+        if (preview.* == .diff and key.matches('t', .{})) {
             pv.split_toggled = !pv.split_toggled;
             pv.hscroll = 0;
             return true;
@@ -3756,11 +3791,11 @@ pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxi
             return true;
         }
         if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.left, .{ .shift = true }) or key.matches('h', .{}) or key.matches('H', .{ .shift = true })) {
-            pv.hscroll -|= if (key.mods.shift) 16 else 4;
+            if (preview.* == .diff) pv.hscroll -|= if (key.mods.shift) 16 else 4;
             return true;
         }
         if (key.matches(vaxis.Key.right, .{}) or key.matches(vaxis.Key.right, .{ .shift = true }) or key.matches('l', .{}) or key.matches('L', .{ .shift = true })) {
-            pv.hscroll +|= if (key.mods.shift) 16 else 4;
+            if (preview.* == .diff) pv.hscroll +|= if (key.mods.shift) 16 else 4;
             return true;
         }
         if (key.matches(vaxis.Key.page_up, .{})) {
@@ -3783,7 +3818,7 @@ pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxi
         // Exclusive fullscreen modal capture: never leak Enter/y/a/etc. to approval confirmation.
         return true;
     }
-    if (key.matches('t', .{})) {
+    if (preview.* == .diff and key.matches('t', .{})) {
         pv.split_toggled = !pv.split_toggled;
         pv.hscroll = 0;
         return true;
@@ -3814,7 +3849,7 @@ test "Wave 2a input: P0-01 approval barrier & fullscreen hscroll exclusive captu
 
     state.pending_approval = state_mod.PendingApproval.fromTool(77, "edit");
     state.approval_preview.approval_id = 77;
-    state.approval_preview.preview = .{ .command = "echo hello" };
+    state.approval_preview.preview = .{ .diff = .{} };
 
     // Unrendered approval (presented_approval_id == null) blocks 'y' and Enter, allows Esc
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'y' });
