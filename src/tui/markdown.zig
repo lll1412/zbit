@@ -1386,6 +1386,33 @@ pub const MarkdownStreamState = struct {
         self.markAttemptBoundary();
     }
 
+    /// A steer is displayed immediately. If the server already sealed the
+    /// previous request, its receipt belongs above the unanswered prompt.
+    pub fn splitLateSteer(self: *MarkdownStreamState, next_id: u64) bool {
+        const n = self.turn_metrics.items.len;
+        if (n < 2 or self.last_done_turn == 0 or next_id <= self.last_done_turn) return false;
+        const pending = &self.turn_metrics.items[n - 1];
+        const previous = &self.turn_metrics.items[n - 2];
+        if (!pending.continues_previous or pending.outcome == null or previous.outcome != null) return false;
+        // Do not move an actual answer to a steer when an unrelated later
+        // request fails. A negative tool offset points into the prior prompt.
+        if (pending.action == .replying or pending.action == .thinking or
+            (pending.last_tool != null and pending.last_tool.? >= 0)) return false;
+        previous.outcome = pending.outcome;
+        previous.server_turn = self.last_done_turn;
+        previous.elapsed_ms = pending.elapsed_ms;
+        previous.receipt_rate = pending.receipt_rate;
+        previous.live_rate = 0;
+        previous.setModel(pending.model[0..pending.model_len]);
+        // appendUserMessage adds one separator immediately before the prompt.
+        previous.reply_end = self.last_turn_start_li -| self.turn_starts.items[n - 2] -| 1;
+        self.turn_ids.items[n - 2] = self.last_done_turn;
+        pending.* = .{ .server_turn = next_id };
+        self.setLastTurnId(next_id);
+        self.prefix_generation +%= 1;
+        return true;
+    }
+
     pub fn noteSeenTurnId(self: *MarkdownStreamState, turn_id: u64) void {
         if (turn_id > 0 and turn_id + 1 > self.next_turn_id_hint) {
             self.next_turn_id_hint = turn_id + 1;

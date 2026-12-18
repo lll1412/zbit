@@ -1233,6 +1233,17 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
     if (same_session and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
 }
 
+fn matchesSteer(state: *const TuiAppState, prompt: []const u8) bool {
+    if (state.historyLen() == 0) return false;
+    const text = state.historyAt(state.historyLen() - 1);
+    if (std.mem.eql(u8, prompt, text)) return true;
+    const suffix = "</user_steer>";
+    if (!std.mem.startsWith(u8, prompt, "<user_steer seq=\"") or !std.mem.endsWith(u8, prompt, suffix)) return false;
+    const start = (std.mem.indexOfScalar(u8, prompt, '>') orelse return false) + 1;
+    const end = prompt.len - suffix.len;
+    return start <= end and std.mem.eql(u8, prompt[start..end], text);
+}
+
 fn rememberRetry(l0: std.mem.Allocator, state: *TuiAppState) !void {
     if (state.historyLen() == 0) return;
     const prompt = try l0.dupe(u8, state.historyAt(state.historyLen() - 1));
@@ -3054,7 +3065,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             const tid = jsonU64(p, "turn_id") orelse return;
                             if (is_finish and tid > state.md.last_done_turn and jsonBool(p, "ok") == false) {
                                 try pauseAfterFailure(l0, state, true);
-                                if (m.continues_previous) try rememberRetry(l0, state);
+                                try flushStreamPacer(l0, state);
+                                if (state.md.splitLateSteer(tid)) {
+                                    m.outcome = .failed;
+                                    try rememberRetry(l0, state);
+                                }
                                 try showTurnFailure(l0, state, jsonStr(p, "err_msg") orelse "");
                                 state.md.last_done_turn = tid;
                                 state.chrome.requestNotify(.turn_error);
@@ -3177,8 +3192,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!is_child_ev and !state.is_running) {
                     const prompt = jsonStr(p, "prompt") orelse return;
                     try flushStreamPacer(l0, state);
-                    try state.md.appendUserMessage(l0, prompt);
-                    try state.pushHistory(l0, prompt);
+                    const tid = jsonU64(p, "turn_id") orelse 0;
+                    if (!matchesSteer(state, prompt) or !state.md.splitLateSteer(tid)) {
+                        try state.md.appendUserMessage(l0, prompt);
+                        try state.pushHistory(l0, prompt);
+                    }
                     state.beginMetrics();
                     state.active_turn_epoch = state.session_epoch;
                     state.is_running = true;

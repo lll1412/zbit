@@ -5176,8 +5176,9 @@ test "a later turn can fail before start without reopening the completed respons
     try st.queue.enqueue(a, "do not send this", .follow_up);
     st.queue.focused = true;
     try uxEvent(&h,
-        \\{"type":"done","ok":true,"turn_id":7}
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
     );
+    try h.render();
     try std.testing.expect(st.queue_waiting);
     const failed =
         \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference"}
@@ -5187,7 +5188,16 @@ test "a later turn can fail before start without reopening the completed respons
     try uxEvent(&h, failed);
     try h.render();
     try std.testing.expect(try h.screenHas("无法读取引用文件"));
-    try std.testing.expect(st.md.currentMetrics().?.outcome == .completed and !st.is_running);
+    try std.testing.expect(st.md.metricsFor(1).?.outcome == .completed);
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .failed and !st.is_running);
+    try std.testing.expect(!st.md.currentMetrics().?.continues_previous);
+    try std.testing.expect(st.md.currentMetrics().?.receipt_rate == null);
+    try std.testing.expectEqual(7, st.md.turnIdAt(0));
+    try std.testing.expectEqual(8, st.md.turnIdAt(1));
+    const receipt = try locate(&h, "sealed · 1.4s · 31 tok/s");
+    const follow = try locate(&h, "请读");
+    try std.testing.expect((try locate(&h, "✓ 回复完成")).row < receipt.row);
+    try std.testing.expect(receipt.row < follow.row and follow.row < (try locate(&h, "本轮出错")).row);
     try std.testing.expectEqual(count, st.md.lines.items.len);
     try std.testing.expectEqual(8, st.md.last_done_turn);
     try std.testing.expect(st.queue_auto_paused and !st.queue_waiting and !st.queue.focused);
@@ -5196,6 +5206,41 @@ test "a later turn can fail before start without reopening the completed respons
     st.clearComposerDraft(a);
     try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
     try std.testing.expectEqualStrings(follow_up, st.composer.items);
+}
+
+test "a late steer starting its own turn reuses the pending prompt and leaves the earlier receipt in place" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 90, 40);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.md.feedReply(a, "answer one");
+    try st.md.appendUserMessage(a, "check later");
+    st.beginMetrics();
+    try st.pushHistory(a, "check later");
+    const history = st.historyLen();
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"earlier","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"<user_steer seq=\"1\">check later</user_steer>","turn_id":8,"client_op_id":"rpc_inject"}
+    );
+    try h.render();
+    try std.testing.expectEqual(2, st.md.turn_count);
+    try std.testing.expectEqual(history, st.historyLen());
+    try std.testing.expectEqual(8, st.md.currentMetrics().?.server_turn.?);
+    try std.testing.expect(!st.md.currentMetrics().?.continues_previous and st.is_running);
+    try std.testing.expect(!try h.screenHas("<user_steer"));
+    try std.testing.expect((try locate(&h, "earlier · 1.4s")).row < (try locate(&h, "check later")).row);
+    try st.md.feedReply(a, "answer two");
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":8,"turn_summary":{"model":"later-model","elapsed_ms":1800,"tok_per_sec":53}}
+    );
+    try h.render();
+    try std.testing.expect((try locate(&h, "answer two")).row < (try locate(&h, "later-model · 1.8s")).row);
 }
 
 test "a steer retains the call count and displays the target actually used by the hook" {
@@ -5700,6 +5745,77 @@ test "compact disclosure reverses in place without hiding a reply or replaying i
     try std.testing.expectEqual(header, try locate(&h, "✓ 回复完成"));
     try std.testing.expectEqual(base, try locate(&h, "结果"));
     try std.testing.expect(st.fold_motion == null);
+}
+
+test "closing a disclosure keeps keyboard inspection on its surviving header" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |global| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        try st.md.appendUserMessage(a, "检查");
+        st.beginMetrics();
+        try st.md.feedThinking(a, "first\nsecond");
+        try st.md.feedReply(a, "answer");
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try state_mod.insertSanitizedText(a, st, "unsent");
+        try h.render();
+        const header = try locate(&h, "✓ 回复完成");
+        const parent = st.visible_hits[header.row - st.visible_hit_top_y].fold_key.?;
+        const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+        const up: vaxis.Key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } };
+        if (global) try press(&h, cycle) else try clickAt(&h, header.col, header.row);
+        st.md.clock_override_ms = 300;
+        try h.render();
+        try std.testing.expect(try h.screenHas("second"));
+        if (global) {
+            try press(&h, up);
+            try h.render();
+            try std.testing.expect(st.focus_key != null and st.focus_key != parent);
+            try press(&h, cycle);
+        } else {
+            try clickAt(&h, header.col, header.row);
+            try h.render();
+            try press(&h, up);
+        }
+        for ([_]i64{ 300, 360, 450 }) |now| {
+            st.md.clock_override_ms = now;
+            try h.render();
+            try std.testing.expect(st.focus_key == parent);
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expectEqualStrings("unsent", st.composer.items);
+        try std.testing.expect(st.req_turn_send == null and !st.is_running);
+    }
+}
+
+test "grouped pending thought wraps at the same column as committed detail" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 32);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.chrome.sidebar_hidden = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.pacer.smooth = false;
+    st.is_running = true;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    const before: [72]u8 = @splat('a');
+    const after: [80]u8 = @splat('b');
+    try st.md.feedThinking(a, before ++ "X" ++ after);
+    try h.render();
+    try press(&h, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try h.render();
+    const x = try locate(&h, "X");
+    try std.testing.expect(x.row > (try locate(&h, "思考过程")).row);
+    try st.md.feedThinking(a, "\nmore");
+    try h.render();
+    try std.testing.expectEqual(x, try locate(&h, "X"));
 }
 
 test "compact live steps replace one row across newlines, fast commands, waiting and the final answer" {

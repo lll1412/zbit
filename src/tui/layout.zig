@@ -2771,7 +2771,7 @@ pub fn rebuildVisualRowCacheFor(
             row_cache.active_thinking.outer_rail = .none;
             row_cache.active_thinking.think_fk = pend_think_fk;
             row_cache.active_thinking.turn_num = total_turns;
-            row_cache.active_thinking.think_w = detailWidth(state.focus_layout, false, card_w);
+            row_cache.active_thinking.think_w = detailWidth(state.focus_layout, grouped, card_w);
             row_cache.active_thinking.hdr_budget = body_text_w;
             row_cache.active_thinking.base_dur_ms = p_stats.think_dur_ms -| active_elapsed_ms;
             row_cache.active_thinking.last_committed_thought_li = null;
@@ -3377,7 +3377,21 @@ fn ensureRowVisible(state: *TuiAppState, idx: usize) void {
     }
 }
 
-/// Moves block focus to the previous (`dir < 0`) or next (`dir > 0`) foldable block.
+fn closingParent(state: *const TuiAppState, row: VisualRow) ?u64 {
+    if (!row.in_group or !state.focus_layout) return null;
+    const md = &state.md;
+    const m = md.metricsFor(row.turn_num) orelse return null;
+    if (!m.hasProgress()) return null;
+    const first = firstPrompt(md, row.turn_num);
+    const start = md.turn_starts.items[first - 1];
+    const key = makeFoldKey(2, lineStableId(&md.lines.items[start], start));
+    // The current projection still contains children during a close. Keyboard
+    // selection observes the requested final disclosure instead.
+    const folded = state.foldOverride(key) orelse (state.global_detail_fold != .expanded);
+    return if (folded) key else null;
+}
+
+/// Moves block focus up or down. A zero step revalidates the current selection.
 /// Prefer the last visible block when inspecting history, then fall back to the latest block.
 pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     const cache = &state.row_cache;
@@ -3405,6 +3419,13 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             // painting, including the offset of rows below a moving group.
             const raw_row = seg.base + it.row;
             const global_row = projectedRow(cache, raw_row) orelse continue;
+            if (closingParent(state, rawVisualRowAt(cache, raw_row))) |parent| {
+                if (state.focus_key == k and parent != k) {
+                    state.focus_key = parent;
+                    return focusStep(state, 0);
+                }
+                continue;
+            }
             last = k;
             last_row = global_row;
             if (global_row >= cache.last_scroll_offset and global_row < cache.last_scroll_offset + cache.last_vis_body_h) {
@@ -3434,7 +3455,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
         }
         state.focus_key = last orelse return false;
         break :blk last_row;
-    } else if (dir < 0) blk: {
+    } else if (dir == 0) cur_row else if (dir < 0) blk: {
         state.focus_key = prev orelse cur.?;
         break :blk if (prev != null) prev_row else cur_row;
     } else blk: {
@@ -3645,6 +3666,7 @@ pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
         state.cycleDetailFold();
     }
     startFoldMotion(state, null);
+    if (progress and state.focus_key != null) _ = focusStep(state, 0);
     return true;
 }
 
