@@ -5583,6 +5583,17 @@ pub const Session = struct {
         return false;
     }
 
+    /// The final step seals the mailbox under this same lock before emitting
+    /// done. A declined injection remains entirely owned by the caller.
+    pub fn steerIfActive(self: *Session, expected: ?u64, op: []const u8, text: []const u8) !bool {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        if (!self.turn_active_for_steer or self.active_turn_id == 0) return false;
+        if (expected) |id| if (id != self.active_turn_id) return false;
+        try self.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = .steer, .text = text } });
+        return true;
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;

@@ -56,7 +56,6 @@ const sendSessionTurnsRpc = rpc.sendSessionTurnsRpc;
 const sendSessionRewindRpc = rpc.sendSessionRewindRpc;
 const sendSessionRestoreBranchRpc = rpc.sendSessionRestoreBranchRpc;
 const sendPromptRpc = rpc.sendPromptRpc;
-const sendTurnInjectRpc = rpc.sendTurnInjectRpc;
 const sendOutcomeReconcileRpc = rpc.sendOutcomeReconcileRpc;
 const sendConfigSetRpc = rpc.sendConfigSetRpc;
 const sendModelSelectRpc = rpc.sendModelSelectRpc;
@@ -1998,13 +1997,7 @@ fn handleKeyPressInner(
             if (state.queue.items.items.len > 0 and cannotSteerImage(state, state.queue.items.items[@min(state.queue.viewport.selected, state.queue.items.items.len - 1)].text)) return;
             if (state.queue.popSelected()) |item| {
                 defer l0.free(item.text);
-                try state_mod.flushStreamPacer(l0, state);
-                try state.md.flushPending(l0);
-                try state.md.appendUserMessage(l0, item.text);
-                state.beginMetrics();
-                state.auto_scroll = true;
-                state.scroll_anchor = null;
-                try sendTurnInjectRpc(l0, client, state, "steer", item.text);
+                try rpc.sendSteerRpc(l0, client, state, item.text);
             }
             return;
         }
@@ -3077,15 +3070,7 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         const mode = state.submit_mode_override orelse state.queue.default_mode;
         if (mode == .steer) {
             if (cannotSteerImage(state, text)) return false;
-            try state_mod.flushStreamPacer(l0, state);
-            try state.md.flushPending(l0);
-            try state.md.appendUserMessage(l0, text);
-            state.beginMetrics();
-            if (state.timeline_prefs.scroll_on_submit) {
-                state.auto_scroll = true;
-                state.scroll_anchor = null;
-            }
-            try sendTurnInjectRpc(l0, client, state, "steer", text);
+            try rpc.sendSteerRpc(l0, client, state, text);
         } else {
             try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
             state.setFeedback(.transient, if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");

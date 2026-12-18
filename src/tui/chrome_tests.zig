@@ -5159,10 +5159,21 @@ test "a local interruption still consumes its server acknowledgement and release
     try std.testing.expect(!try h.screenHas("回复完成"));
 }
 
+fn steerAck(h: *Harness, accepted: bool) !void {
+    const raw = try h.alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"mode\":\"steer\",\"accepted\":{}}}}}", .{ h.state.req_turn_inject.?, accepted });
+    defer h.alloc.free(raw);
+    try event(h, raw);
+}
+
 test "a later turn can fail before start without reopening the completed response" {
     const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
     var h = try Harness.init(a, std.testing.io, 84, 34);
     defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
     const st = &h.state;
     st.focus_layout = true;
     try uxEvent(&h,
@@ -5170,16 +5181,23 @@ test "a later turn can fail before start without reopening the completed respons
     );
     try st.md.feedReply(a, "完成");
     const follow_up = "请读 @missing.txt 然后总结";
-    try st.md.appendUserMessage(a, follow_up);
-    st.beginMetrics();
-    try st.pushHistory(a, follow_up);
-    try st.queue.enqueue(a, "do not send this", .follow_up);
-    st.queue.focused = true;
+    try st.queue.enqueueWithEpoch(a, "do not send this", .follow_up, st.session_epoch);
+    try rpc.sendSteerRpc(a, &h.client, st, follow_up);
+    try rpc.sendSteerRpc(a, &h.client, st, "second steer");
+    try uxEvent(&h,
+        \\{"type":"text_delta","text":"-tail"}
+    );
     try uxEvent(&h,
         \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
     );
+    try std.testing.expect(st.is_running and st.deferred_steer_done != null);
+    try std.testing.expectEqual(1, st.md.turn_count);
+    try steerAck(&h, false);
     try h.render();
-    try std.testing.expect(st.queue_waiting);
+    try std.testing.expect(try h.screenHas("-tail"));
+    try std.testing.expectEqualStrings(follow_up, st.pending_turn_prompt.?);
+    try std.testing.expectEqual(2, st.queue.items.items.len);
+    try std.testing.expectEqualStrings("second steer", st.queue.items.items[0].text);
     const failed =
         \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference"}
     ;
@@ -5202,7 +5220,7 @@ test "a later turn can fail before start without reopening the completed respons
     try std.testing.expectEqual(8, st.md.last_done_turn);
     try std.testing.expect(st.queue_auto_paused and !st.queue_waiting and !st.queue.focused);
     try std.testing.expectEqual(0, st.queue.items.items.len);
-    try std.testing.expectEqualStrings("do not send this", st.composer.items);
+    try std.testing.expectEqualStrings("second steer\n\ndo not send this", st.composer.items);
     st.clearComposerDraft(a);
     try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
     try std.testing.expectEqualStrings(follow_up, st.composer.items);
@@ -5210,27 +5228,38 @@ test "a later turn can fail before start without reopening the completed respons
 
 test "a late steer starting its own turn reuses the pending prompt and leaves the earlier receipt in place" {
     const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
     var h = try Harness.init(a, std.testing.io, 90, 40);
     defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
     const st = &h.state;
     st.focus_layout = true;
     try uxEvent(&h,
         \\{"type":"turn_started","prompt":"first","turn_id":7}
     );
+    try st.md.appendToolStartWithTarget(a, "a", "read", "one.txt");
+    try st.md.appendToolEndWithTarget(a, "a", "read", "one.txt", false, "done");
+    try rpc.sendSteerRpc(a, &h.client, st, "check later");
+    try steerAck(&h, false);
     try st.md.feedReply(a, "answer one");
-    try st.md.appendUserMessage(a, "check later");
-    st.beginMetrics();
-    try st.pushHistory(a, "check later");
     const history = st.historyLen();
     try uxEvent(&h,
         \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"earlier","elapsed_ms":1400,"tok_per_sec":31}}
     );
     try uxEvent(&h,
-        \\{"type":"turn_started","prompt":"<user_steer seq=\"1\">check later</user_steer>","turn_id":8,"client_op_id":"rpc_inject"}
+        \\{"type":"turn_started","prompt":"check later","turn_id":8}
+    );
+    try uxEvent(&h,
+        \\{"type":"attempt_discarded","turn_id":8}
     );
     try h.render();
     try std.testing.expectEqual(2, st.md.turn_count);
-    try std.testing.expectEqual(history, st.historyLen());
+    try std.testing.expectEqual(history + 1, st.historyLen());
+    try std.testing.expectEqual(0, st.md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(1, st.md.metricsFor(1).?.tool_count);
     try std.testing.expectEqual(8, st.md.currentMetrics().?.server_turn.?);
     try std.testing.expect(!st.md.currentMetrics().?.continues_previous and st.is_running);
     try std.testing.expect(!try h.screenHas("<user_steer"));
@@ -5241,6 +5270,38 @@ test "a late steer starting its own turn reuses the pending prompt and leaves th
     );
     try h.render();
     try std.testing.expect((try locate(&h, "answer two")).row < (try locate(&h, "later-model · 1.8s")).row);
+}
+
+test "a late steer respects a focused queue and resumes in front of ordinary follow-ups" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 90, 40);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.queue.enqueueWithEpoch(a, "selected", .follow_up, st.session_epoch);
+    st.queue.focused = true;
+    try rpc.sendSteerRpc(a, &h.client, st, "first steer");
+    try rpc.sendSteerRpc(a, &h.client, st, "second steer");
+    try steerAck(&h, true);
+    try std.testing.expectEqual(2, st.md.turn_count);
+    try std.testing.expect(st.md.currentMetrics().?.continues_previous);
+    try steerAck(&h, false);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    try std.testing.expect(st.queue_waiting and st.req_turn_send == null);
+    try std.testing.expectEqualStrings("selected", st.queue.items.items[st.queue.viewport.selected].text);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("second steer", st.pending_turn_prompt.?);
+    try std.testing.expect(!st.md.currentMetrics().?.continues_previous);
 }
 
 test "a steer retains the call count and displays the target actually used by the hook" {

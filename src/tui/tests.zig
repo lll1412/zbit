@@ -2766,12 +2766,13 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
     h.state.cursor = h.state.composer.items.len;
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
-    try std.testing.expectEqualStrings("steer injected", h.state.notice());
+    try std.testing.expect(h.state.req_turn_inject != null);
 
     var rbuf: [4096]u8 = undefined;
     const steer_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"method\":\"turn/inject\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"mode\":\"steer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"if_active\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "pivot to tests") != null);
 
     // 2. Resuming with unknown_calls renders warning banner + Status line, and /reconcile dispatches outcome/reconcile
@@ -5494,7 +5495,7 @@ test "P1-04: reasoning_delta -> turn_stats -> done preserves final line & segmen
     try h.render();
 }
 
-test "P1-05: steer flushes pacer before user steer message and rolls back history on inject error" {
+test "P1-05: accepted steer flushes pacer before the prompt and failed inject preserves history" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -5515,6 +5516,10 @@ test "P1-05: steer flushes pacer before user steer message and rolls back histor
     try h.state.composer.appendSlice(gpa, "steer correction");
     h.state.cursor = h.state.composer.items.len;
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try std.testing.expectEqual(@as(usize, 1), h.state.historyLen());
+    const accepted = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{h.state.req_turn_inject.?});
+    defer gpa.free(accepted);
+    try handleRpcEvent(gpa, &h.state, &h.client, accepted);
 
     var asst_idx: ?usize = null;
     var steer_idx: ?usize = null;
@@ -5526,13 +5531,18 @@ test "P1-05: steer flushes pacer before user steer message and rolls back histor
     try std.testing.expect(asst_idx.? < steer_idx.?);
     try std.testing.expectEqual(@as(usize, 2), h.state.history.items.len);
 
-    // turn/inject failure rolls back tentative steer history entry
+    // A rejected injection never becomes a history entry or a submitted prompt.
+    try h.state.composer.appendSlice(gpa, "rejected");
+    h.state.cursor = h.state.composer.items.len;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
     const inj_id = h.state.req_turn_inject.?;
     const err_json = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"not running\"}}}}", .{inj_id});
     defer gpa.free(err_json);
     try handleRpcEvent(gpa, &h.state, &h.client, err_json);
-    try std.testing.expectEqual(@as(usize, 1), h.state.history.items.len);
+    try std.testing.expectEqual(@as(usize, 2), h.state.history.items.len);
     try std.testing.expectEqualStrings("initial task", h.state.history.items[0]);
+    try std.testing.expectEqualStrings("steer correction", h.state.history.items[1]);
+    try std.testing.expectEqualStrings("rejected", h.state.composer.items);
 }
 
 test "P1-07: ScrollAnchor keeps reading position anchored across fold toggle above and terminal resize" {

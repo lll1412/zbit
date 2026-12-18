@@ -2376,11 +2376,27 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
     const mode = std.meta.stringToEnum(agent.InjectMode, mode_str) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
     const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
-    self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
-        error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
-        else => return err,
+    const if_active = getBoolParam(ctx.params, "if_active");
+    if (ctx.params != null and ctx.params.?.contains("if_active") and if_active == null)
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active must be boolean");
+    const guarded = if_active orelse false;
+    const expected = getU64Param(ctx.params, "turn_id");
+    if (guarded and ctx.params.?.contains("turn_id") and (expected orelse 0) == 0)
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_id");
+    if (guarded and mode != .steer) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active requires steer");
+    const accepted = if (guarded)
+        self.session.steerIfActive(expected, op, text) catch |err| switch (err) {
+            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+            else => return err,
+        }
+    else blk: {
+        self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
+            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
+            else => return err,
+        };
+        break :blk true;
     };
-    const res = try ctx.l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
+    const res = try ctx.l0.print("{{\"accepted\":{},\"mode\":\"{s}\"}}", .{ accepted, @tagName(mode) });
     defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -4053,6 +4069,32 @@ test "V3-Model 3: atomic snapshot_at_seq=H and paged catching_up until core_seq"
     defer p5.deinit(gpa);
     try std.testing.expectEqual(SubscriberState.online, p5.state);
     try std.testing.expectEqual(@as(u64, 10), p5.cursor);
+}
+
+test "guarded steering cannot enqueue behind a sealed or different turn" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(a);
+    var ext = try agent.ExtManager.load(a, io, "/tmp/zbit_guarded_steer", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(a, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(a, io, 16);
+    defer hub.deinit();
+    var ctrl = RpcDispatcher{ .session = session, .hub = &hub, .role = .controller };
+    const req =
+        \\{"jsonrpc":"2.0","id":2,"method":"turn/inject","params":{"mode":"steer","if_active":true,"turn_id":7,"text":"check"}}
+    ;
+    for ([_]u64{ 7, 8, 7 }, 0..) |turn, i| {
+        session.active_turn_id = turn;
+        session.turn_active_for_steer = i != 0;
+        const res = try ctrl.dispatchLine(a, req);
+        defer a.free(res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res.response_json, if (i == 2) "\"accepted\":true" else "\"accepted\":false") != null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), session.steer_queue.items.len);
+    }
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {

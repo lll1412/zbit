@@ -1752,7 +1752,8 @@ pub const TuiAppState = struct {
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
-    pending_steer_prompt: ?[]u8 = null,
+    pending_steers: RunningQueue = .{},
+    deferred_steer_done: ?[]u8 = null,
     deferred_initial_prompt: ?[]u8 = null,
     session_epoch: u64 = 1,
     switching_session: bool = false,
@@ -2105,10 +2106,8 @@ pub const TuiAppState = struct {
             alloc.free(p);
             self.pending_turn_prompt = null;
         }
-        if (self.pending_steer_prompt) |p| {
-            alloc.free(p);
-            self.pending_steer_prompt = null;
-        }
+        self.clearPendingSteers(alloc);
+        self.pending_steers.deinit(alloc);
         if (self.deferred_initial_prompt) |p| {
             alloc.free(p);
             self.deferred_initial_prompt = null;
@@ -2914,19 +2913,25 @@ pub const TuiAppState = struct {
         }
     }
 
-    pub fn setPendingSteerPrompt(self: *TuiAppState, alloc: std.mem.Allocator, prompt: []const u8) !void {
-        if (self.pending_steer_prompt) |old| {
-            alloc.free(old);
-            self.pending_steer_prompt = null;
-        }
-        self.pending_steer_prompt = try alloc.dupe(u8, prompt);
+    /// Keep declined or unconfirmed prompts available in original order.
+    pub fn requeueSteers(state: *TuiAppState, l0: std.mem.Allocator) !void {
+        const pending = &state.pending_steers;
+        const count = pending.items.items.len;
+        if (count == 0 or state.req_turn_inject != null) return;
+        const queue = &state.queue;
+        try queue.items.insertSlice(l0, 0, pending.items.items);
+        if (queue.focused and queue.items.items.len > count) queue.viewport.selected += count;
+        queue.viewport.total_items = queue.items.items.len;
+        queue.viewport.ensureVisible(4);
+        pending.items.clearRetainingCapacity(); // owned_transfer to the regular queue
+        pending.clear(l0);
     }
 
-    pub fn clearPendingSteerPrompt(self: *TuiAppState, alloc: std.mem.Allocator) void {
-        if (self.pending_steer_prompt) |old| {
-            alloc.free(old);
-            self.pending_steer_prompt = null;
-        }
+    pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.req_turn_inject = null;
+        self.pending_steers.clear(alloc);
+        if (self.deferred_steer_done) |raw| alloc.free(raw);
+        self.deferred_steer_done = null;
     }
 
     pub fn reapOpenChildren(self: *TuiAppState) void {
@@ -4738,7 +4743,13 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.pending_model_req_id = null;
     state.pending_provider_req_id = null;
     state.clearPendingTurnPrompt(l0);
-    state.clearPendingSteerPrompt(l0);
+    // An interrupted transport cannot confirm the last injection. Retain
+    // the input for manual inspection, without automatically resending it.
+    if (state.pending_steers.items.items.len > 0) {
+        state.queue_auto_paused = true;
+        try state.requeueSteers(l0);
+    }
+    state.clearPendingSteers(l0);
     state.clearAllInteractions(l0);
     state.shimmer_active.store(false, .release);
     try flushStreamPacer(l0, state);

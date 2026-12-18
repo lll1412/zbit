@@ -394,21 +394,65 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.setFeedback(.routine, "turn sent");
 }
 
-pub fn sendTurnInjectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, mode: []const u8, text: []const u8) !void {
+/// Serialize injections. The server's mailbox decides whether the current
+/// turn can still accept each prompt. Nothing enters the transcript twice.
+pub fn sendSteerRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !void {
+    const pending = &state.pending_steers;
+    try pending.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+    if (pending.items.items.len == 1) {
+        errdefer pending.clear(l0);
+        try requestSteer(l0, client, state);
+    }
+    state.setFeedback(.routine, state.language().text("Submitting instruction", "正在追加指令"));
+}
+
+fn requestSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
-    try w.writer.writeAll("{\"mode\":");
-    try std.json.Stringify.encodeJsonString(mode, .{}, &w.writer);
-    try w.writer.writeAll(",\"text\":");
-    try std.json.Stringify.encodeJsonString(text, .{}, &w.writer);
-    try w.writer.writeByte('}');
-    const rid = try client.request("turn/inject", w.written());
-    state.req_turn_inject = rid;
-    if (std.mem.eql(u8, mode, "steer")) {
-        try state.setPendingSteerPrompt(l0, text);
-        try state.pushHistory(l0, text);
+    try w.writer.writeAll("{\"mode\":\"steer\",\"if_active\":true,");
+    if (state.md.currentMetrics()) |m| {
+        if (m.server_turn) |tid| try w.writer.print("\"turn_id\":{d},", .{tid});
     }
-    state.setNotice(if (std.mem.eql(u8, mode, "steer")) "steer injected" else "follow-up injected");
+    try w.writer.writeAll("\"text\":");
+    try std.json.Stringify.encodeJsonString(state.pending_steers.items.items[0].text, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.req_turn_inject = try client.request("turn/inject", w.written());
+}
+
+fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, accepted: ?bool) anyerror!void {
+    state.req_turn_inject = null;
+    if (state.pending_steers.items.items.len == 0) return;
+    if (!state.is_running) {
+        // The original send was rejected while this request was in flight.
+        // An acknowledged operation must never be submitted a second time.
+        if (accepted == true) l0.free(state.pending_steers.popSelected().?.text);
+        try state.requeueSteers(l0);
+        try pauseAfterFailure(l0, state, true);
+    } else if (accepted == true) {
+        const item = state.pending_steers.popSelected().?;
+        defer l0.free(item.text);
+        try flushStreamPacer(l0, state);
+        try state.md.appendUserMessage(l0, item.text);
+        state.beginMetrics();
+        try state.pushHistory(l0, item.text);
+        state.setFeedback(.routine, "steer injected");
+        if (state.timeline_prefs.scroll_on_submit) {
+            state.auto_scroll = true;
+            state.scroll_anchor = null;
+        }
+        if (state.deferred_steer_done == null and state.pending_steers.items.items.len > 0)
+            try requestSteer(l0, client, state);
+    } else if (accepted == null) {
+        // RPC errors are not a refusal by a sealed turn. Do not retry them.
+        try state.requeueSteers(l0);
+        try pauseAfterFailure(l0, state, true);
+    }
+    if (state.deferred_steer_done) |raw| {
+        state.deferred_steer_done = null;
+        defer l0.free(raw);
+        try handleRpcEvent(l0, state, client, raw);
+    }
+    state.immediate_render_needed = true;
 }
 
 /// `call_id` and `note` are borrowed_in_cb to serialize `outcome/reconcile`.
@@ -1233,17 +1277,6 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
     if (same_session and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
 }
 
-fn matchesSteer(state: *const TuiAppState, prompt: []const u8) bool {
-    if (state.historyLen() == 0) return false;
-    const text = state.historyAt(state.historyLen() - 1);
-    if (std.mem.eql(u8, prompt, text)) return true;
-    const suffix = "</user_steer>";
-    if (!std.mem.startsWith(u8, prompt, "<user_steer seq=\"") or !std.mem.endsWith(u8, prompt, suffix)) return false;
-    const start = (std.mem.indexOfScalar(u8, prompt, '>') orelse return false) + 1;
-    const end = prompt.len - suffix.len;
-    return start <= end and std.mem.eql(u8, prompt[start..end], text);
-}
-
 fn rememberRetry(l0: std.mem.Allocator, state: *TuiAppState) !void {
     if (state.historyLen() == 0) return;
     const prompt = try l0.dupe(u8, state.historyAt(state.historyLen() - 1));
@@ -1724,7 +1757,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.queue_auto_paused = false;
     state.resetTranscriptPagination();
     state.clearPendingTurnPrompt(l0);
-    state.clearPendingSteerPrompt(l0);
+    state.clearPendingSteers(l0);
     state.queue.clearOtherEpochs(l0, state.session_epoch);
     state.pacer.clearRetainingCapacity();
     state.ticker_active.store(false, .release);
@@ -2545,11 +2578,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             try appendLocalMessage(l0, state, err_line);
                         }
                     } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
-                        state.req_turn_inject = null;
-                        if (state.pending_steer_prompt != null) {
-                            state.popLatestHistory(l0);
-                            state.clearPendingSteerPrompt(l0);
-                        }
+                        try resolveSteer(l0, client, state, null);
                         state.setNotice(msg);
                     } else if (state.req_turn_send != null and resp_id == state.req_turn_send.?) {
                         state.req_turn_send = null;
@@ -2562,6 +2591,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.is_running = false;
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
+                        try state.requeueSteers(l0);
+                        try pauseAfterFailure(l0, state, true);
                         state.setNotice(msg);
                         try state.md.finalizeIncompleteTurn(l0, .failed);
                         const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "send", msg, friendlyErrorLong(state.language(), msg));
@@ -2707,8 +2738,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_turn_send = null;
                         state.clearPendingTurnPrompt(l0);
                     } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
-                        state.req_turn_inject = null;
-                        state.clearPendingSteerPrompt(l0);
+                        try resolveSteer(l0, client, state, jsonBool(robj, "accepted"));
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
                         applyContextStatsPayload(state, robj);
@@ -2730,8 +2760,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.session_epoch +%= 1;
                         state.active_turn_epoch = null;
                         state.clearPendingTurnPrompt(l0);
-                        state.clearPendingSteerPrompt(l0);
-                        state.req_turn_inject = null;
+                        state.clearPendingSteers(l0);
                         state.turn_interrupt_requested = false;
                         state.queue_auto_paused = false;
                         state.clearDraftMemory(l0);
@@ -3059,17 +3088,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         // An interrupt is a request. Until the authoritative
                         // done, queued text, tools and usage still belong here.
                         if (m.outcome != null or state.pacer.finish == .completed) {
-                            // A late steer can become a separate request. Its
-                            // reference validation may fail before turn_started.
-                            // Report it once without reopening the sealed reply.
+                            // Another client can submit a request which fails
+                            // validation before its first turn_started event.
                             const tid = jsonU64(p, "turn_id") orelse return;
                             if (is_finish and tid > state.md.last_done_turn and jsonBool(p, "ok") == false) {
                                 try pauseAfterFailure(l0, state, true);
-                                try flushStreamPacer(l0, state);
-                                if (state.md.splitLateSteer(tid)) {
-                                    m.outcome = .failed;
-                                    try rememberRetry(l0, state);
-                                }
                                 try showTurnFailure(l0, state, jsonStr(p, "err_msg") orelse "");
                                 state.md.last_done_turn = tid;
                                 state.chrome.requestNotify(.turn_error);
@@ -3192,11 +3215,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!is_child_ev and !state.is_running) {
                     const prompt = jsonStr(p, "prompt") orelse return;
                     try flushStreamPacer(l0, state);
-                    const tid = jsonU64(p, "turn_id") orelse 0;
-                    if (!matchesSteer(state, prompt) or !state.md.splitLateSteer(tid)) {
-                        try state.md.appendUserMessage(l0, prompt);
-                        try state.pushHistory(l0, prompt);
-                    }
+                    try state.md.appendUserMessage(l0, prompt);
+                    try state.pushHistory(l0, prompt);
                     state.beginMetrics();
                     state.active_turn_epoch = state.session_epoch;
                     state.is_running = true;
@@ -3607,6 +3627,15 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     return;
                 }
 
+                // The event pump and RPC writer may deliver done and the
+                // injection result in either order. Settle both before
+                // assigning a receipt or submitting the next queued prompt.
+                if (state.req_turn_inject != null) {
+                    if (state.deferred_steer_done == null)
+                        state.deferred_steer_done = try l0.dupe(u8, raw_json);
+                    return;
+                }
+                try state.requeueSteers(l0);
                 const finished_id = jsonU64(p, "turn_id") orelse
                     (if (state.md.currentMetrics()) |m| m.server_turn orelse 0 else 0);
                 if (finished_id > 0) {
