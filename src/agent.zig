@@ -594,9 +594,10 @@ pub const EventPayload = union(enum) {
     text_delta: []const u8,
     reasoning_delta: []const u8,
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
-    tool_start: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "" },
+    tool_start: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "", tool_index: ?u32 = null },
     tool_end: struct {
         call_id: []const u8,
+        tool_index: ?u32 = null,
         name: []const u8,
         args_summary: []const u8 = "",
         content: []const u8,
@@ -9354,7 +9355,7 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
             const nm = try l0.dupe(u8, ts.name);
             errdefer l0.free(nm);
             const as: []const u8 = if (ts.args_summary.len > 0) try l0.dupe(u8, ts.args_summary) else "";
-            break :blk .{ .tool_start = .{ .call_id = cid, .name = nm, .args_summary = as } };
+            break :blk .{ .tool_start = .{ .call_id = cid, .name = nm, .args_summary = as, .tool_index = ts.tool_index } };
         },
         .tool_end => |te| blk: {
             const cid = try l0.dupe(u8, te.call_id);
@@ -9368,6 +9369,7 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
             const dj: []const u8 = if (te.display_json.len > 0) try l0.dupe(u8, te.display_json) else "";
             break :blk .{ .tool_end = .{
                 .call_id = cid,
+                .tool_index = te.tool_index,
                 .name = nm,
                 .args_summary = as,
                 .content = cnt,
@@ -12384,18 +12386,20 @@ fn recordToolRejection(
     l2: std.mem.Allocator,
     turn_id: u64,
     step_idx: u32,
-    call_id: []const u8,
-    name: []const u8,
+    call: *const CollectedCall,
     args_summary: []const u8,
     effective_args: []const u8,
     err_msg: []const u8,
     step_outcomes: *std.ArrayList(StepToolDigest),
     pre_committed: *std.ArrayList(DeferredToolWal),
 ) !void {
+    const call_id = call.id;
+    const name = call.name;
     const payload = try makeToolCommittedPayload(l2, true, name, args_summary, true, err_msg);
     try pre_committed.append(l2, .{ .call_id = call_id, .payload = payload });
     try emitEvent(self, .{ .tool_end = .{
         .call_id = call_id,
+        .tool_index = call.index,
         .name = name,
         .args_summary = args_summary,
         .content = err_msg,
@@ -12531,24 +12535,24 @@ fn executeToolBatchWithCancel(
 
     for (calls) |tc| {
         var target_summary = try extractToolDisplayTarget(self.io, l2, eff_cwd, tc.name, tc.args.items);
-        try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary } });
+        try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary, .tool_index = tc.index } });
 
         if ((cancel_token != null and cancel_token.?.isCancelled()) or self.interrupted.load(.acquire)) {
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, "[TOOL_CANCELLED] Cancelled by interrupt.", &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, tc.args.items, "[TOOL_CANCELLED] Cancelled by interrupt.", &step_outcomes, &pre_committed);
             continue;
         }
 
         // 0. Runtime frozen-Registry membership check BEFORE any validation/approval/dispatch.
         if (self.reg.isAllowedAtRuntime(tc.name) == null) {
             const denied = try l2.print("[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{tc.name});
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, denied, &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, tc.args.items, denied, &step_outcomes, &pre_committed);
             continue;
         }
 
         // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
         if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, tc.args.items)) |malformed_msg| {
             step_had_malformed = true;
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
             continue;
         }
 
@@ -12558,7 +12562,7 @@ fn executeToolBatchWithCancel(
         const decision = self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
         switch (decision) {
             .deny => |reason| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
                 continue;
             },
             .ask => |reason| {
@@ -12567,7 +12571,7 @@ fn executeToolBatchWithCancel(
             .modify => |new_args| {
                 if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                     step_had_malformed = true;
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                     continue;
                 }
                 effective_args = new_args;
@@ -12584,7 +12588,7 @@ fn executeToolBatchWithCancel(
             const mcp_dec = try evalMcpTargetRuleHooks(self, l2, effective_args);
             switch (mcp_dec) {
                 .deny => |reason| {
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
                     continue;
                 },
                 .ask => |reason| {
@@ -12593,14 +12597,14 @@ fn executeToolBatchWithCancel(
                 .modify => |new_args| {
                     if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                         step_had_malformed = true;
-                        try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
+                        try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                         continue;
                     }
                     // Re-verify modified target against global deny/ask rules
                     const recheck = try evalMcpTargetRuleHooks(self, l2, new_args);
                     switch (recheck) {
                         .deny => |r| {
-                            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, r, &step_outcomes, &pre_committed);
+                            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, new_args, r, &step_outcomes, &pre_committed);
                             continue;
                         },
                         .ask => |r| {
@@ -12621,7 +12625,7 @@ fn executeToolBatchWithCancel(
         // 3. Durable outcome_unknown 恢复期阻塞（含共享工作区子代理写围栏，冲突/写入/外部调用必须先对账）
         if ((self.unknown_calls.items.len > 0 or self.child_workspace_unknown_count.load(.acquire) > 0) and !isPureReadOnlyCall(l2, tc.name, effective_args)) {
             const blocked_msg = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Mutating/exclusive tool blocked while unresolved outcome_unknown call(s) remain from WAL replay. Inspect state and call reconcileUnknownCall first. Do NOT retry identical arguments.";
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
+            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
             continue;
         }
 
@@ -12637,13 +12641,13 @@ fn executeToolBatchWithCancel(
         var pinned_mcp_opt: ?PinnedMcpCall = null;
         if (std.mem.eql(u8, tc.name, "mcp_call")) {
             if (try validateMcpCallPreDispatch(self, l2, effective_args)) |pre_err| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
                 continue;
             }
             pinned_mcp_opt = try snapshotMcpCallIdentity(self, l2, effective_args);
         } else if (std.mem.eql(u8, tc.name, "mcp_search")) {
             if (try validateMcpSearchPreDispatch(self, l2, effective_args)) |pre_err| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
                 continue;
             }
         }
@@ -12662,7 +12666,7 @@ fn executeToolBatchWithCancel(
             const plan = try planBashExecution(self, l2, effective_args, hook_ask_reason);
             switch (plan) {
                 .reject => |rej_msg| {
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, rej_msg, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, rej_msg, &step_outcomes, &pre_committed);
                     continue;
                 },
                 .decision => |dec| {
@@ -12681,7 +12685,7 @@ fn executeToolBatchWithCancel(
                                 try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
                             else
                                 try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, dec.reason });
-                            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
+                            try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
                             continue;
                         }
                     }
@@ -12698,12 +12702,12 @@ fn executeToolBatchWithCancel(
                 }
                 const raw_p = extractJsonStrField(l2, effective_args, "path") orelse {
                     const bind_err = "[TOOL_DENIED code=TARGET_BIND_FAILED] Missing target path for approval binding.";
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
                     continue;
                 };
                 const ws_abs = resolveWorkspaceRootAbs(self.io, l2, eff_cwd) catch |err| {
                     const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to resolve workspace for '{s}' ({s}).", .{ raw_p, @errorName(err) });
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
                     continue;
                 };
                 approved_target = tools.captureApprovedTargetBinding(self.io, l2, ws_abs, raw_p) catch |err| blk: {
@@ -12711,7 +12715,7 @@ fn executeToolBatchWithCancel(
                         if (err == error.Unsupported) break :blk null;
                     }
                     const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to bind target identity for '{s}' ({s}).", .{ raw_p, @errorName(err) });
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
                     continue;
                 };
             }
@@ -12734,7 +12738,7 @@ fn executeToolBatchWithCancel(
                         try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
                     else
                         try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
+                    try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
                     continue;
                 }
             }
@@ -12742,13 +12746,13 @@ fn executeToolBatchWithCancel(
         if (std.mem.eql(u8, tc.name, "task")) {
             var parsed_opts = parseTaskToolOpts(self, l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid task arguments: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             parsed_opts.call_id = tc.id;
             var wt_opt = prepareWorktreeForSpawnOpts(self, self.allocs.l0, parsed_opts) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Failed to prepare worktree isolation: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             defer if (wt_opt) |*wt| wt.deinit(self.allocs.l0);
@@ -12776,7 +12780,7 @@ fn executeToolBatchWithCancel(
                     error.CompactTierBackgroundDenied => "[TOOL_DENIED code=COMPACT_TIER] background=true is not enabled in compact task-only tier.",
                     else => try l2.print("[SUBAGENT_ERROR] Cannot resolve subagent config: {s}", .{@errorName(err)}),
                 };
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             errdefer {
@@ -12805,7 +12809,7 @@ fn executeToolBatchWithCancel(
         } else if (std.mem.eql(u8, tc.name, "send_input")) {
             const parsed_send = parseSendInputToolArgs(l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid send_input arguments: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             has_side_effect = true;
@@ -12823,7 +12827,7 @@ fn executeToolBatchWithCancel(
         } else if (std.mem.eql(u8, tc.name, "wait_agent")) {
             const parsed_wait = parseWaitAgentToolArgs(l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid wait_agent arguments: {s}", .{@errorName(err)});
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                try recordToolRejection(self, l2, turn_id, step_idx, &tc, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
             try pending_waits.append(l2, .{
@@ -13334,6 +13338,7 @@ fn executeToolBatchWithCancel(
         for (unified.items) |u| {
             try emitEvent(self, .{ .tool_end = .{
                 .call_id = u.call_id,
+                .tool_index = u.tool_index,
                 .name = u.name,
                 .args_summary = u.args_summary,
                 .content = u.content,

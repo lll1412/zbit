@@ -42,6 +42,8 @@ Supply `root_session_id` and `root_generation` to guard writes, including retrie
 | `jobs/tail` | Poll by `job_id`. Returns `running`, `total_bytes`, `truncated` and the last 32 KiB of output as text. |
 | `session/close` | Use `if_idle: true` to reject closure while work remains. Disconnecting a browser only detaches that peer. Closing the RPC transport interrupts active work and discards queued commands. |
 
+An optional `tool_index` on `tool_start` and `tool_end` identifies a call within its model step. Match outstanding calls by this index even when a provider repeats a `call_id` and a later call finishes first. Indices can be reused in the next step.
+
 Tool transcript entries can carry `call_id`, `duration_ms` and `display` with structured diffs. Older logs, oversized displays and sensitive previews can omit display data. Use the text result as a fallback.
 
 For a shell command with an explicit working directory, the approval preview can include both the requested `cwd` and the execution plan’s `resolved_cwd`. Use these fields to show where the command will run. The argument summary can be truncated.

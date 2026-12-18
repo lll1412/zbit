@@ -4816,6 +4816,14 @@ test "late starts and local status cannot claim the current reply" {
         \\{"type":"turn_started","session_id":"active","branch_generation":2,"turn_id":3,"prompt":"current"}
     );
     try std.testing.expect(st.md.currentMetrics().?.server_turn == 3);
+    try uxEvent(&h,
+        \\{"type":"text_delta","session_id":"active","branch_generation":1,"text":"stale output"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","session_id":"active","branch_generation":1,"turn_id":3,"ok":true}
+    );
+    try std.testing.expect(st.is_running and st.branch_generation == 2);
+    try std.testing.expect(!st.pacer.hasPending() and st.md.line_buf.items.len == 0);
     const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
     defer status.deinit();
     try rpc.handleMcpStatusResponse(a, st, status.value.object);
@@ -4908,7 +4916,13 @@ test "hidden tool categories keep active actions and errors but hide successful 
         );
         try st.md.appendToolStartWithTarget(a, "id", "bash", "echo hidden");
         try h.render();
-        try std.testing.expect(try h.screenHas("echo hidden"));
+        var shown: usize = 0;
+        for (0..h.vx.screen.height) |i| {
+            const line = try uxRow(&h, @intCast(i));
+            defer a.free(line);
+            shown += std.mem.count(u8, line, "echo hidden");
+        }
+        try std.testing.expectEqual(1, shown);
         try st.md.appendToolEndWithTarget(a, "id", "bash", "echo hidden", false, "ok");
         try h.render();
         try std.testing.expect(!try h.screenHas("echo hidden"));
@@ -4968,6 +4982,32 @@ test "parallel calls sharing an ID bind results to the right target" {
     try md.appendToolEndWithTarget(a, "one", "read", "a", false, "found");
     try std.testing.expect(md.lines.items[first].kind == .tool_ok and md.lines.items[first + 2].kind == .tool_err);
     try std.testing.expectEqual(2, md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(0, md.active_tool_count);
+}
+
+test "an early rejection belongs to the indexed call even with identical IDs and targets" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    const md = &h.state.md;
+    const first = md.lines.items.len;
+    try uxEvent(&h,
+        \\{"type":"tool_start","tool_index":0,"name":"bash","call_id":"same","args_summary":"pwd"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","tool_index":1,"name":"bash","call_id":"same","args_summary":"pwd"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_end","tool_index":1,"name":"bash","call_id":"same","args_summary":"pwd","is_error":true,"content":"invalid directory"}
+    );
+    try std.testing.expect(md.lines.items[first].kind == .tool_running and md.lines.items[first + 1].kind == .tool_err);
+    try uxEvent(&h,
+        \\{"type":"tool_end","tool_index":0,"name":"bash","call_id":"same","args_summary":"pwd","content":"/work"}
+    );
+    try std.testing.expect(md.lines.items[first].kind == .tool_ok and md.lines.items[first + 2].kind == .tool_err);
     try std.testing.expectEqual(0, md.active_tool_count);
 }
 

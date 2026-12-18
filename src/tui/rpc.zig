@@ -3014,7 +3014,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 // session's turn id, or change the current branch generation.
                 if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
                 if (state.active_turn_epoch != null and state.active_turn_epoch.? != state.session_epoch) return;
-                if (is_start and ev_gen != null and ev_gen.? < state.branch_generation) return;
+                if (ev_gen != null and ev_gen.? < state.branch_generation) return;
                 if (jsonU64(p, "turn_id")) |tid| {
                     if (tid > 0 and tid <= state.md.last_done_turn) return;
                 }
@@ -3041,6 +3041,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                     jsonStr(p, "call_id") orelse "",
                                     jsonStr(p, "name") orelse "tool",
                                     jsonStr(p, "args_summary") orelse "",
+                                    jsonU32(p, "tool_index"),
                                 )) return;
                                 m.last_unsequenced_end = signature;
                             } else m.last_unsequenced_end = null;
@@ -3066,7 +3067,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
 
             if (!is_child_ev) {
                 if (jsonU32(p, "branch_generation")) |bg| {
-                    state.branch_generation = bg;
+                    state.branch_generation = @max(state.branch_generation, bg);
                 }
             }
 
@@ -3252,14 +3253,14 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         if (!state.child_view.replaying_pending) markChildStreamActive(state, sid);
                         if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
-                            try state.child_view.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                            try state.child_view.md.appendToolStartAt(l0, call_id, name, args_sum, jsonU32(p, "tool_index"));
                         }
                         state.immediate_render_needed = true;
                     }
                 } else {
                     try flushStreamPacer(l0, state);
                     state.immediate_render_needed = true;
-                    try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                    try state.md.appendToolStartAt(l0, call_id, name, args_sum, jsonU32(p, "tool_index"));
                     // A fast command can finish in the same event batch. Paint its
                     // actual action first, without sleeping or delaying the tool.
                     if (state.focus_layout and !state.turn_interrupt_requested) state.break_event_batch = true;
@@ -3684,7 +3685,7 @@ fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
 /// Reads the optional additive `tool_end` fields (`duration_ms`, `exit_code`, `output_total_lines`,
 /// `display.added/removed`). `p` is borrowed_in_cb; nothing is retained.
 fn parseToolEndInfo(p: std.json.ObjectMap) md_mod.ToolEndInfo {
-    var info: md_mod.ToolEndInfo = .{};
+    var info: md_mod.ToolEndInfo = .{ .tool_index = jsonU32(p, "tool_index") };
     if (p.get("duration_ms")) |v| if (v == .integer and v.integer >= 0) {
         info.duration_ms = @intCast(v.integer);
     };

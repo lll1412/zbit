@@ -1608,7 +1608,9 @@ fn appendTurnRows(
             // With a turn header, grouped operations are its children. They
             // never compete with the live row for its label or spinner.
             if (progress) |key| {
-                if (sp0.is_think and res0.setting.placement == .hidden) {
+                // With a progress row, a hidden running tool already has a
+                // visible action. Keep failures available for inspection.
+                if (res0.setting.placement == .hidden and (sp0.is_think or ln.kind == .tool_running)) {
                     if (pend_active0) consumed_pending_thinking.* = true;
                     li = sp0.end_li;
                     continue;

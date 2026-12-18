@@ -3792,6 +3792,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try w.writer.print(",\"attempt_id\":{d},\"reason\":\"{s}\"", .{ ad.attempt_id, @tagName(ad.reason) });
         },
         .tool_start => |ts| {
+            if (ts.tool_index) |idx| try w.writer.print(",\"tool_index\":{d}", .{idx});
             try w.writer.writeAll(",\"call_id\":");
             try std.json.Stringify.encodeJsonString(ts.call_id, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");
@@ -3802,6 +3803,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             }
         },
         .tool_end => |te| {
+            if (te.tool_index) |idx| try w.writer.print(",\"tool_index\":{d}", .{idx});
             try w.writer.writeAll(",\"call_id\":");
             try std.json.Stringify.encodeJsonString(te.call_id, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");

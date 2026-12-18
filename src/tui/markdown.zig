@@ -643,10 +643,12 @@ pub const TurnIndex = std.ArrayList(usize);
 pub const ActiveToolEntry = struct {
     line_idx: usize,
     stable_id: u64,
+    tool_index: ?u32 = null,
 };
 
 /// Optional metadata carried by a `tool_end` event (all fields additive in the wire protocol).
 pub const ToolEndInfo = struct {
+    tool_index: ?u32 = null,
     duration_ms: ?u64 = null,
     exit_code: ?i32 = null,
     output_total_lines: ?u32 = null,
@@ -804,10 +806,9 @@ pub const MarkdownStreamState = struct {
         return idx;
     }
 
-    // IDs identify calls within a provider step, but distinct tool indices
-    // can share one ID. Match only active headers, preferring the same target.
-    // The server emits identical calls in dispatch order.
-    fn activeToolIndex(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) ?usize {
+    // A call rejected during planning can finish ahead of an earlier, identical
+    // call. Use the model step's slot. Older peers only carry an ID and target.
+    fn activeToolIndex(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8, tool_index: ?u32) ?usize {
         const cid = call_id[0..@min(call_id.len, 64)];
         var selected: ?usize = null;
         for (self.active_tools.items, 0..) |entry, i| {
@@ -815,6 +816,10 @@ pub const MarkdownStreamState = struct {
             const line = &self.lines.items[entry.line_idx];
             if (line.stable_id != entry.stable_id or line.kind != .tool_running or !std.mem.eql(u8, line.text, name)) continue;
             if (cid.len != 0 and !std.mem.eql(u8, cid, line.callIdSlice())) continue;
+            if (tool_index != null and entry.tool_index != null) {
+                if (tool_index == entry.tool_index) return i;
+                continue;
+            }
             if (selected == null) selected = i;
             if (target.len > 0 and std.mem.eql(u8, target, line.tool_target)) {
                 selected = i;
@@ -824,14 +829,14 @@ pub const MarkdownStreamState = struct {
         return selected;
     }
 
-    pub fn awaitingToolResult(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) bool {
-        const index = self.activeToolIndex(call_id, name, target) orelse return false;
+    pub fn awaitingToolResult(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8, tool_index: ?u32) bool {
+        const index = self.activeToolIndex(call_id, name, target, tool_index) orelse return false;
         const line = &self.lines.items[self.active_tools.items[index].line_idx];
         return target.len == 0 or line.tool_target.len == 0 or std.mem.eql(u8, target, line.tool_target);
     }
 
-    fn takeActiveTool(self: *MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) ?usize {
-        const index = self.activeToolIndex(call_id, name, target) orelse return null;
+    fn takeActiveTool(self: *MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8, tool_index: ?u32) ?usize {
+        const index = self.activeToolIndex(call_id, name, target, tool_index) orelse return null;
         return self.active_tools.orderedRemove(index).line_idx;
     }
 
@@ -1163,6 +1168,17 @@ pub const MarkdownStreamState = struct {
         name: []const u8,
         target: []const u8,
     ) !void {
+        return self.appendToolStartAt(alloc, call_id, name, target, null);
+    }
+
+    pub fn appendToolStartAt(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        call_id: []const u8,
+        name: []const u8,
+        target: []const u8,
+        tool_index: ?u32,
+    ) !void {
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
@@ -1192,7 +1208,7 @@ pub const MarkdownStreamState = struct {
             alloc.free(popped.text);
             if (popped.tool_target.len > 0) alloc.free(popped.tool_target);
         }
-        try self.active_tools.append(alloc, .{ .line_idx = line_idx, .stable_id = self.lines.items[line_idx].stable_id });
+        try self.active_tools.append(alloc, .{ .line_idx = line_idx, .stable_id = self.lines.items[line_idx].stable_id, .tool_index = tool_index });
         if (self.currentMetrics()) |m| {
             m.action = .tool;
             m.last_tool = line_idx -| self.last_turn_start_li;
@@ -1253,7 +1269,7 @@ pub const MarkdownStreamState = struct {
         self.current_code_line_no = 0;
         const end_kind: LineKind = if (is_err) .tool_err else .tool_ok;
 
-        const matched_idx = self.takeActiveTool(call_id, name, target);
+        const matched_idx = self.takeActiveTool(call_id, name, target, info.tool_index);
         var insert_idx: usize = self.lines.items.len;
         var hdr_idx: usize = 0;
         if (matched_idx) |mi| {
