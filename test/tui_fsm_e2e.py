@@ -552,9 +552,22 @@ def sc_turn_spacing(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> Non
             resize(p, cols, height)
             see(p, "Direct response")
             distance = 3 if height >= 28 else 2
-            gap("Inspect file", "Reply complete", distance)
             gap("mock-qwen4 ·", "Another question", distance + 1)
             assert row("Direct response") == row("Another question") + distance + 2, txt(p)
+            # Two replies plus receipts can exceed a short viewport. Measure
+            # the real prompt, not the sticky copy pinned over its steps.
+            p.write(b"\x1b[<64;5;5M" * 3)
+            p.drain(.10)
+            gap("Inspect file", "Reply complete", distance)
+            p.write(b"\x1b[<65;5;5M" * 3)
+            p.drain(.10)
+        receipt = p.screen.row_text(row("Direct response") + 2).strip()
+        assert receipt.startswith("mock-qwen4 · "), txt(p)
+
+    with h.session(cols, rows, ["-c"]) as p:
+        see(p, "Direct response")
+        assert receipt in txt(p), txt(p)
+        assert "Reply complete" in txt(p) and "Replying" not in txt(p), txt(p)
 
 
 def sc_turn_controls(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
