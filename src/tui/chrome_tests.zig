@@ -3920,6 +3920,23 @@ test "short approval cards retain scope, command and denial with an explicit ful
     try std.testing.expect(try h.screenHas("f/Esc 返回"));
 }
 
+test "one or two preview rows still show the shell command" {
+    const a = std.testing.allocator;
+    for ([_]u16{ 12, 13 }) |height| {
+        var h = try Harness.init(a, std.testing.io, 80, height);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        try h.state.md.appendUserMessage(a, "test");
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":9,"tool_name":"bash",
+            \\ "preview":{"kind":"command","cwd":"/test","extra_write_roots":["/more"],
+            \\ "text":"printf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("printf"));
+    }
+}
+
 test "approval messages show risks, custom reasons and fallback details without internal labels" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 84, 26);
@@ -4713,8 +4730,23 @@ test "a local interruption still consumes its server acknowledgement and release
     try event(&h,
         \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_started","prompt":"停止测试","turn_id":7}}
     );
+    try uxEvent(&h,
+        \\{"type":"tool_start","turn_id":7,"name":"write","call_id":"w1","args_summary":"out"}
+    );
     h.state.turn_interrupt_requested = true;
     try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    const before = h.state.path_generation;
+    try uxEvent(&h,
+        \\{"type":"tool_end","turn_id":6,"name":"write","call_id":"w1","display":{"kind":"diff","path":"other"}}
+    );
+    try std.testing.expectEqual(before, h.state.path_generation);
+    try uxEvent(&h,
+        \\{"type":"tool_end","turn_id":7,"name":"write","call_id":"w1","display":{"kind":"diff","path":"out"}}
+    );
+    try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 1);
+    const tool = h.state.md.lines.items[h.state.md.lines.items.len - 1];
+    try std.testing.expect(tool.kind == .tool_ok and !tool.cancelled);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted);
     try event(&h,
         \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}}
     );
@@ -4722,6 +4754,30 @@ test "a local interruption still consumes its server acknowledgement and release
     try std.testing.expect(!h.state.is_running and !h.state.turn_interrupt_requested);
     try std.testing.expect(try h.screenHas("■ 已停止"));
     try std.testing.expect(!try h.screenHas("回复完成"));
+}
+
+test "the first fold frame keeps a long disclosure anchored" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 24);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    for (0..60) |_| try st.md.feedThinking(a, "line\n");
+    try st.md.feedText(a, "结果");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, header.col, header.row);
+    for ([_]i64{ 100, 165, 310 }) |ms| {
+        st.md.clock_override_ms = ms;
+        try h.render();
+        try std.testing.expect(!st.auto_scroll);
+        try std.testing.expectEqual(header.row, (try locate(&h, "✓ 回复完成")).row);
+    }
 }
 
 test "compact disclosure reverses in place without hiding a reply or replaying its status" {

@@ -1621,6 +1621,9 @@ fn feedTranscriptMessagesIntoMarkdown(
                 if (md.currentMetrics()) |m| {
                     const same_turn = msg_turn_id == null or msg_turn_id.? == md.turn_ids.items[md.turn_ids.items.len - 1];
                     if (same_turn and readReplySummary(m, mobj)) m.outcome = .completed;
+                } else if (msg_turn_id) |id| {
+                    var summary: md_mod.TurnMetrics = .{ .server_turn = id, .outcome = .completed };
+                    if (readReplySummary(&summary, mobj)) md.leading_summary = summary;
                 }
             }
         } else if (std.mem.eql(u8, role, "tool")) {
@@ -3005,7 +3008,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (m.hasProgress()) {
                         // Ctrl+C seals the display immediately. Its matching
                         // acknowledgement still owns queue and input cleanup.
-                        const interrupt_ack = is_finish and state.is_running and state.turn_interrupt_requested;
+                        const interrupt_ack = state.is_running and state.turn_interrupt_requested and (is_finish or
+                            (m.outcome == .interrupted and std.mem.eql(u8, ev_type, "tool_end") and
+                                state.md.interruptedTool(jsonStr(p, "call_id") orelse "", jsonStr(p, "name") orelse "tool") != null));
                         // A pending per-call boundary still accepts tools and
                         // the actual done event, even on the very same frame.
                         if ((m.outcome != null and !interrupt_ack) or state.pacer.finish == .completed) return;
@@ -3737,6 +3742,30 @@ test "Wave 2a rpc: P0-03/P0-04 session_busy, epoch queue isolation, done(ok=fals
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32011,\"message\":\"turn active\"}}");
     try std.testing.expect(std.mem.indexOf(u8, state.notice(), "busy") != null);
     try std.testing.expectEqual(@as(?u64, null), state.req_session_compact);
+}
+
+test "a split reply summary follows its prompt across older transcript pages" {
+    const a = std.testing.allocator;
+    var current: md_mod.MarkdownStreamState = .{};
+    defer current.deinit(a);
+    const page = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"role":"assistant","turn_id":7,"content":"reply","turn_summary":{"model":"saved","elapsed_ms":42,"tok_per_sec":31}},
+        \\ {"role":"user","turn_id":9,"content":"next"}]
+    , .{});
+    defer page.deinit();
+    try feedTranscriptMessagesIntoMarkdown(a, &current, null, page.value.array.items);
+    var middle: md_mod.MarkdownStreamState = .{};
+    defer middle.deinit(a);
+    try middle.feedText(a, "earlier text\n");
+    try current.prependFrom(a, &middle);
+    var older: md_mod.MarkdownStreamState = .{};
+    defer older.deinit(a);
+    try older.appendUserMessageWithTurnId(a, "prompt", 7);
+    try current.prependFrom(a, &older);
+    const m = current.turn_metrics.items[0];
+    try std.testing.expect(m.outcome == .completed and m.receipt_rate == 31 and m.elapsed_ms == 42);
+    try std.testing.expectEqualStrings("saved", m.model[0..m.model_len]);
+    try std.testing.expect(current.currentMetrics().?.outcome == null and current.leading_summary == null);
 }
 
 test "Wave 2a rpc: P1-01 tool_end path_gen, P1-12 has_more+reissue, P1-14 full model rollback, P1-15 modal retry" {

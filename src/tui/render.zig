@@ -1755,7 +1755,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             0;
         // A fold only pauses following when its details push content off-screen.
         // Restore it as soon as the end fits again, unless the user scrolled.
-        if (tl_cache.follow_after_fold and scroll_off + vis_body_h >= total) {
+        const revealing = is_root_tl and state.fold_motion != null and state.fold_motion.?.opening;
+        if (tl_cache.follow_after_fold and !revealing and scroll_off + vis_body_h >= total) {
             tl_cache.follow_after_fold = false;
             tl_auto.* = true;
             tl_anchor.* = null;
@@ -4834,7 +4835,12 @@ fn commandRows(
     if (max_rows == 0 or rows.items.len <= max_rows) return rows.items;
     // Keep the command in view even when the directory list fills the panel.
     // Fullscreen uses the same rows without the viewport cap.
-    const pin = start >= max_rows - 1 and max_rows >= 3;
+    if (max_rows == 1) {
+        rows.items[0] = rows.items[start];
+        try markPartialCommandRow(arena, &rows.items[0], width);
+        return rows.items[0..1];
+    }
+    const pin = start >= max_rows - 1;
     const cut = max_rows - 1 - @as(usize, @intFromBool(pin));
     if (cut > 0 and rows.items[cut].continued)
         try markPartialCommandRow(arena, &rows.items[cut - 1], width);

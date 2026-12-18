@@ -7504,7 +7504,7 @@ fn stageWalHydrationFromRecordsWithBlobs(
                 errdefer l0.free(content_d);
 
                 const tc_tokens = estimateTokens(tc_owned);
-                const summary = try restoreReplySummary(l0, obj.get("turn_summary"));
+                const summary = try restoreReplySummary(l0, obj.get("turn_summary"), recs[ridx..]);
                 errdefer if (summary.len != 0) l0.free(summary);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
@@ -11850,15 +11850,46 @@ fn appendUserSteerNote(self: *Session, alloc: std.mem.Allocator, note: []const u
 
 // Keep optional presentation data with the final assistant step. This is
 // the record followed by transcript paging, branch restores and -c.
-fn restoreReplySummary(alloc: std.mem.Allocator, value: ?std.json.Value) ![]u8 {
+fn restoreReplySummary(alloc: std.mem.Allocator, value: ?std.json.Value, tail: []const store.WalRecord) ![]u8 {
     const v = value orelse return &.{};
     if (v != .object) return &.{};
+    // A crash can leave only the first record of the final two-record batch.
+    // Use the original order here, since active history excludes turn_end.
+    if (tail.len < 2) return &.{};
+    const step = tail[0];
+    const end = tail[1];
+    if (end.kind != .turn_end or end.turn_id != step.turn_id or end.branch_generation != step.branch_generation or
+        end.step_idx != step.step_idx or end.attempt_id != step.attempt_id) return &.{};
+    const terminal = std.json.parseFromSlice(struct { status: []const u8 }, alloc, end.payload_json, .{ .ignore_unknown_fields = true }) catch return &.{};
+    defer terminal.deinit();
+    if (!std.mem.eql(u8, terminal.value.status, "completed")) return &.{};
     const model = v.object.get("model") orelse return &.{};
     const elapsed = v.object.get("elapsed_ms") orelse return &.{};
     const rate = v.object.get("tok_per_sec") orelse return &.{};
     if (model != .string or model.string.len > 128 or elapsed != .integer or elapsed.integer < 0 or
         rate != .integer or rate.integer < 0 or rate.integer > std.math.maxInt(u32)) return &.{};
     return std.json.Stringify.valueAlloc(alloc, .{ .model = model.string, .elapsed_ms = elapsed.integer, .tok_per_sec = rate.integer }, .{});
+}
+
+test "reply summary needs its matching completed WAL closing record" {
+    const a = std.testing.allocator;
+    const v = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"model":"test","elapsed_ms":1400,"tok_per_sec":27}
+    , .{});
+    defer v.deinit();
+    var batch = [_]store.WalRecord{
+        .{ .seq = 2, .kind = .step_assistant, .turn_id = 3 },
+        .{ .seq = 3, .kind = .turn_end, .turn_id = 3, .payload_json = "{\"status\":\"interrupted\"}" },
+    };
+    try std.testing.expectEqual(0, (try restoreReplySummary(a, v.value, batch[0..1])).len);
+    try std.testing.expectEqual(0, (try restoreReplySummary(a, v.value, &batch)).len);
+    batch[1].payload_json = "{\"status\":\"completed\"}";
+    batch[1].turn_id = 4;
+    try std.testing.expectEqual(0, (try restoreReplySummary(a, v.value, &batch)).len);
+    batch[1].turn_id = 3;
+    const summary = try restoreReplySummary(a, v.value, &batch);
+    defer a.free(summary);
+    try std.testing.expect(summary.len > 0);
 }
 
 const ReplyRate = struct {

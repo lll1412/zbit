@@ -772,6 +772,8 @@ pub const MarkdownStreamState = struct {
     lines: std.ArrayList(RenderedLine) = .empty,
     turn_starts: TurnIndex = .empty,
     turn_metrics: std.ArrayList(TurnMetrics) = .empty,
+    // A transcript page can start with the end of one earlier turn.
+    leading_summary: ?TurnMetrics = null,
     turn_ids: std.ArrayList(u64) = .empty,
     next_turn_id_hint: u64 = 1,
     active_tools: std.ArrayList(ActiveToolEntry) = .empty,
@@ -879,6 +881,7 @@ pub const MarkdownStreamState = struct {
         self.lines.clearRetainingCapacity();
         self.turn_starts.clearRetainingCapacity();
         self.turn_metrics.clearRetainingCapacity();
+        self.leading_summary = null;
         self.turn_ids.clearRetainingCapacity();
         self.next_turn_id_hint = 1;
         self.active_tools.clearRetainingCapacity();
@@ -1238,6 +1241,19 @@ pub const MarkdownStreamState = struct {
         return self.appendToolEndInfo(alloc, call_id, name, target, is_err, content, .{});
     }
 
+    // An interrupt freezes active tools immediately. Until done arrives the
+    // server can still confirm a change committed before cancellation.
+    pub fn interruptedTool(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8) ?usize {
+        var idx = self.lines.items.len;
+        while (idx > self.last_turn_start_li) {
+            idx -= 1;
+            const ln = &self.lines.items[idx];
+            if (ln.cancelled and ln.kind == .tool_err and std.mem.eql(u8, ln.text, name) and
+                std.mem.eql(u8, ln.callIdSlice(), call_id[0..@min(64, call_id.len)])) return idx;
+        }
+        return null;
+    }
+
     pub fn appendToolEndInfo(
         self: *MarkdownStreamState,
         alloc: std.mem.Allocator,
@@ -1307,6 +1323,11 @@ pub const MarkdownStreamState = struct {
             }
         }
 
+        if (matched_idx == null) {
+            if (self.currentMetrics()) |m| {
+                if (m.outcome == .interrupted) matched_idx = self.interruptedTool(call_id, name);
+            }
+        }
         var insert_idx: usize = self.lines.items.len;
         var hdr_idx: usize = 0;
         if (matched_idx) |mi| {
@@ -1519,6 +1540,23 @@ pub const MarkdownStreamState = struct {
             }
             @memcpy(self.turn_ids.items[0..old_tid_count], older.turn_ids.items);
         }
+
+        // A page containing only tool messages can separate the answer from
+        // its prompt. Keep one unmatched summary until we cross that boundary.
+        if (old_tid_count > 0) {
+            if (self.leading_summary) |summary| {
+                const idx = old_tid_count - 1;
+                if (summary.server_turn == self.turn_ids.items[idx]) {
+                    const m = &self.turn_metrics.items[idx];
+                    m.model = summary.model;
+                    m.model_len = summary.model_len;
+                    m.elapsed_ms = summary.elapsed_ms;
+                    m.receipt_rate = summary.receipt_rate;
+                    m.outcome = summary.outcome;
+                }
+            }
+            self.leading_summary = older.leading_summary;
+        } else if (self.leading_summary == null) self.leading_summary = older.leading_summary;
 
         // Prepend thinking_segments
         if (old_seg_count > 0) {
