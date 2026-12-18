@@ -215,6 +215,8 @@ pub fn runWithOptions(
     updateFrameTicker(&state, last_render_ns);
 
     var ui_trace: UiTelemetryTracker = .{};
+    var last_mem_pub_ns: i96 = 0;
+    publishTuiMemoryTelemetry(io, &state, &last_mem_pub_ns, last_render_ns);
     var deferred_mouse: ?vaxis.Mouse = null;
     while (!state.should_quit) {
         var ev: AppEvent = if (deferred_mouse) |mouse| .{ .mouse = mouse } else loop.nextEvent() catch break;
@@ -277,8 +279,12 @@ pub fn runWithOptions(
             const quit_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
             ui_trace.flushPendingOnly(io, quit_ns);
         }
+        if (last_mem_pub_ns == 0 or (now_ns - last_mem_pub_ns) >= 2 * std.time.ns_per_s) {
+            publishTuiMemoryTelemetry(io, &state, &last_mem_pub_ns, now_ns);
+        }
         updateFrameTicker(&state, last_render_ns);
     }
+    publishTuiMemoryTelemetry(io, &state, &last_mem_pub_ns, std.Io.Timestamp.now(io, .awake).nanoseconds);
 
     var summary: ExitSummary = .{
         .enabled = state.exit_summary_enabled,
@@ -838,6 +844,19 @@ const FrameProbe = struct {
 fn nsSince(a: std.Io.Timestamp, b: std.Io.Timestamp) u64 {
     const d = b.nanoseconds - a.nanoseconds;
     return if (d > 0) @intCast(d) else 0;
+}
+
+fn publishTuiMemoryTelemetry(io: std.Io, state: *const TuiAppState, last_pub_ns: *i96, now_ns: i96) void {
+    const tel = mem_mod.activeTelemetry() orelse return;
+    if (tel.tui_counter == null) return;
+    const stats = state.memoryStats();
+    tel.publishTuiSnapshot(io, .{
+        .row_cache_capacity_bytes = stats.row_cache_capacity_bytes,
+        .frame_arena_capacity_bytes = stats.frame_arena_capacity_bytes,
+        .markdown_owned_bytes = stats.markdown_owned_bytes,
+        .pending_stream_bytes = stats.pending_stream_bytes,
+    });
+    last_pub_ns.* = now_ns;
 }
 
 fn pctl(samples: []u64) Pctl {
@@ -1890,6 +1909,65 @@ test "UiTelemetryTracker emits sanitized semantic ui_action events and coalesces
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"panel_close\",\"panel\":\"context\",\"input_to_render_us\":28000") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"slow_frame\",\"render_us\":20000,\"input_to_render_us\":28000,\"coalesced\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"slow_frame\",\"render_us\":20000,\"input_to_render_us\":20000,\"coalesced\":1") != null);
+}
+
+test "TUI resize, paste, child transcript, telemetry publication, and shutdown preserve allocator ownership" {
+    const io = std.testing.io;
+    var root_tracker = mem_mod.TrackingAllocator.init(std.testing.allocator);
+    var tui_tracker = mem_mod.TrackingAllocator.init(root_tracker.allocator());
+    const tui_alloc = tui_tracker.allocator();
+
+    var tel = mem_mod.MemoryTelemetry.init(io, .other, &root_tracker, null, &tui_tracker);
+    mem_mod.setActiveTelemetry(&tel);
+    defer mem_mod.setActiveTelemetry(null);
+
+    {
+        var env_map: std.process.Environ.Map = .init(tui_alloc);
+        defer env_map.deinit();
+
+        var vx = try vaxis.init(io, tui_alloc, &env_map, .{});
+        var out: std.Io.Writer.Allocating = .init(tui_alloc);
+        defer out.deinit();
+        defer vx.deinit(tui_alloc, &out.writer);
+
+        try vx.resize(tui_alloc, &out.writer, .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+        try vx.resize(tui_alloc, &out.writer, .{ .rows = 36, .cols = 120, .x_pixel = 0, .y_pixel = 0 });
+
+        var state = TuiAppState.init(false);
+        defer state.deinit(tui_alloc);
+
+        try state_mod.insertPastedText(tui_alloc, &state, "line1\nline2\nline3\nline4\nline5");
+        try state.md.appendUserMessage(tui_alloc, "Render TUI telemetry test");
+        try state.md.feedText(tui_alloc, "## Answer\nDetails with **bold**.\n");
+        try state.md.flushPending(tui_alloc);
+
+        try state.child_view.md.feedText(tui_alloc, "### Child Transcript\n- item 1\n");
+        try state.child_view.md.flushPending(tui_alloc);
+        try state.child_view.recordPendingStreamEvent(tui_alloc, "{\"type\":\"text_delta\",\"delta\":\"chunk\"}");
+
+        try renderFrame(tui_alloc, &vx, &out.writer, &state);
+
+        var last_pub: i96 = 0;
+        publishTuiMemoryTelemetry(io, &state, &last_pub, 1234);
+        try std.testing.expectEqual(@as(i96, 1234), last_pub);
+
+        const view = tel.captureSnapshot(mem_mod.traceNowMs(io));
+        try std.testing.expectEqual(tui_tracker.liveBytes(), view.tui_bytes);
+        try std.testing.expect(view.tui_bytes > 0);
+        try std.testing.expect(view.tui_bytes <= view.zig_live_bytes.?);
+        try std.testing.expect(view.tui_detail_valid);
+        try std.testing.expect(view.tui_markdown_owned_bytes > 0);
+        try std.testing.expect(view.tui_pending_stream_bytes > 0);
+        try std.testing.expect(view.tui_frame_arena_capacity_bytes > 0);
+        const tui_sub = view.tui_row_cache_capacity_bytes +
+            view.tui_frame_arena_capacity_bytes +
+            view.tui_markdown_owned_bytes +
+            view.tui_pending_stream_bytes;
+        try std.testing.expect(tui_sub <= view.tui_bytes);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), tui_tracker.liveBytes());
+    try std.testing.expectEqual(@as(usize, 0), root_tracker.liveBytes());
 }
 
 test {
