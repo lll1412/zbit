@@ -3342,7 +3342,12 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     for (segs) |seg| {
         for (seg.items) |it| {
             const k = it.key;
-            const global_row = seg.base + it.row;
+            // Keyboard navigation must see the same rows as hit testing and
+            // painting, including the offset of rows below a moving group.
+            const raw_row = seg.base + it.row;
+            const after = raw_row >= cache.hidden_start;
+            if (after and raw_row - cache.hidden_start < cache.hidden_rows) continue;
+            const global_row = if (after) raw_row - cache.hidden_rows else raw_row;
             last = k;
             last_row = global_row;
             if (global_row >= cache.last_scroll_offset and global_row < cache.last_scroll_offset + cache.last_vis_body_h) {

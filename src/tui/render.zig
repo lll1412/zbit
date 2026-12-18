@@ -4503,7 +4503,14 @@ pub fn renderApprovalPanel(
     const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
-    const title = if (is_guardrail)
+    // At one or two rows the command can consume the entire inline preview.
+    // Move the omitted access warning into the title, ahead of the actions.
+    const scope_in_title = command_only and block != null and block.?.rows > 0 and block.?.body.cmd[0].kind == .command;
+    const title = if (scope_in_title and command.?.unrestricted)
+        lang.text(" ! Outside the OS sandbox", " ! 在系统沙箱外执行")
+    else if (scope_in_title and command.?.roots.len > 0)
+        lang.text(" ! Extra write access · f full", " ! 额外写入 · f 全屏查看")
+    else if (is_guardrail)
         (lang.text(" ! Loop / Limit Guardrail", " ! 循环或用量限制"))
     else if (ap.is_escalation)
         (lang.text(" ! Escalation Required", " ! 需要更高权限"))

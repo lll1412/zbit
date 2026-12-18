@@ -1244,8 +1244,20 @@ pub const MarkdownStreamState = struct {
     // An interrupt freezes active tools immediately. Until done arrives the
     // server can still confirm a change committed before cancellation.
     pub fn interruptedTool(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8) ?usize {
+        // Steer adds a prompt to the existing server turn while its tools run.
+        // Search just those prompts, never an earlier turn reusing a call ID.
+        var first = self.turn_metrics.items.len;
+        if (first == 0) return null;
+        first -= 1;
+        const current = &self.turn_metrics.items[first];
+        while (first > 0) {
+            const prior = &self.turn_metrics.items[first - 1];
+            if (prior.outcome != null or prior.started_ms == null or prior.started_ms != current.started_ms or
+                prior.server_turn != current.server_turn) break;
+            first -= 1;
+        }
         var idx = self.lines.items.len;
-        while (idx > self.last_turn_start_li) {
+        while (idx > self.turn_starts.items[first]) {
             idx -= 1;
             const ln = &self.lines.items[idx];
             if (ln.cancelled and ln.kind == .tool_err and std.mem.eql(u8, ln.text, name) and
@@ -1412,6 +1424,12 @@ pub const MarkdownStreamState = struct {
                 const inserted = out_lines.items.len;
                 out_lines.clearRetainingCapacity();
                 if (insert_idx < self.lines.items.len - inserted) {
+                    if (insert_idx <= self.last_turn_start_li) {
+                        for (self.turn_starts.items) |*start| {
+                            if (start.* >= insert_idx) start.* += inserted;
+                        }
+                        self.last_turn_start_li += inserted;
+                    }
                     for (self.active_tools.items) |*e| {
                         if (e.line_idx >= insert_idx) e.line_idx += inserted;
                     }
@@ -1553,6 +1571,7 @@ pub const MarkdownStreamState = struct {
                     m.elapsed_ms = summary.elapsed_ms;
                     m.receipt_rate = summary.receipt_rate;
                     m.outcome = summary.outcome;
+                    m.action = .replying;
                 }
             }
             self.leading_summary = older.leading_summary;

@@ -3926,6 +3926,7 @@ test "one or two preview rows still show the shell command" {
         var h = try Harness.init(a, std.testing.io, 80, height);
         defer h.deinit();
         h.state.focus_layout = true;
+        uxSetLang(&h, false);
         try h.state.md.appendUserMessage(a, "test");
         try uxEvent(&h,
             \\{"type":"approval_required","approval_id":9,"tool_name":"bash",
@@ -3934,6 +3935,17 @@ test "one or two preview rows still show the shell command" {
         );
         try h.render();
         try std.testing.expect(try h.screenHas("printf"));
+        try std.testing.expect(try h.screenHas("额外写入"));
+        h.state.clearAllInteractions(a);
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":10,"tool_name":"bash","is_escalation":true,
+            \\ "reason":"bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)",
+            \\ "preview":{"kind":"command","sandbox_unrestricted":true,
+            \\ "text":"printf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("printf"));
+        try std.testing.expect(try h.screenHas("在系统沙箱外执行"));
     }
 }
 
@@ -4754,6 +4766,85 @@ test "a local interruption still consumes its server acknowledgement and release
     try std.testing.expect(!h.state.is_running and !h.state.turn_interrupt_requested);
     try std.testing.expect(try h.screenHas("■ 已停止"));
     try std.testing.expect(!try h.screenHas("回复完成"));
+}
+
+test "a committed tool preceding a steer survives interrupt and keeps the new prompt anchored" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","turn_id":7,"name":"write","call_id":"w1","args_summary":"out"}
+    );
+    const tool_idx = h.state.md.lines.items.len - 1;
+    try h.state.md.appendUserMessage(a, "steer");
+    h.state.beginMetrics();
+    h.state.turn_interrupt_requested = true;
+    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    const before = h.state.path_generation;
+    try uxEvent(&h,
+        \\{"type":"tool_end","turn_id":7,"name":"write","call_id":"w1","content":"saved","display":{"kind":"diff","path":"out"}}
+    );
+    try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 1);
+    const md = &h.state.md;
+    try std.testing.expect(md.lines.items[tool_idx].kind == .tool_ok and !md.lines.items[tool_idx].cancelled);
+    try std.testing.expect(md.currentMetrics().?.outcome == .interrupted);
+    try std.testing.expect(md.lines.items[md.last_turn_start_li].kind == .user_message);
+    try std.testing.expectEqual(md.last_turn_start_li, md.turn_starts.items[1]);
+    try h.render();
+    try std.testing.expect(try h.screenHas("steer"));
+}
+
+test "paging in a prompt restores the reply footer on screen" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const end = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"assistant","turn_id":7,"content":"past reply","turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}},
+        \\ {"role":"user","turn_id":9,"content":"next"}]}
+    , .{});
+    defer end.deinit();
+    try rpc.hydrateTranscriptMessages(a, &h.state, end.value.object);
+    const start = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"user","turn_id":7,"content":"past prompt"}]}
+    , .{});
+    defer start.deinit();
+    h.state.transcript_messages_req_epoch = h.state.session_epoch;
+    h.state.transcript_messages_req_gen = h.state.branch_generation;
+    try rpc.applySessionMessagesPayload(a, &h.state, start.value.object);
+    try h.render();
+    try std.testing.expect(try h.screenHas("saved · 1.4s · 31 tok/s"));
+}
+
+test "keyboard inspection during the first disclosure frame selects a visible row" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 38);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    try st.md.feedThinking(a, "first\nsecond");
+    try st.md.feedText(a, "结果");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try st.composer.appendSlice(a, "draft");
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expect(st.row_cache.hidden_rows > 0);
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    try std.testing.expect(st.focus_key != null);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expectEqualStrings("draft", st.composer.items);
 }
 
 test "the first fold frame keeps a long disclosure anchored" {
