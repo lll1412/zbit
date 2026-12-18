@@ -5160,7 +5160,11 @@ test "a local interruption still consumes its server acknowledgement and release
 }
 
 fn steerAck(h: *Harness, accepted: bool) !void {
-    const raw = try h.alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"mode\":\"steer\",\"accepted\":{}}}}}", .{ h.state.req_turn_inject.?, accepted });
+    try steerAckId(h, h.state.req_turn_inject.?, accepted);
+}
+
+fn steerAckId(h: *Harness, id: u64, accepted: bool) !void {
+    const raw = try h.alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"mode\":\"steer\",\"accepted\":{}}}}}", .{ id, accepted });
     defer h.alloc.free(raw);
     try event(h, raw);
 }
@@ -5321,12 +5325,13 @@ test "a declined steer cannot run after an interrupt even if the old reply succe
             \\{"type":"turn_started","prompt":"first","turn_id":7}
         );
         try rpc.sendSteerRpc(a, &h.client, st, "never auto-submit");
+        const id = st.req_turn_inject.?;
         if (ack_first) try steerAck(&h, false);
         try press(&h, .{ .codepoint = vaxis.Key.escape });
         try uxEvent(&h,
             \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
         );
-        if (!ack_first) try steerAck(&h, false);
+        if (!ack_first) try steerAckId(&h, id, false);
         try std.testing.expectEqualStrings("never auto-submit", st.composer.items);
         try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
         try std.testing.expect(st.queue.items.items.len == 0 and st.pending_steers.items.items.len == 0);
@@ -5364,13 +5369,14 @@ test "steer recovery: busy session switch cannot carry a declined instruction in
                 \\{"type":"turn_started","prompt":"first","turn_id":7}
             );
             try rpc.sendSteerRpc(a, &h.client, st, "old instruction");
+            const id = st.req_turn_inject.?;
             if (interrupt) try press(&h, .{ .codepoint = vaxis.Key.escape });
             try st.composer.appendSlice(a, "/new");
             st.cursor = st.composer.items.len;
             try press(&h, .{ .codepoint = vaxis.Key.enter });
             try std.testing.expect(st.switching_session);
             for (order) |step| switch (step) {
-                'a' => try steerAck(&h, false),
+                'a' => try steerAckId(&h, id, false),
                 'd' => try uxEvent(&h,
                     \\{"type":"done","ok":true,"turn_id":7}
                 ),
@@ -5533,14 +5539,123 @@ test "steer recovery: a failed turn returns declined instructions before ordinar
         );
         try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
         try rpc.sendSteerRpc(a, &h.client, st, "A");
+        const id = st.req_turn_inject.?;
         if (ack_first) try steerAck(&h, false);
         try uxEvent(&h,
             \\{"type":"done","ok":false,"turn_id":7,"err_msg":"failed"}
         );
-        if (!ack_first) try steerAck(&h, false);
+        if (!ack_first) try steerAckId(&h, id, false);
         try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
         try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
         try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+    }
+}
+
+test "steer recovery: a slow start dispatches both instructions in the original turn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "slow.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    try rpc.sendPromptRpc(a, &h.client, "original", st);
+    const queued = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+    defer a.free(queued);
+    try event(&h, queued);
+    try rpc.sendSteerRpc(a, &h.client, st, "A");
+    try rpc.sendSteerRpc(a, &h.client, st, "B");
+    try std.testing.expect(st.req_turn_inject == null and st.awaiting_turn_start);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"original","turn_id":7}
+    );
+    const first = st.req_turn_inject.?;
+    try steerAck(&h, true);
+    try std.testing.expect(st.req_turn_inject.? != first);
+    try steerAck(&h, true);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    try std.testing.expect(!st.is_running and st.pending_steers.items.items.len == 0);
+    try std.testing.expectEqual(3, st.historyLen());
+    try std.testing.expectEqualStrings("A", st.historyAt(1));
+    try std.testing.expectEqualStrings("B", st.historyAt(2));
+    try std.testing.expectEqual(7, st.md.currentMetrics().?.server_turn.?);
+    try std.testing.expect(st.md.currentMetrics().?.continues_previous);
+}
+
+test "steer recovery: positive gateway reply after done cannot erase a user's instruction" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "late.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |ok| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "keep me");
+        const id = st.req_turn_inject.?;
+        if (ok) {
+            try uxEvent(&h,
+                \\{"type":"done","ok":true,"turn_id":7}
+            );
+        } else {
+            try uxEvent(&h,
+                \\{"type":"done","ok":false,"turn_id":7,"err_msg":"length"}
+            );
+        }
+        try steerAckId(&h, id, true);
+        try std.testing.expect(!st.is_running and st.md.turn_count == 1 and st.req_turn_send == null);
+        if (ok) {
+            try std.testing.expectEqualStrings("keep me", st.historyAt(1));
+        } else {
+            try std.testing.expectEqualStrings("keep me", st.composer.items);
+        }
+    }
+}
+
+test "steer recovery: late refusal cannot pause a new local or attached turn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "later.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |local| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        const id = st.req_turn_inject.?;
+        if (local) try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7}
+        );
+        if (!local) try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"external","turn_id":8}
+        );
+        try std.testing.expectEqualStrings("A", st.composer.items);
+        st.clearComposerDraft(a);
+        try st.composer.appendSlice(a, "B");
+        st.cursor = 1;
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try steerAckId(&h, id, false);
+        if (!local) try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":8}
+        );
+        try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
+        try std.testing.expect(!st.queue_auto_paused and st.queue.items.items.len == 0);
+        try std.testing.expect(st.composer.items.len == 0 and st.pending_steers.items.items.len == 0);
     }
 }
 

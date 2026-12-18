@@ -5513,6 +5513,7 @@ test "P1-05: accepted steer flushes pacer before the prompt and failed inject pr
 
     h.state.stream_pacing_enabled = true;
     try sendPromptRpc(gpa, &h.client, "initial task", &h.state);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"turn_started\",\"turn_id\":1,\"prompt\":\"initial task\"}}");
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"text\":\"assistant buffered part\"}}");
     try std.testing.expect(h.state.pacer.hasPending());
 
@@ -7292,6 +7293,11 @@ const Conf = struct {
             try c.applyEvent(e);
         } else try c.applyEvent(e);
         c.drain();
+        // The abstract running phase begins with the server's start event.
+        if (s.awaiting_turn_start) {
+            try c.eventEnvelope("{{\"type\":\"turn_started\",\"turn_id\":{d}}}", .{s.md.last_done_turn + 1});
+            c.drain();
+        }
         // The abstract turn_inject transition models an accepted steer. The
         // delayed, declined and failed replies have separate RPC/PTY tests.
         if (s.req_turn_inject) |id| {

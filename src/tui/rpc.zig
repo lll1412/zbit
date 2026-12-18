@@ -392,6 +392,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     try state.setPendingTurnPrompt(l0, prompt);
     try state.pushHistory(l0, prompt);
     state.is_running = true;
+    state.awaiting_turn_start = true;
     state.active_turn_epoch = state.session_epoch;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
@@ -407,7 +408,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
 pub fn sendSteerRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !void {
     const pending = &state.pending_steers;
     try pending.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
-    if (pending.items.items.len == 1) {
+    if (pending.items.items.len == 1 and !state.awaiting_turn_start) {
         errdefer pending.clear(l0);
         try requestSteer(l0, client, state);
     }
@@ -425,6 +426,17 @@ fn requestSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
     try std.json.Stringify.encodeJsonString(state.pending_steers.items.items[0].text, .{}, &w.writer);
     try w.writer.writeByte('}');
     state.req_turn_inject = try client.request("turn/inject", w.written());
+}
+
+// The composer has already handed these instructions over. They can be
+// dispatched only after turn_started or the previous positive reply.
+fn dispatchNextSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
+    if (state.turn_interrupt_requested or state.steer_draft_pending or state.switching_session or
+        state.req_turn_inject != null or state.pending_steers.items.items.len == 0) return;
+    requestSteer(l0, client, state) catch {
+        try state.restoreSteerDraft(l0);
+        state.setNotice(state.language().text("Failed to send instruction", "追加指令发送失败"));
+    };
 }
 
 // Finalize the answer as soon as done arrives. Only submitting the next
@@ -448,7 +460,11 @@ fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
         // A rejected RPC affects only this batch, not ordinary follow-ups.
         state.steer_draft_pending = true;
     } else if (accepted == true and !state.is_running) {
-        l0.free(state.pending_steers.popSelected().?.text);
+        // A gateway may deliver a successful finish before its injection
+        // reply. Keep the accepted text in history without reopening a turn.
+        const item = state.pending_steers.popSelected().?;
+        defer l0.free(item.text);
+        try state.pushHistory(l0, item.text);
         state.steer_draft_pending = true;
     } else if (accepted == true) {
         const item = state.pending_steers.popSelected().?;
@@ -462,14 +478,7 @@ fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
             state.auto_scroll = true;
             state.scroll_anchor = null;
         }
-        if (!state.turn_interrupt_requested and !state.steer_draft_pending and state.pending_steers.items.items.len > 0) {
-            requestSteer(l0, client, state) catch {
-                // The next instruction has already left the composer. Let
-                // the event loop process EOF and keep the unsent batch.
-                state.steer_draft_pending = true;
-                state.setNotice(state.language().text("Failed to send instruction", "追加指令发送失败"));
-            };
-        }
+        try dispatchNextSteer(l0, client, state);
     }
     try continueAfterDone(l0, client, state);
     state.immediate_render_needed = true;
@@ -1302,6 +1311,11 @@ fn restorePausedQueue(l0: std.mem.Allocator, state: *TuiAppState) !void {
 }
 
 fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: bool) !void {
+    if (!state.is_running) {
+        state.awaiting_turn_start = false;
+        state.req_turn_inject = null;
+        state.steer_draft_pending = state.pending_steers.items.items.len > 0;
+    }
     state.queue_auto_paused = true;
     state.queue_waiting = false;
     if (same_session) {
@@ -3240,10 +3254,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     const prompt = jsonStr(p, "prompt") orelse return;
                     // Another client may start a turn before our previous
                     // injection result arrives. Do not attach it to this turn.
-                    if (state.pending_steers.items.items.len > 0) {
-                        state.req_turn_inject = null;
+                    if (state.pending_steers.items.items.len > 0 or state.queue_auto_paused)
                         try pauseAfterFailure(l0, state, true);
-                    }
+                    state.queue_auto_paused = false;
+                    state.queue_recovery_pending = false;
                     try flushStreamPacer(l0, state);
                     try state.md.appendUserMessage(l0, prompt);
                     try state.pushHistory(l0, prompt);
@@ -3263,6 +3277,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 state.md.setLastTurnId(tid);
                             }
                         }
+                    }
+                    if (state.awaiting_turn_start) {
+                        state.awaiting_turn_start = false;
+                        try dispatchNextSteer(l0, client, state);
                     }
                 }
             } else if (std.mem.eql(u8, ev_type, "question_resolved")) {
@@ -3688,6 +3706,14 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.ticker_active.store(false, .release);
                 state.clearSessionInteractions(l0, if (state.root_session_id_len > 0) state.rootSessionId() else null);
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
+                // Unconfirmed instructions from an interrupted or failed
+                // turn are drafts immediately. A late RPC reply must never
+                // decide the fate of input submitted after this boundary.
+                if (ok and (state.awaiting_turn_start or state.queue_auto_paused)) {
+                    state.awaiting_turn_start = false;
+                    state.req_turn_inject = null;
+                    state.steer_draft_pending = state.pending_steers.items.items.len > 0;
+                }
                 if (!ok) try pauseAfterFailure(l0, state, epoch_matches);
                 if (outcome == .failed and epoch_matches) try rememberRetry(l0, state);
                 if (!ok and err_msg.len > 0) {
