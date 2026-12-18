@@ -3571,6 +3571,9 @@ pub fn executeSlashCommand(
                 state.switching_session = false;
                 return err;
             };
+            // /new interrupts the current turn. A busy reply must not
+            // promote an unresolved instruction to a fresh turn.
+            if (state.pending_steers.items.items.len != 0) state.queue_auto_paused = true;
             state.setNotice("starting new session...");
         },
         .resume_cmd => {

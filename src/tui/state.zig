@@ -1759,6 +1759,7 @@ pub const TuiAppState = struct {
     active_turn_epoch: ?u64 = null,
     turn_interrupt_requested: bool = false,
     queue_auto_paused: bool = false,
+    queue_recovery_pending: bool = false,
     auto_scroll: bool = true,
     scroll_anchor: ?ScrollAnchor = null,
     is_running: bool = false,
@@ -2912,7 +2913,7 @@ pub const TuiAppState = struct {
         }
     }
 
-    /// Keep declined or unconfirmed prompts available in original order.
+    /// Only a clean finish and explicit refusal permit automatic delivery.
     pub fn requeueSteers(state: *TuiAppState, l0: std.mem.Allocator) !void {
         const pending = &state.pending_steers;
         const count = pending.items.items.len;
@@ -2928,7 +2929,33 @@ pub const TuiAppState = struct {
 
     pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.req_turn_inject = null;
+        self.queue_recovery_pending = false;
         self.pending_steers.clear(alloc);
+    }
+
+    /// Failed injections go directly to the user's draft. During queue
+    /// editing the composer belongs to the selected item, so use its parked
+    /// counterpart. Never put an uncertain instruction in the send queue.
+    pub fn restoreSteerDraft(self: *TuiAppState, alloc: std.mem.Allocator) !void {
+        const text = (try comp.drainFollowUps(&self.pending_steers, alloc)) orelse return;
+        defer alloc.free(text);
+        if (self.editing_queue) {
+            try comp.appendDraftBlock(&self.queue_draft.text, alloc, text);
+            self.queue_draft.cursor = self.queue_draft.text.items.len;
+            self.queue_draft.completed_action = null;
+        } else try self.appendReturnedDraft(alloc, text);
+    }
+
+    pub fn appendReturnedDraft(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+        self.command_origin.deinit(alloc);
+        self.completed_action = null;
+        try comp.appendDraftBlock(&self.composer, alloc, text);
+        self.cursor = self.composer.items.len;
+        self.history_idx = null;
+        self.unknown_slash_confirm_hash = 0;
+        self.slash_popup_dismissed = false;
+        self.slash_arg_dismissed = false;
+        self.at_popup_dismissed = false;
     }
 
     pub fn reapOpenChildren(self: *TuiAppState) void {
@@ -4744,7 +4771,7 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     // the input for manual inspection, without automatically resending it.
     if (state.pending_steers.items.items.len > 0) {
         state.queue_auto_paused = true;
-        try state.requeueSteers(l0);
+        try state.restoreSteerDraft(l0);
     }
     state.clearPendingSteers(l0);
     state.clearAllInteractions(l0);

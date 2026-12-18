@@ -389,6 +389,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.active_turn_epoch = state.session_epoch;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
+    state.queue_recovery_pending = false;
     state.immediate_render_needed = true;
     state.ticker_active.store(true, .release);
     state.wakeTicker();
@@ -423,22 +424,8 @@ fn requestSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
 // Finalize the answer as soon as done arrives. Only submitting the next
 // prompt depends on the last injection result.
 fn continueAfterDone(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
-    if (state.switching_session or state.req_turn_inject != null) return;
-    if (state.queue_auto_paused) {
-        // Esc already restored the regular queue. Only recover the steers
-        // which were still awaiting confirmation at that point. Leave any
-        // follow-ups the user added after Esc in their original positions.
-        const text = (try comp.drainFollowUps(&state.pending_steers, l0)) orelse return;
-        defer l0.free(text);
-        if (state.editing_queue) {
-            try comp.appendDraftBlock(&state.queue_draft.text, l0, text);
-            state.queue_draft.cursor = state.queue_draft.text.items.len;
-            state.queue_draft.completed_action = null;
-        } else {
-            try appendReturnedDraft(l0, state, text);
-        }
-        return;
-    }
+    if (state.is_running or state.switching_session or state.req_turn_inject != null) return;
+    if (state.queue_auto_paused) return restorePausedQueue(l0, state);
     try state.requeueSteers(l0);
     if (state.focus_layout and state.queue.focused) {
         state.queue_waiting = true;
@@ -449,7 +436,10 @@ fn continueAfterDone(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAp
 fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, accepted: ?bool) !void {
     state.req_turn_inject = null;
     if (state.pending_steers.items.items.len == 0) return;
-    if (!state.is_running) {
+    if (accepted == null) {
+        // RPC errors are not a refusal by a sealed turn. Do not retry them.
+        try pauseAfterFailure(l0, state, true);
+    } else if (!state.is_running) {
         // Only an explicit refusal can be resubmitted. An indeterminate
         // outcome stays available for manual inspection.
         if (accepted == true) l0.free(state.pending_steers.popSelected().?.text);
@@ -469,10 +459,6 @@ fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
         }
         if (!state.turn_interrupt_requested and state.pending_steers.items.items.len > 0)
             try requestSteer(l0, client, state);
-    } else if (accepted == null) {
-        // RPC errors are not a refusal by a sealed turn. Do not retry them.
-        try state.requeueSteers(l0);
-        try pauseAfterFailure(l0, state, true);
     }
     state.immediate_render_needed = true;
 }
@@ -1291,12 +1277,25 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
     state.panel.jobs_vp.ensureVisible(state.panel.bodyRows());
 }
 
-// A completed reply may still have text queued for smooth rendering. Drain
-// the earlier stream and commit its receipt before inserting a local notice.
+// A failure can precede the injection reply or a session switch result.
+// Recover the draft only when its session and the complete order are known.
+fn restorePausedQueue(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    if (state.switching_session or state.req_turn_inject != null) return;
+    try state.restoreSteerDraft(l0);
+    // Esc already returned the old queue. Leave any later additions alone
+    // unless a failure explicitly requested recovery of the regular queue.
+    if (!state.queue_recovery_pending) return;
+    state.queue_recovery_pending = false;
+    if (!state.editing_queue) try returnQueuedFollowUps(l0, state);
+}
+
 fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: bool) !void {
     state.queue_auto_paused = true;
     state.queue_waiting = false;
-    if (same_session and !state.editing_queue and !state.switching_session) try returnQueuedFollowUps(l0, state);
+    if (same_session) {
+        state.queue_recovery_pending = true;
+        try restorePausedQueue(l0, state);
+    }
 }
 
 fn rememberRetry(l0: std.mem.Allocator, state: *TuiAppState) !void {
@@ -2548,18 +2547,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
                         state.switching_session = false;
-                        if (!state.is_running) {
-                            if (state.queue_auto_paused) {
-                                if (!state.editing_queue) returnQueuedFollowUps(l0, state) catch {};
-                            } else if (state.queue.items.items.len > 0) {
-                                if (state.focus_layout and state.queue.focused) {
-                                    state.queue_waiting = true;
-                                    if (state.queue_action == .steer) state.queue_action = .follow_up;
-                                } else {
-                                    resumeQueue(l0, client, state) catch {};
-                                }
-                            }
-                        }
+                        try continueAfterDone(l0, client, state);
                         state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
@@ -2585,10 +2573,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_session_rewind = null;
                         state.switching_session = false;
                         state.rewind_panel_open = false;
+                        if (state.pending_steers.items.items.len > 0) try continueAfterDone(l0, client, state);
                         state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
                         state.switching_session = false;
+                        if (state.pending_steers.items.items.len > 0) try continueAfterDone(l0, client, state);
                         if (state.deferred_initial_prompt) |dp| {
                             l0.free(dp);
                             state.deferred_initial_prompt = null;
@@ -2613,7 +2603,6 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.is_running = false;
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
-                        try state.requeueSteers(l0);
                         try pauseAfterFailure(l0, state, true);
                         state.setNotice(msg);
                         try state.md.finalizeIncompleteTurn(l0, .failed);
@@ -3061,6 +3050,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_rewind != null and resp_id == state.req_session_rewind.?) {
                         state.req_session_rewind = null;
                         try applySessionRewindPayload(l0, state, robj);
+                        if (state.pending_steers.items.items.len > 0) try continueAfterDone(l0, client, state);
                         sendContextStatsRpc(client, state);
                     }
                 }
@@ -3236,6 +3226,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 // Local sends already rendered their prompt optimistically.
                 if (!is_child_ev and !state.is_running) {
                     const prompt = jsonStr(p, "prompt") orelse return;
+                    // Another client may start a turn before our previous
+                    // injection result arrives. Do not attach it to this turn.
+                    if (state.pending_steers.items.items.len > 0) {
+                        state.req_turn_inject = null;
+                        try pauseAfterFailure(l0, state, true);
+                    }
                     try flushStreamPacer(l0, state);
                     try state.md.appendUserMessage(l0, prompt);
                     try state.pushHistory(l0, prompt);
@@ -3680,10 +3676,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.ticker_active.store(false, .release);
                 state.clearSessionInteractions(l0, if (state.root_session_id_len > 0) state.rootSessionId() else null);
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
-                if (!ok) {
-                    try state.requeueSteers(l0);
-                    try pauseAfterFailure(l0, state, epoch_matches);
-                }
+                if (!ok) try pauseAfterFailure(l0, state, epoch_matches);
                 if (outcome == .failed and epoch_matches) try rememberRetry(l0, state);
                 if (!ok and err_msg.len > 0) {
                     try showTurnFailure(l0, state, err_msg);
@@ -3752,20 +3745,8 @@ fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.queue.viewport.ensureVisible(4);
     if (state.queue.items.items.len == 0) state.queue.focused = false;
     if (taken == 0) return;
-    try appendReturnedDraft(l0, state, out.items);
+    try state.appendReturnedDraft(l0, out.items);
     state.setNotice("turn failed · queued follow-ups returned to composer");
-}
-
-fn appendReturnedDraft(l0: std.mem.Allocator, state: *TuiAppState, text: []const u8) !void {
-    state.command_origin.deinit(l0);
-    state.completed_action = null;
-    try comp.appendDraftBlock(&state.composer, l0, text);
-    state.cursor = state.composer.items.len;
-    state.history_idx = null;
-    state.unknown_slash_confirm_hash = 0;
-    state.slash_popup_dismissed = false;
-    state.slash_arg_dismissed = false;
-    state.at_popup_dismissed = false;
 }
 
 /// Reads the optional additive `tool_end` fields (`duration_ms`, `exit_code`, `output_total_lines`,

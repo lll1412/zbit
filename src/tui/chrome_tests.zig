@@ -5340,6 +5340,118 @@ test "a declined steer cannot run after an interrupt even if the old reply succe
     }
 }
 
+fn busyResponse(h: *Harness, id: u64) !void {
+    const raw = try h.alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32011,\"message\":\"busy\"}}}}", .{id});
+    defer h.alloc.free(raw);
+    try event(h, raw);
+}
+
+test "steer recovery: busy session switch cannot carry a declined instruction into another turn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "busy.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |interrupt| {
+        // Exercise every ordering of the three independent responses.
+        for ([_][]const u8{ "adb", "abd", "dab", "dba", "bad", "bda" }) |order| {
+            var h = try Harness.init(a, std.testing.io, 84, 36);
+            defer h.deinit();
+            h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+            const st = &h.state;
+            st.focus_layout = true;
+            try uxEvent(&h,
+                \\{"type":"turn_started","prompt":"first","turn_id":7}
+            );
+            try rpc.sendSteerRpc(a, &h.client, st, "old instruction");
+            if (interrupt) try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try st.composer.appendSlice(a, "/new");
+            st.cursor = st.composer.items.len;
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expect(st.switching_session);
+            for (order) |step| switch (step) {
+                'a' => try steerAck(&h, false),
+                'd' => try uxEvent(&h,
+                    \\{"type":"done","ok":true,"turn_id":7}
+                ),
+                'b' => try busyResponse(&h, st.req_session_new.?),
+                else => unreachable,
+            };
+            try std.testing.expectEqualStrings("old instruction", st.composer.items);
+            try std.testing.expect(!st.is_running and st.req_turn_send == null);
+            try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+            st.clearComposerDraft(a);
+            try rpc.sendPromptRpc(a, &h.client, "unrelated", st);
+            try uxEvent(&h,
+                \\{"type":"done","ok":true,"turn_id":8}
+            );
+            try std.testing.expect(!st.is_running and st.md.turn_count == 2);
+        }
+    }
+}
+
+test "steer recovery: RPC failure while editing another item restores the parked draft" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "edit.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.composer.appendSlice(a, "draft");
+    st.cursor = st.composer.items.len;
+    try st.queue.enqueueWithEpoch(a, "A", .follow_up, st.session_epoch);
+    try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try press(&h, .{ .codepoint = 's' });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(st.editing_queue and st.req_turn_inject != null);
+    try busyResponse(&h, st.req_turn_inject.?);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7}
+    );
+    try std.testing.expectEqualStrings("B", st.composer.items);
+    try std.testing.expectEqual(1, st.queue.items.items.len);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("draft\n\nA", st.composer.items);
+    try std.testing.expect(st.pending_steers.items.items.len == 0 and st.req_turn_send == null);
+    try std.testing.expectEqualStrings("B", st.queue.items.items[0].text);
+}
+
+test "steer recovery: a failed turn returns declined instructions before ordinary follow-ups" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "order.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |ack_first| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        if (ack_first) try steerAck(&h, false);
+        try uxEvent(&h,
+            \\{"type":"done","ok":false,"turn_id":7,"err_msg":"failed"}
+        );
+        if (!ack_first) try steerAck(&h, false);
+        try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
+        try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+        try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+    }
+}
+
 test "a disconnect while waiting for steer acknowledgement keeps a sealed reply" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5366,7 +5478,8 @@ test "a disconnect while waiting for steer acknowledgement keeps a sealed reply"
     try std.testing.expect(try h.screenHas("sealed · 1.4s · 31 tok/s"));
     try std.testing.expect(st.md.currentMetrics().?.outcome == .completed);
     try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
-    try std.testing.expectEqualStrings("unsure", st.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("unsure", st.composer.items);
+    try std.testing.expectEqual(0, st.queue.items.items.len);
 }
 
 test "a subagent card stays below its reply receipt across the next prompt" {
