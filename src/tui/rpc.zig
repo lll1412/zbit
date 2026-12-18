@@ -1616,7 +1616,7 @@ fn feedTranscriptMessagesIntoMarkdown(
             }
         } else if (std.mem.eql(u8, role, "assistant")) {
             if (content.len > 0) {
-                try md.feedText(l0, content);
+                try md.feedReply(l0, content);
                 try md.flushPending(l0);
             }
             if (md.currentMetrics()) |m| {
@@ -3002,19 +3002,25 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
 
             // A replayed finish or a late event from a previous session must
             // never change a sealed reply or finish the following prompt.
+            const is_start = std.mem.eql(u8, ev_type, "turn_started");
             const is_finish = std.mem.eql(u8, ev_type, "done");
             const is_tool_end = std.mem.eql(u8, ev_type, "tool_end");
             const is_accounting = is_tool_end or std.mem.eql(u8, ev_type, "tool_start") or std.mem.eql(u8, ev_type, "turn_stats");
             const is_stream_ev = is_accounting or std.mem.eql(u8, ev_type, "text_delta") or
                 std.mem.eql(u8, ev_type, "reasoning_delta") or std.mem.eql(u8, ev_type, "attempt_discarded");
+            if (!is_child_ev and (is_start or is_finish or is_stream_ev)) {
+                // A late start must not bind an optimistic prompt to another
+                // session's turn id, or change the current branch generation.
+                if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
+                if (state.active_turn_epoch != null and state.active_turn_epoch.? != state.session_epoch) return;
+                if (is_start and ev_gen != null and ev_gen.? < state.branch_generation) return;
+            }
             if (!is_child_ev and (is_finish or is_stream_ev)) {
                 if (state.md.currentMetrics()) |m| {
                     if (m.hasProgress()) {
                         // An interrupt is a request. Until the authoritative
                         // done, queued text, tools and usage still belong here.
                         if (m.outcome != null or state.pacer.finish == .completed) return;
-                        if (state.active_turn_epoch != null and state.active_turn_epoch.? != state.session_epoch) return;
-                        if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
                         if (jsonU64(p, "turn_id")) |tid| {
                             if (m.server_turn != null and m.server_turn.? != tid) return;
                         }
@@ -3125,7 +3131,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     }
                     state.immediate_render_needed = true;
                 }
-            } else if (std.mem.eql(u8, ev_type, "turn_started")) {
+            } else if (is_start) {
                 // Local sends already rendered their prompt optimistically.
                 if (!is_child_ev and !state.is_running) {
                     const prompt = jsonStr(p, "prompt") orelse return;
@@ -3182,7 +3188,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (ev_sid) |sid| {
                             if (!state.child_view.replaying_pending) markChildStreamActive(state, sid);
                             if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
-                                try state.child_view.md.feedText(l0, tv.string);
+                                try state.child_view.md.feedReply(l0, tv.string);
                                 state.immediate_render_needed = true;
                             }
                         }
@@ -3191,7 +3197,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             if (state.pacer.finish != .none) try flushStreamPacer(l0, state);
                             try state.pacer.enqueueText(l0, tv.string);
                         } else {
-                            try state.md.feedText(l0, tv.string);
+                            try state.md.feedReply(l0, tv.string);
                             state.immediate_render_needed = true;
                         }
                         updateLiveStreamTps(state, tv.string.len);

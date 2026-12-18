@@ -1067,7 +1067,7 @@ pub const StreamPacer = struct {
         const head = if (thinking) &self.think_head else &self.text_head;
         const remaining = buf.items[head.*..];
         const slice = remaining[0..self.sliceLen(remaining, slow, thinking or md.in_code_fence)];
-        if (thinking) try md.feedThinking(alloc, slice) else try md.feedText(alloc, slice);
+        if (thinking) try md.feedThinking(alloc, slice) else try md.feedReply(alloc, slice);
         if (!thinking) self.glow.fresh = true;
         head.* += slice.len;
         compactIfNeeded(buf, head);
@@ -1099,7 +1099,7 @@ pub const StreamPacer = struct {
         self.glow = .{};
         try self.flushThinking(alloc, md);
         if (self.text_head < self.text_buf.items.len) {
-            try md.feedText(alloc, self.text_buf.items[self.text_head..]);
+            try md.feedReply(alloc, self.text_buf.items[self.text_head..]);
         }
         self.text_buf.clearRetainingCapacity();
         self.text_head = 0;

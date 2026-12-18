@@ -4838,7 +4838,7 @@ fn commandRows(
     }
     for (cmd.roots, 0..) |root, i| {
         try appendCommandField(arena, &rows, .{
-            .label = if (i == 0) lang.text("Write to", "额外写入") else "",
+            .label = if (i == 0) lang.text("Write to", "额外写入") else try lang.print(arena, "Path {d}", "路径 {d}", .{i + 1}),
             .text = root,
             .kind = .permission,
         }, width);

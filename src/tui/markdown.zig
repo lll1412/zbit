@@ -1058,12 +1058,17 @@ pub const MarkdownStreamState = struct {
             self.in_thinking = false;
         }
         try self.feedRaw(alloc, chunk);
+        self.content_generation +%= 1;
+    }
+
+    // Local notices also use Markdown. Only assistant output advances the turn.
+    pub fn feedReply(self: *MarkdownStreamState, alloc: std.mem.Allocator, chunk: []const u8) !void {
+        try self.feedText(alloc, chunk);
         if (std.mem.trim(u8, chunk, " \t\r\n").len != 0) {
             if (self.currentMetrics()) |m| {
                 if (m.outcome == null) m.action = .replying;
             }
         }
-        self.content_generation +%= 1;
     }
 
     pub fn flushPending(self: *MarkdownStreamState, alloc: std.mem.Allocator) !void {

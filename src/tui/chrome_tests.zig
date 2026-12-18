@@ -3873,7 +3873,7 @@ test "command approval separates scope and command once, including after fullscr
     );
     for (0..3) |step| {
         try h.render();
-        for ([_][]const u8{ "工作目录", ". → /work] folder", "额外写入", "执行命令", "/tmp/data", "/tmp/bin", "/tmp/cache", "printf demo" }) |needle| {
+        for ([_][]const u8{ "工作目录", ". → /work] folder", "额外写入", "路径 2", "路径 3", "执行命令", "/tmp/data", "/tmp/bin", "/tmp/cache", "printf demo" }) |needle| {
             var count: usize = 0;
             for (0..h.vx.screen.height) |r| {
                 const row = try uxRow(&h, @intCast(r));
@@ -3923,6 +3923,7 @@ test "short approval cards retain scope, command and denial with an explicit ful
     try press(&h, .{ .codepoint = 'f' });
     try h.render();
     try std.testing.expect(try h.screenHas("/last"));
+    try std.testing.expectEqual((try locate(&h, "/last")).row, (try locate(&h, "路径 5")).row);
     try std.testing.expect(try h.screenHas("f/Esc 返回"));
 }
 
@@ -4500,7 +4501,7 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try std.testing.expectEqual(mark, try locate(&h, "◑ 思考中 more"));
         try std.testing.expect(!try h.screenHas("first"));
         h.state.decode_start_ms = 1;
-        try h.state.md.feedText(gpa, "正文");
+        try h.state.md.feedReply(gpa, "正文");
         try h.render();
         try std.testing.expectEqual(mark, try locate(&h, "◑ 正在回复"));
         try std.testing.expect(!try h.screenHas("◇"));
@@ -4508,7 +4509,7 @@ test "workbench keeps one anchored status through first token, thinking, text an
         const answer = try locate(&h, "正文");
         try std.testing.expectEqual(mark.row + 2, answer.row);
         try std.testing.expectEqual(prompt.col, answer.col);
-        try h.state.md.feedText(gpa, "开始\n");
+        try h.state.md.feedReply(gpa, "开始\n");
         h.state.shimmer_phase = 3;
         try h.render();
         try std.testing.expectEqual(answer, try locate(&h, "正文开始"));
@@ -4754,7 +4755,7 @@ test "one live turn owns parallel tools, retry, waiting, reply receipt and late 
         \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","ok":false,"turn_id":18}}
     );
     try std.testing.expect(st.is_running);
-    try st.md.feedText(a, "已检查");
+    try st.md.feedReply(a, "已检查");
     try h.render();
     try std.testing.expectEqual(anchor, try locate(&h, "◒ 正在回复"));
     try std.testing.expect(!try h.screenHas("回复完成"));
@@ -4790,6 +4791,48 @@ test "a steer leaves a single live marker on the most recent prompt" {
     try std.testing.expectEqual(7, h.state.md.currentMetrics().?.server_turn.?);
     try std.testing.expect(try h.screenHas("已在下方继续"));
     try std.testing.expect((try locate(&h, "◐ 处理中")).row > (try locate(&h, "补充要求")).row);
+}
+
+test "late starts and local status cannot claim the current reply" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.setRootSessionId("active");
+    st.branch_generation = 2;
+    try st.md.appendUserMessage(a, "current");
+    st.beginMetrics();
+    st.is_running = true;
+    st.active_turn_epoch = st.session_epoch;
+    try uxEvent(&h,
+        \\{"type":"turn_started","session_id":"old","branch_generation":4,"turn_id":9,"prompt":"previous"}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","session_id":"active","branch_generation":1,"turn_id":8,"prompt":"old branch"}
+    );
+    try std.testing.expect(st.md.currentMetrics().?.server_turn == null and st.branch_generation == 2);
+    try uxEvent(&h,
+        \\{"type":"turn_started","session_id":"active","branch_generation":2,"turn_id":3,"prompt":"current"}
+    );
+    try std.testing.expect(st.md.currentMetrics().?.server_turn == 3);
+    const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
+    defer status.deinit();
+    try rpc.handleMcpStatusResponse(a, st, status.value.object);
+    try std.testing.expect(st.md.currentMetrics().?.action == .processing);
+    try st.md.feedThinking(a, "still working");
+    try rpc.handleMcpStatusResponse(a, st, status.value.object);
+    try h.render();
+    try std.testing.expect(try h.screenHas("思考中 still working"));
+    try std.testing.expect(!try h.screenHas("正在回复"));
+    try uxEvent(&h,
+        \\{"type":"text_delta","session_id":"active","turn_id":3,"text":"reply"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","session_id":"active","turn_id":3,"ok":true}
+    );
+    try std.testing.expect(!st.is_running and st.md.currentMetrics().?.outcome == .completed);
+    try std.testing.expect(st.md.currentMetrics().?.action == .replying);
 }
 
 test "an interrupt request racing a successful server reply preserves its text and receipt" {
@@ -5069,7 +5112,7 @@ test "keyboard inspection during the first disclosure frame selects a visible ro
     try st.md.appendUserMessage(a, "检查");
     st.beginMetrics();
     try st.md.feedThinking(a, "first\nsecond");
-    try st.md.feedText(a, "结果");
+    try st.md.feedReply(a, "结果");
     try st.md.finalizeIncompleteTurn(a, .completed);
     try st.composer.appendSlice(a, "draft");
     try h.render();
@@ -5096,7 +5139,7 @@ test "the first fold frame keeps a long disclosure anchored" {
     try st.md.appendUserMessage(a, "检查");
     st.beginMetrics();
     for (0..60) |_| try st.md.feedThinking(a, "line\n");
-    try st.md.feedText(a, "结果");
+    try st.md.feedReply(a, "结果");
     try st.md.finalizeIncompleteTurn(a, .completed);
     try h.render();
     const header = try locate(&h, "✓ 回复完成");
@@ -5120,7 +5163,7 @@ test "compact disclosure reverses in place without hiding a reply or replaying i
     try st.md.appendUserMessage(a, "检查");
     st.beginMetrics();
     try st.md.feedThinking(a, "a\nb\nc\nd\ne\nf");
-    try st.md.feedText(a, "结果");
+    try st.md.feedReply(a, "结果");
     try st.md.finalizeIncompleteTurn(a, .completed);
     try h.render();
     const header = try locate(&h, "✓ 回复完成");
@@ -5207,7 +5250,7 @@ test "compact live steps replace one row across newlines, fast commands, waiting
         try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 整理"));
         try std.testing.expect(!try h.screenHas("检查结果"));
         try std.testing.expectEqual(height, st.row_cache.last_total_rows);
-        try md.feedText(gpa, "正文");
+        try md.feedReply(gpa, "正文");
         try h.render();
         try std.testing.expectEqual(anchor, try locate(&h, "◐ 正在回复"));
         try std.testing.expectEqual(anchor.row + 2, (try locate(&h, "正文")).row);
@@ -5250,13 +5293,13 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
     try h.render();
     try std.testing.expectEqual(mark, try locate(&h, "● 已读取 src/file.zig"));
-    try h.state.md.feedText(gpa, "读完");
+    try h.state.md.feedReply(gpa, "读完");
     try h.render();
     try std.testing.expectEqual(mark, try locate(&h, "● 正在回复"));
     try std.testing.expect(!try h.screenHas("共 "));
     const answer = try locate(&h, "读完");
     try std.testing.expectEqual(mark.row + 2, answer.row);
-    try h.state.md.feedText(gpa, "了。\n");
+    try h.state.md.feedReply(gpa, "了。\n");
     try h.state.md.finalizeIncompleteTurn(gpa, .completed);
     h.state.is_running = false;
     try h.render();
