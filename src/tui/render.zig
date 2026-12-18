@@ -2342,14 +2342,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try renderAgentsModal(fa, win, tokens.forOverlay(), state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
             state.modal_rect = .{ .x0 = comp_x, .y0 = top_hdr_rows, .x1 = comp_x +| comp_w, .y1 = win.height -| composer_chrome_from_bottom, .active = true };
         } else if (state.review_line) |idx| {
-            if (idx >= state.md.lines.items.len) {
-                state.review_line = null;
-            } else {
+            if (state.reviewAt(idx)) |ln| {
                 const h = @min(Layout.focus_panel_height, win.height -| (top_hdr_rows + composer_chrome_from_bottom));
                 const y = win.height - composer_chrome_from_bottom - h;
                 const area = panelWindow(win, tokens, .{ .x_off = 0, .y_off = @intCast(y), .width = comp_w, .height = h, .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_card }, .glyphs = .single_rounded } });
                 area.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-                const ln = state.md.lines.items[idx];
                 try drawField(fa, area, 0, 1, area.width, try state.language().print(fa, "Diff · {s}", "文件差异 · {s}", .{ln.tool_target}), .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true });
                 if (try diff_mod.parseText(fa, ln.display_json)) |d| {
                     const lay = try diff_mod.layoutRows(fa, &d, .{ .split = false, .show_toggle_hint = false });
@@ -2361,7 +2358,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 try drawField(fa, area, area.height -| 1, 1, area.width, footer_text, tokens.cardStyle());
                 bindFooter(state, area, area.height -| 1, 1, footer_text, .{ .kind = .review, .key = 0 });
                 state.modal_rect = .{ .x0 = 0, .y0 = y, .x1 = comp_w, .y1 = y + h, .active = true };
-            }
+            } else state.review_line = null;
         }
     } else if (state.pending_approval != null) {
         renderTinyTerminalNotice(win, tokens, state.language().text("Approval pending (resize terminal >= 12 rows)", "等待授权，请把终端放大至 12 行"));

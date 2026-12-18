@@ -5676,6 +5676,7 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         defer h.deinit();
         h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
         const st = &h.state;
+        st.focus_layout = true;
         try rpc.sendPromptRpc(a, &h.client, "local", st);
         try rpc.sendSteerRpc(a, &h.client, st, "more");
         try uxEvent(&h,
@@ -5689,7 +5690,7 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         );
         const before = st.path_generation;
         try uxEvent(&h,
-            \\{"type":"tool_end","seq":10,"turn_id":2,"name":"write","call_id":"w","duration_ms":500,"display":{"kind":"diff","path":"other.txt"}}
+            \\{"type":"tool_end","seq":10,"turn_id":2,"name":"write","call_id":"w","duration_ms":500,"display":{"kind":"diff","path":"other.txt","new_file":false,"added":1,"removed":1,"truncated":false,"hunks":[{"old_start":1,"old_lines":1,"new_start":1,"new_lines":1,"lines":[{"op":"-","text":"old content"},{"op":"+","text":"new content"}]}]}}
         );
         const stats =
             \\{"type":"turn_stats","seq":11,"turn_id":2,"prompt_tokens":35,"cached_tokens":15,"completion_tokens":19}
@@ -5702,13 +5703,28 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         try std.testing.expectEqual(19, st.session_total_completion_tokens);
         try std.testing.expectEqual(0, st.completion_tokens);
         try std.testing.expect(st.md.currentMetrics().?.tool_ms == null);
+        try std.testing.expectEqual(0, st.md.currentMetrics().?.tool_count);
+        try press(&h, .{ .codepoint = 'd', .mods = .{ .ctrl = true } });
+        try h.render();
+        try std.testing.expect(try h.screenHas("other.txt"));
+        try std.testing.expect(try h.screenHas("old content"));
+        try std.testing.expect(try h.screenHas("new content"));
+        try press(&h, .{ .codepoint = 'd', .mods = .{ .ctrl = true } });
         if (stop) try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"approval_resolved","approval_id":83}
+        );
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":83,"tool_name":"bash","args_summary":"ls"}
+        );
+        try std.testing.expect(st.pending_approval != null);
         try uxEvent(&h,
             \\{"type":"done","turn_id":2,"ok":true}
         );
+        try std.testing.expect(st.pending_approval == null);
         try std.testing.expect(st.is_running and st.awaiting_turn_start and st.req_turn_inject == null);
         try std.testing.expectEqual(1, st.pending_steers.items.items.len);
-        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"targeted_interrupt\":true,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
         defer a.free(start);
         try event(&h, start);
         const wire = try tmp.dir.readFileAlloc(std.testing.io, "shared.ndjson", a, .limited(8192));
@@ -5725,6 +5741,39 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         try std.testing.expect(!st.is_running and !st.turn_interrupt_requested);
         try std.testing.expectEqualStrings(if (stop) "more" else "", st.composer.items);
     }
+}
+
+test "steer recovery: an old server never receives a deferred stop and the draft survives" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "legacy.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    try rpc.sendPromptRpc(a, &h.client, "queued", st);
+    try rpc.sendSteerRpc(a, &h.client, st, "keep");
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.turn_interrupt_requested);
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":3,"prompt":"queued"}
+    );
+    try std.testing.expect(st.is_running and !st.turn_interrupt_requested and !st.queue_auto_paused);
+    try std.testing.expectEqualStrings("keep", st.composer.items);
+    try std.testing.expect(st.pending_steers.items.items.len == 0);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":3,"ok":true}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":4,"prompt":"remote"}
+    );
+    const wire = try tmp.dir.readFileAlloc(std.testing.io, "legacy.ndjson", a, .limited(8192));
+    defer a.free(wire);
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "turn/interrupt"));
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "turn/inject"));
+    try std.testing.expectEqualStrings("keep", st.composer.items);
 }
 
 test "steer recovery: a failed queue item stays out of the next attached client's turn during editing" {

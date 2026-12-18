@@ -1677,6 +1677,9 @@ pub const TuiAppState = struct {
     focus_layout: bool = false,
     metric_index: ?usize = null,
     stash: Draft = .{},
+    // Keep earlier clients' diffs in the review order without inserting
+    // phantom tool calls into our optimistic prompt or its live timeline.
+    shared_diffs: std.ArrayList(SharedDiff) = .empty,
     review_line: ?usize = null,
     review_offset: usize = 0,
     retry_prompt: ?[]u8 = null,
@@ -2869,8 +2872,60 @@ pub const TuiAppState = struct {
         self.retry_prompt = null;
     }
 
+    const ReviewDiff = struct { tool_target: []const u8, display_json: []const u8 };
+    const SharedDiff = struct { index: usize, diff: ReviewDiff };
+
+    pub fn reviewLen(self: *const TuiAppState) usize {
+        return self.md.lines.items.len + self.shared_diffs.items.len;
+    }
+
+    /// Path and serialized hunks are copied_by_callee.
+    pub fn addSharedDiff(self: *TuiAppState, alloc: std.mem.Allocator, path: []const u8, json: []const u8) !void {
+        const target = try alloc.dupe(u8, path);
+        errdefer alloc.free(target);
+        const display = try alloc.dupe(u8, json);
+        errdefer alloc.free(display);
+        try self.shared_diffs.append(alloc, .{
+            .index = self.reviewLen(),
+            .diff = .{ .tool_target = target, .display_json = display },
+        });
+    }
+
+    /// Convert a transcript hit to its position in the merged review order.
+    pub fn reviewIndex(self: *const TuiAppState, line: usize) usize {
+        var index = line;
+        for (self.shared_diffs.items) |entry| {
+            if (entry.index > index) break;
+            index += 1;
+        }
+        return index;
+    }
+
+    /// Result is borrowed_in_cb from the transcript or a shared diff.
+    pub fn reviewAt(self: *const TuiAppState, index: usize) ?ReviewDiff {
+        const shared = self.shared_diffs.items;
+        var lo: usize = 0;
+        var hi = shared.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (shared[mid].index == index) return shared[mid].diff;
+            if (shared[mid].index < index) lo = mid + 1 else hi = mid;
+        }
+        const li = index - lo;
+        if (li >= self.md.lines.items.len) return null;
+        const line = &self.md.lines.items[li];
+        if (!line.hasReviewDiff()) return null;
+        return .{ .tool_target = line.tool_target, .display_json = line.display_json };
+    }
+
     pub fn clearDraftMemory(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.clearRetry(alloc);
+        for (self.shared_diffs.items) |entry| {
+            alloc.free(entry.diff.tool_target);
+            alloc.free(entry.diff.display_json);
+        }
+        self.shared_diffs.deinit(alloc);
+        self.shared_diffs = .empty;
         self.review_line = null;
         self.stash.deinit(alloc);
         self.command_origin.deinit(alloc);

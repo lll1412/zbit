@@ -255,7 +255,18 @@ pub fn handleMouseEventWithClient(
                         if (hit.review_turn) |turn| {
                             const starts = state.md.turn_starts.items;
                             const end = if (turn < starts.len) starts[turn] else state.md.lines.items.len;
-                            if (turn > 0 and turn <= starts.len) selectReview(state, starts[turn - 1], end, false);
+                            if (turn > 0 and turn <= starts.len) {
+                                // A click is scoped to this transcript turn, unlike /diff.
+                                var line = end;
+                                while (line > starts[turn - 1]) {
+                                    line -= 1;
+                                    if (!state.md.lines.items[line].hasReviewDiff()) continue;
+                                    state.review_line = state.reviewIndex(line);
+                                    state.review_offset = 0;
+                                    state.immediate_render_needed = true;
+                                    break;
+                                }
+                            }
                             return;
                         }
                         if (hit.fold_key) |fk| {
@@ -1301,13 +1312,13 @@ fn handleKeyPressInner(
         if (key.matches(vaxis.Key.up, .{})) state.review_offset -|= 1;
         if (key.matches(vaxis.Key.down, .{})) state.review_offset +|= 1;
         if (key.matches(vaxis.Key.left, .{})) selectReview(state, 0, i, false);
-        if (key.matches(vaxis.Key.right, .{})) selectReview(state, i + 1, state.md.lines.items.len, true);
+        if (key.matches(vaxis.Key.right, .{})) selectReview(state, i + 1, state.reviewLen(), true);
         if (key.matches('r', .{}) and !state.is_running) openRewindPanel(l0, client, state);
         return;
     }
     if (state.focus_layout and !state.panel.open) {
         if (!state.queue.focused and key.matches('d', .{ .ctrl = true })) {
-            selectReview(state, 0, state.md.lines.items.len, false);
+            selectReview(state, 0, state.reviewLen(), false);
             return;
         }
         if (!state.editing_queue and key.matches('z', .{ .ctrl = true }) and state.removed_queue != null) {
@@ -1780,7 +1791,7 @@ fn handleKeyPressInner(
                     .diff => {
                         state.clearComposerDraft(l0);
                         if (state.chrome.modified_files.items.len == 0) return state.setNotice(state.language().text("No file changes yet", "暂无文件改动"));
-                        selectReview(state, 0, state.md.lines.items.len, false);
+                        selectReview(state, 0, state.reviewLen(), false);
                     },
                     .queue => {
                         state.clearComposerDraft(l0);
@@ -2076,12 +2087,11 @@ fn handleKeyPressInner(
 }
 
 fn selectReview(state: *TuiAppState, start: usize, end: usize, forward: bool) void {
-    if (end <= start or end > state.md.lines.items.len) return;
+    if (end <= start or end > state.reviewLen()) return;
     state.immediate_render_needed = true;
     for (0..end - start) |off| {
         const i = if (forward) start + off else end - 1 - off;
-        const ln = state.md.lines.items[i];
-        if (ln.hasReviewDiff()) {
+        if (state.reviewAt(i) != null) {
             state.review_line = i;
             state.review_offset = 0;
             return;

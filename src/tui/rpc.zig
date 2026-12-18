@@ -2025,6 +2025,7 @@ pub fn applySessionMessagesPayload(l0: std.mem.Allocator, state: *TuiAppState, o
         try state.md.prependFrom(l0, &older_md);
         if (state.metric_index) |*idx| idx.* += older_md.turn_metrics.items.len;
         if (state.review_line) |*idx| idx.* += state.md.lines.items.len - old_length;
+        for (state.shared_diffs.items) |*entry| entry.index += state.md.lines.items.len - old_length;
         state.row_cache.invalidate();
         state.preserve_scroll_anchor_once = true;
     };
@@ -3149,6 +3150,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (is_finish and (other or state.preceding_turn == tid)) {
                             state.md.last_done_turn = @max(state.md.last_done_turn, tid);
                             state.preceding_turn = null;
+                            state.clearSessionInteractions(l0, if (state.root_session_id_len > 0) state.rootSessionId() else null);
+                            state.immediate_render_needed = true;
                             return;
                         }
                     }
@@ -3326,10 +3329,20 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.awaiting_turn_start = false;
                         state.preceding_turn = null;
                         if (state.turn_interrupt_requested) {
-                            sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {
-                                state.turn_interrupt_requested = false;
-                                state.setNotice(state.language().text("Stop request failed", "停止请求发送失败"));
-                            };
+                            // Older servers ignore turn_id. By the time they receive
+                            // a deferred stop, a different turn may be running.
+                            const targeted = jsonBool(p, "targeted_interrupt") == true and (jsonU64(p, "turn_id") orelse 0) != 0;
+                            if (targeted) {
+                                if (sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn)) |_| return else |_| {}
+                            }
+                            state.turn_interrupt_requested = false;
+                            state.queue_auto_paused = false;
+                            try state.restoreSteerDraft(l0);
+                            state.immediate_render_needed = true;
+                            state.setNotice(if (targeted)
+                                state.language().text("Stop request failed", "停止请求发送失败")
+                            else
+                                state.language().text("Turn started. Press Esc again to stop on this server", "此服务端不支持排队时停止，请再按 Esc"));
                         } else try dispatchNextSteer(l0, client, state);
                     }
                 }
@@ -3555,6 +3568,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                         end_info.diff_added orelse 0,
                                         end_info.diff_removed orelse 0,
                                     );
+                                    if (session_only and end_info.display_json.len != 0 and
+                                        (end_info.diff_added != null or end_info.diff_removed != null))
+                                        try state.addSharedDiff(l0, clean_path, end_info.display_json);
                                 }
                             };
                         };
