@@ -3334,6 +3334,11 @@ fn execDaemonRpcWithTrace(gpa: std.mem.Allocator, io: std.Io, env_map: *std.proc
 }
 
 fn embeddedServerEntry(io: std.Io, gpa: std.mem.Allocator, session: *agent_mod.Session, server_fd: std.posix.fd_t) void {
+    defer {
+        if (session.pushCommand(.close)) |_| {} else |_| {
+            session.requestStopForTeardown();
+        }
+    }
     serve_mod.runEmbeddedServer(io, gpa, session, server_fd, .admin) catch {};
 }
 

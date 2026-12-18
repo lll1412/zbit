@@ -2387,6 +2387,7 @@ pub const Session = struct {
     fn compactSessionLocked(self: *Session, focus: []const u8, cancel_epoch_opt: ?u64) !CompactionResult {
         const l0 = self.allocs.l0;
         const l2 = self.turn_arena.allocator();
+        markSessionMemoryDirty(self);
         defer publishSessionMemorySnapshot(self);
         defer resetTurnArenaAndRecord(self);
 
@@ -5877,7 +5878,9 @@ pub const Session = struct {
                         .mode = .steer,
                     });
                 } else |err| {
-                    emitEvent(self, .{ .done = .{ .turn_id = self.next_turn_id -| 1, .ok = false, .err_msg = @errorName(err) } }) catch {};
+                    const fail_turn_id = self.next_turn_id -| 1;
+                    emitEvent(self, .{ .done = .{ .turn_id = fail_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
+                    emitTerminalTurnFailureSample(self, fail_turn_id);
                 }
                 continue;
             }
@@ -9252,6 +9255,13 @@ fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     }
 }
 
+fn emitTerminalTurnFailureSample(self: *Session, turn_id: u64) void {
+    self.state_op_mutex.lockUncancelable(self.io);
+    defer self.state_op_mutex.unlock(self.io);
+    publishSessionMemorySnapshot(self);
+    emitSessionMemorySample(self, .turn_post_reset, turn_id);
+}
+
 fn executeTurnSafe(self: *Session, prompt: []const u8, cmd_epoch: u64) void {
     executeTurnSafeWithInput(self, prompt, cmd_epoch, .{});
 }
@@ -9266,8 +9276,7 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
         }
         if (!emitted_done) {
             emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
-            publishSessionMemorySnapshot(self);
-            emitSessionMemorySample(self, .turn_post_reset, attempted_turn_id);
+            emitTerminalTurnFailureSample(self, attempted_turn_id);
         }
     };
 }
@@ -13344,6 +13353,8 @@ fn executeTurnWithInput(
     }
     self.turn_active.store(true, .release);
     markSessionMemoryDirty(self);
+    self.l2_step_peak_bytes = self.turn_arena.queryCapacity();
+    self.l2_last_reset_ok = null;
 
     const l0 = self.allocs.l0;
     if (input_meta.is_envelope and input_meta.message_id.len > 0) {
@@ -13460,9 +13471,6 @@ fn executeTurnWithInput(
     }
     try refs.apply(self);
     _ = ref_arena.reset(.free_all);
-
-    self.l2_step_peak_bytes = self.turn_arena.queryCapacity();
-    self.l2_last_reset_ok = null;
 
     const init_cfg = blk: {
         self.lockConfig();
@@ -17848,6 +17856,7 @@ fn reloadExtensionsLocked(self: *Session, alloc: std.mem.Allocator) !Session.Ses
     // Stage serialized L1 note entries & segment bytes BEFORE mutating extension/MCP runtime state
     if (owned_skills_note != null or mcp_delta.len > 0) {
         markSessionMemoryDirty(self);
+        errdefer publishSessionMemorySnapshot(self);
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
         const extra_notes: usize = @as(usize, @intFromBool(owned_skills_note != null)) + @as(usize, @intFromBool(mcp_delta.len > 0));
@@ -30663,12 +30672,7 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
         .name = "bash",
         .args_summary = "echo hi",
     } });
-    traceEmitEvent(child_sess, 2, .{ .done = .{
-        .turn_id = 1,
-        .ok = true,
-        .err_msg = "",
-    } });
-    emitSessionMemorySample(child_sess, .turn_post_reset, 1);
+    executeTurnSafe(child_sess, "child failing prompt", 0);
 
     // Append 3 tool_result history entries for bash (100B, 8000B, 200B) to verify max_single_*
     {

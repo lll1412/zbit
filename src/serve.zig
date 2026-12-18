@@ -1387,6 +1387,9 @@ pub fn runEmbeddedServer(
     var group: std.Io.Group = .init;
     errdefer {
         session.stopEventPump(&stop_flag);
+        if (session.pushCommand(.close)) |_| {} else |_| {
+            session.requestStopForTeardown();
+        }
         group.cancel(io);
     }
     try group.concurrent(io, serverReaderTask, .{ io, l0, session, &hub, server_file, server_file, &write_mutex, role, &stop_flag });
@@ -7126,6 +7129,7 @@ test "pass 15: ext/reload preserves session model lifetime, model/select keeps p
         try f.writeStreamingAll(io, "not a dir");
     }
 
+    var reload_fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = std.math.maxInt(usize) });
     var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
@@ -7209,18 +7213,22 @@ test "pass 15: ext/reload preserves session model lifetime, model/select keeps p
     }
     var oom_seen = false;
     var reloaded_ok = false;
+    var saw_skills_delta = false;
+    var saw_mcp_delta = false;
     var r_fi: usize = 0;
     while (r_fi < 512) : (r_fi += 1) {
-        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = r_fi });
-        allocs.l0 = fa.allocator();
-        ext.l0 = fa.allocator();
-        ext.config.l0 = fa.allocator();
-        const r_res = sess.reloadExtensions(fa.allocator());
+        reload_fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = r_fi });
+        allocs.l0 = reload_fa.allocator();
+        ext.l0 = reload_fa.allocator();
+        ext.config.l0 = reload_fa.allocator();
+        const r_res = sess.reloadExtensions(reload_fa.allocator());
         allocs.l0 = gpa;
         ext.l0 = gpa;
         ext.config.l0 = gpa;
         if (r_res) |rep| {
-            fa.allocator().free(rep.delta);
+            saw_skills_delta = std.mem.indexOf(u8, rep.delta, "skills") != null;
+            saw_mcp_delta = std.mem.indexOf(u8, rep.delta, "mcp") != null;
+            reload_fa.allocator().free(rep.delta);
             try std.testing.expect(rep.changed);
             reloaded_ok = true;
             break;
@@ -7237,8 +7245,12 @@ test "pass 15: ext/reload preserves session model lifetime, model/select keeps p
     }
     try std.testing.expect(oom_seen);
     try std.testing.expect(reloaded_ok);
-    try std.testing.expect(sess.history.items.len >= 1);
+    try std.testing.expect(saw_skills_delta);
+    try std.testing.expect(saw_mcp_delta);
+    try std.testing.expectEqual(@as(usize, 2), sess.history.items.len);
     try std.testing.expectEqual(@as(usize, 1), ext.skills.items.len);
+    try std.testing.expect(sess.mcp != null);
+    try std.testing.expectEqual(@as(usize, 1), sess.mcp.?.registry.servers.items.len);
     {
         var seg_sum: usize = 0;
         for (sess.segments.segs.items) |seg| seg_sum += seg.buf.len;
