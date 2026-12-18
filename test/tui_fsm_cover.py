@@ -447,8 +447,8 @@ class Driver:
         return None
 
     def apply(self, event_id: str, target_state: str = "") -> None:
-        if event_id == "_open_permissions":
-            self.p.write(b"/permissions ")
+        if event_id in ("_open_permissions", "_type_help"):
+            self.p.write(b"/permissions " if event_id == "_open_permissions" else b"/help")
             self.settle(0.08, 0.02)
             return
         if event_id in EXTERNAL_SKIP_EVENTS:
@@ -860,6 +860,12 @@ def _normalize_prefix(layout: str, prefix: list[str], t: dict) -> list[str]:
     if layout == "classic" and t.get("fx") == "config_set" and t["event"] in ("enter", "alt_enter") and "cmd_model" in out:
         idx = len(out) - 1 - out[::-1].index("cmd_model")
         out = out[: idx + 1] + ["tab"] + out[idx + 1 :]
+    # A bare slash with another item highlighted is also s1o, but a space
+    # keeps that search open. Use an exact command for the plain draft edge.
+    if (layout == "focus" and t["from"] == "slash_popup" and t["event"] == "space"
+            and (t["to"].endswith("_typing") or t["to"] == "interrupting")
+            and out[-2:] == ["ch_slash", "up"]):
+        out = out[:-2] + ["_type_help"]
     # Concrete `/permissions ` representative for focus `slash_arg_popup` witnesses.
     if layout == "focus" and t["from"] == "slash_arg_popup":
         if out == ["ch_x", "enter"] or out == ["up", "enter"]:
