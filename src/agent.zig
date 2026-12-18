@@ -656,7 +656,7 @@ pub const InterruptScope = enum {
 
 pub const Command = union(enum) {
     send_turn: struct { client_op_id: []const u8, prompt: []const u8 },
-    inject: struct { client_op_id: []const u8, mode: InjectMode, text: []const u8 },
+    inject: struct { client_op_id: []const u8, mode: InjectMode, text: []const u8, bound_turn: ?u64 = null },
     interrupt,
     interrupt_current_turn,
     rewind: struct { turn_idx: u32, restore_files: bool },
@@ -5590,8 +5590,31 @@ pub const Session = struct {
         defer self.mailbox_mutex.unlock(self.io);
         if (!self.turn_active_for_steer or self.active_turn_id == 0) return false;
         if (expected) |id| if (id != self.active_turn_id) return false;
-        try self.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = .steer, .text = text } });
+        try self.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = .steer, .text = text, .bound_turn = self.active_turn_id } });
         return true;
+    }
+
+    // An accepted steer can still be pending when the model fails or the
+    // user interrupts. Do not let the idle actor start it as a new request.
+    fn finishSteerWindow(self: *Session, turn_id: u64) void {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        if (self.active_turn_id != turn_id) return;
+        self.turn_active_for_steer = false;
+        self.active_turn_id = 0;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var keep: usize = 0;
+        for (self.steer_queue.items) |st| {
+            if (st.bound_turn == turn_id) {
+                self.allocs.l0.free(st.client_op_id);
+                self.allocs.l0.free(st.text);
+            } else {
+                self.steer_queue.items[keep] = st;
+                keep += 1;
+            }
+        }
+        self.steer_queue.items.len = keep;
     }
 
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
@@ -5619,6 +5642,7 @@ pub const Session = struct {
                     .steer => try self.steer_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .bound_turn = ij.bound_turn,
                         .wire_bytes = size,
                         .enqueue_epoch = ep,
                     }),
@@ -8409,6 +8433,7 @@ const OwnedFollowUp = struct {
 const OwnedSteer = struct {
     client_op_id: []u8,
     text: []u8,
+    bound_turn: ?u64 = null,
     wire_bytes: usize = 0,
     enqueue_epoch: u64 = 0,
     is_envelope: bool = false,
@@ -13526,11 +13551,7 @@ fn executeTurnWithInput(
         self.active_turn_branch_gen = self.branch_generation;
         self.mailbox_mutex.unlock(self.io);
     }
-    defer {
-        self.mailbox_mutex.lockUncancelable(self.io);
-        if (self.active_turn_id == turn_id) self.active_turn_id = 0;
-        self.mailbox_mutex.unlock(self.io);
-    }
+    defer self.finishSteerWindow(turn_id);
 
     self.net_cancel.prepareEpoch(self.io, cancel_token.epoch);
 
@@ -20736,6 +20757,27 @@ test "rewindToTurnWithFiles rejects tampered blob digest without clobbering work
     const second_restored = try std.Io.Dir.cwd().readFileAlloc(io, second_path, gpa, .limited(4096));
     defer gpa.free(second_restored);
     try std.testing.expectEqualStrings("second original\n", second_restored);
+}
+
+test "bound steers expire on turn exit even when interrupted before the next step" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(a);
+    var ext = try ext_mod.ExtManager.load(a, io, "/tmp/proj", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(a, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer sess.deinit();
+    sess.active_turn_id = 42;
+    sess.turn_active_for_steer = true;
+    try std.testing.expect(try sess.steerIfActive(42, "one", "never start later"));
+    try sess.pushCommand(.{ .inject = .{ .client_op_id = "legacy", .mode = .steer, .text = "independent" } });
+    try std.testing.expect(try sess.steerIfActive(null, "two", "also bound"));
+    sess.finishSteerWindow(42);
+    try std.testing.expectEqual(1, sess.steer_queue.items.len);
+    try std.testing.expectEqualStrings("independent", sess.steer_queue.items[0].text);
+    try std.testing.expect(!try sess.steerIfActive(42, "late", "stale"));
 }
 
 test "steer injects <user_steer> into L1 tail on next step without altering in-flight step 0" {

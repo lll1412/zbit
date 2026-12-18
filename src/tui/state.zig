@@ -1753,7 +1753,6 @@ pub const TuiAppState = struct {
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
     pending_steers: RunningQueue = .{},
-    deferred_steer_done: ?[]u8 = null,
     deferred_initial_prompt: ?[]u8 = null,
     session_epoch: u64 = 1,
     switching_session: bool = false,
@@ -2930,8 +2929,6 @@ pub const TuiAppState = struct {
     pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.req_turn_inject = null;
         self.pending_steers.clear(alloc);
-        if (self.deferred_steer_done) |raw| alloc.free(raw);
-        self.deferred_steer_done = null;
     }
 
     pub fn reapOpenChildren(self: *TuiAppState) void {

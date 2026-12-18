@@ -3040,6 +3040,7 @@ fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
     defer l0.free(joined);
     state.command_origin.deinit(l0);
+    state.completed_action = null;
     try comp.appendDraftBlock(&state.composer, l0, joined);
     state.cursor = state.composer.items.len;
     state.history_idx = null;
@@ -3066,7 +3067,9 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         state.setNotice("session switch in progress");
         return false;
     }
-    if (state.is_running) {
+    if (!state.is_running and state.req_turn_inject != null) {
+        try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+    } else if (state.is_running) {
         const mode = state.submit_mode_override orelse state.queue.default_mode;
         if (mode == .steer) {
             if (cannotSteerImage(state, text)) return false;

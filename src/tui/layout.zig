@@ -2215,6 +2215,10 @@ fn appendTurnRows(
         li += 1;
     }
 
+    // Keep the receipt with the answer, including when this active turn
+    // moves to the cached transcript and gains a trailing separator.
+    if ((emit_changed_files or emit_subagents) and range.stop_li == t.end_li and receipt_li == t.end_li)
+        try appendReceipt(ca, t.turn_num, visual_rows);
     if (emit_subagents and range.stop_li == t.end_li) {
         for (state.subagents.items) |*sub| {
             const belongs = (sub.turn_num == t.turn_num) or
@@ -2226,8 +2230,6 @@ fn appendTurnRows(
             }
         }
     }
-    if (emit_changed_files and range.stop_li == t.end_li and receipt_li == t.end_li)
-        try appendReceipt(ca, t.turn_num, visual_rows);
     if (emit_changed_files and range.stop_li == t.end_li and state.timeline_prefs.changed_files and t.turn_num > 0 and t.end_li > t.user_end_li) {
         try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[t.user_end_li..t.end_li], t.turn_num, visual_rows);
     }
@@ -2779,7 +2781,7 @@ pub fn rebuildVisualRowCacheFor(
             row_cache.active_thinking.tail_open = !folded_think;
         }
 
-        if (progress != null and receiptLine(md, last_t) == last_t.end_li)
+        if (!is_root and progress != null and receiptLine(md, last_t) == last_t.end_li)
             try appendReceipt(ca, last_t.turn_num, &footer_list);
         // Current turn changed-files footer stays AFTER live tail_rows (P1-03)
         if (state.timeline_prefs.changed_files and last_t.turn_num > 0 and last_t.end_li > last_t.user_end_li) {

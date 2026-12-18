@@ -5190,7 +5190,8 @@ test "a later turn can fail before start without reopening the completed respons
     try uxEvent(&h,
         \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
     );
-    try std.testing.expect(st.is_running and st.deferred_steer_done != null);
+    try std.testing.expect(!st.is_running and st.req_turn_inject != null);
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .completed or st.pacer.finish == .completed);
     try std.testing.expectEqual(1, st.md.turn_count);
     try steerAck(&h, false);
     try h.render();
@@ -5302,6 +5303,96 @@ test "a late steer respects a focused queue and resumes in front of ordinary fol
     try press(&h, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expectEqualStrings("second steer", st.pending_turn_prompt.?);
     try std.testing.expect(!st.md.currentMetrics().?.continues_previous);
+}
+
+test "a declined steer cannot run after an interrupt even if the old reply succeeds" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |ack_first| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const requests = try tmp.dir.createFile(std.testing.io, "declined.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "never auto-submit");
+        if (ack_first) try steerAck(&h, false);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+        );
+        if (!ack_first) try steerAck(&h, false);
+        try std.testing.expectEqualStrings("never auto-submit", st.composer.items);
+        try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+        try std.testing.expect(st.queue.items.items.len == 0 and st.pending_steers.items.items.len == 0);
+        st.clearComposerDraft(a);
+        try rpc.sendPromptRpc(a, &h.client, "unrelated", st);
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":8}
+        );
+        try std.testing.expect(!st.is_running);
+        try std.testing.expectEqual(2, st.md.turn_count);
+    }
+}
+
+test "a disconnect while waiting for steer acknowledgement keeps a sealed reply" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "eof.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try rpc.sendSteerRpc(a, &h.client, st, "unsure");
+    try uxEvent(&h,
+        \\{"type":"text_delta","text":"answer"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try state_mod.applyDisconnect(a, st);
+    try h.render();
+    try std.testing.expect(try h.screenHas("sealed · 1.4s · 31 tok/s"));
+    try std.testing.expect(st.md.currentMetrics().?.outcome == .completed);
+    try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
+    try std.testing.expectEqualStrings("unsure", st.queue.items.items[0].text);
+}
+
+test "a subagent card stays below its reply receipt across the next prompt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 90, 40);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.chrome.sidebar_hidden = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.upsertSubagent(a, .{ .session_id = "worker", .role = "verifier", .objective = "card target", .status = .completed });
+    try st.md.feedReply(a, "first answer");
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":7,"turn_summary":{"model":"sealed","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try h.render();
+    const receipt = try locate(&h, "sealed · 1.4s");
+    const card = try locate(&h, "verifier");
+    try std.testing.expect((try locate(&h, "first answer")).row < receipt.row and receipt.row < card.row);
+    try st.md.appendUserMessage(a, "next");
+    st.beginMetrics();
+    try h.render();
+    try std.testing.expectEqual(receipt, try locate(&h, "sealed · 1.4s"));
+    try std.testing.expectEqual(card, try locate(&h, "verifier"));
 }
 
 test "a steer retains the call count and displays the target actually used by the hook" {
