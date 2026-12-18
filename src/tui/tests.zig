@@ -3412,7 +3412,9 @@ test "A10 Alt+Enter while running queues with the non-default mode; Esc returns 
     var null_buf: [64]u8 = undefined;
     var null_w: std.Io.Writer = .fixed(&null_buf);
     defer vx.deinit(gpa, &null_w);
-    var client = serve.Client.connectFd(gpa, io, -1);
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
 
     // Not running: Alt+Enter stays a newline.
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'x', .text = "x" });

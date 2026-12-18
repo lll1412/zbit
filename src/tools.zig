@@ -581,6 +581,14 @@ pub const CancelScope = struct {
         self.mutex.unlock(io);
     }
 
+    pub fn cancelMatchingActive(self: *CancelScope, io: std.Io, epoch: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (epoch == 0 or self.active_epoch != epoch) return false;
+        self.cancelLocked(io, epoch);
+        return true;
+    }
+
     fn cancelLocked(self: *CancelScope, io: std.Io, target: u64) void {
         if (target > self.cancelled_through.load(.acquire)) {
             self.cancelled_through.store(target, .release);

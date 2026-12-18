@@ -756,6 +756,7 @@ pub fn handleKeyPress(
         state.clearComposerDraft(l0);
         state.queue_draft.exchange(state);
         state.editing_queue = false;
+        if (state.queue_recovery_pending and !state.queue_auto_paused) try rpc.restorePausedQueue(l0, state);
         return;
     }
     try handleKeyPressInner(l0, vx, tty_w, client, state, key);
@@ -1347,6 +1348,7 @@ fn handleKeyPressInner(
                     state.clearComposerDraft(l0);
                     state.queue_draft.exchange(state);
                     state.editing_queue = false;
+                    if (state.queue_recovery_pending and !state.queue_auto_paused) try rpc.restorePausedQueue(l0, state);
                     return;
                 }
                 if (key.mods.alt or key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.up or key.codepoint == vaxis.Key.down) return;
@@ -2040,7 +2042,10 @@ fn handleKeyPressInner(
     // Priority 8: Composer
     if (key.matches(vaxis.Key.escape, .{})) {
         if (state.is_running) {
-            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {};
+            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {
+                state.setNotice(state.language().text("Stop request failed", "停止请求发送失败"));
+                return;
+            };
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.immediate_render_needed = true;

@@ -2450,6 +2450,15 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid scope; expected current_turn or whole_tree");
     };
     const target_sid = getStringParam(ctx.params, "session_id") orelse "";
+    if (ctx.params != null and ctx.params.?.contains("turn_id")) {
+        const tid = getU64Param(ctx.params, "turn_id") orelse 0;
+        if (tid == 0 or scope != .current_turn or target_sid.len != 0)
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "turn_id requires current_turn on the root session");
+        const interrupted = self.session.interruptMatchingTurn(tid);
+        const res = try ctx.l0.print("{{\"interrupted\":{},\"scope\":\"current_turn\"}}", .{interrupted});
+        defer ctx.l0.free(res);
+        return rpcOk(ctx.l0, ctx.id, res);
+    }
     if (target_sid.len > 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())) {
         const outcome: agent.Session.ChildCancelOutcome = switch (scope) {
             .whole_tree => self.session.cancelChildSession(target_sid),
@@ -3922,6 +3931,10 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
         },
         .done => |d| {
             try w.writer.print(",\"turn_id\":{d},\"ok\":{}", .{ d.turn_id, d.ok });
+            if (d.client_op_id.len > 0) {
+                try w.writer.writeAll(",\"client_op_id\":");
+                try std.json.Stringify.encodeJsonString(d.client_op_id, .{}, &w.writer);
+            }
             if (d.summary_json.len > 0) try w.writer.print(",\"turn_summary\":{s}", .{d.summary_json});
             if (d.err_msg.len > 0) {
                 try w.writer.writeAll(",\"err_msg\":");
@@ -6660,6 +6673,19 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     const bad = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\",\"params\":{\"scope\":\"bogus\"}}");
     defer gpa.free(bad.response_json);
     try std.testing.expect(std.mem.indexOf(u8, bad.response_json, "-32602") != null);
+
+    const stale = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{"scope":"current_turn","turn_id":42}}
+    );
+    defer gpa.free(stale.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, stale.response_json, "\"interrupted\":false") != null);
+    const early = try serializeEventNotification(gpa, .{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{ .done = .{ .ok = false, .turn_id = 1, .client_op_id = "tui-test" } },
+    });
+    defer gpa.free(early);
+    try std.testing.expect(std.mem.indexOf(u8, early, "\"client_op_id\":\"tui-test\"") != null);
 
     // Enqueue a follow-up so cancel_scope has a queued epoch, then interrupt current_turn (must NOT cancel queued epoch)
     try sess.pushCommand(.{ .inject = .{ .client_op_id = "fu_1", .mode = .follow_up, .text = "queued" } });

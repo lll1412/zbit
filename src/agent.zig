@@ -634,7 +634,7 @@ pub const EventPayload = union(enum) {
     subagent_started: SubagentLifecyclePayload,
     subagent_updated: SubagentLifecyclePayload,
     subagent_completed: SubagentLifecyclePayload,
-    done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "", summary_json: []const u8 = "" },
+    done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "", summary_json: []const u8 = "", client_op_id: []const u8 = "" },
 };
 
 pub const Event = struct {
@@ -5492,6 +5492,22 @@ pub const Session = struct {
         });
     }
 
+    /// A delayed Esc belongs to a single turn, even if the next command
+    /// has already become active by the time the request is processed.
+    pub fn interruptMatchingTurn(self: *Session, expected: u64) bool {
+        const epoch = self.cancel_scope.activeEpoch(self.io);
+        if (epoch == 0 or expected == 0) return false;
+        var targets = snapshotChildCancelTargets(self, .current_turn);
+        defer freeChildCancelTargets(self.allocs.l0, &targets);
+        self.mailbox_mutex.lockUncancelable(self.io);
+        const matches = self.active_turn_id == expected;
+        self.mailbox_mutex.unlock(self.io);
+        if (!matches or !self.cancel_scope.cancelMatchingActive(self.io, epoch)) return false;
+        self.cancelInteractionsForEpoch(epoch);
+        cancelSnapshottedChildTargets(self, targets.items);
+        return true;
+    }
+
     /// True if this session has an active turn or accepted-but-unstarted queued turns/steers/commands.
     pub fn hasCancellableWork(self: *Session) bool {
         if (self.isTurnActive()) return true;
@@ -5854,6 +5870,7 @@ pub const Session = struct {
             .done => |d| {
                 if (d.err_msg.len > 0) l0.free(d.err_msg);
                 if (d.summary_json.len > 0) l0.free(d.summary_json);
+                if (d.client_op_id.len > 0) l0.free(d.client_op_id);
             },
             else => {},
         }
@@ -5969,8 +5986,13 @@ pub const Session = struct {
     }
 
     pub fn cancelPendingInteractions(self: *Session) void {
+        self.cancelInteractionsForEpoch(null);
+    }
+
+    fn cancelInteractionsForEpoch(self: *Session, epoch: ?u64) void {
         self.interact_mutex.lockUncancelable(self.io);
         defer self.interact_mutex.unlock(self.io);
+        if (epoch) |target| if (self.cancel_scope.activeEpoch(self.io) != target) return;
         if (self.pending_approval_id != null and self.pending_approval_decision == null) {
             // Release both the session waiter and the subscriber's pending state.
             emitEvent(self, .{ .approval_resolved = .{ .approval_id = self.pending_approval_id.?, .decision = .denied } }) catch {};
@@ -9324,7 +9346,7 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
             finalizeChildPreLoopStatus(self, attempted_turn_id, st, @errorName(err));
         }
         if (!emitted_done) {
-            emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
+            emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err), .client_op_id = input_meta.message_id } }) catch {};
             emitTerminalTurnFailureSample(self, attempted_turn_id, err == error.Canceled);
         }
     };
@@ -9479,12 +9501,19 @@ fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload
                 else => unreachable,
             };
         },
-        .done => |d| .{ .done = .{
-            .turn_id = d.turn_id,
-            .ok = d.ok,
-            .err_msg = if (d.err_msg.len > 0) try l0.dupe(u8, d.err_msg) else "",
-            .summary_json = if (d.summary_json.len > 0) try l0.dupe(u8, d.summary_json) else "",
-        } },
+        .done => |d| blk: {
+            const msg = if (d.err_msg.len > 0) try l0.dupe(u8, d.err_msg) else "";
+            errdefer if (msg.len > 0) l0.free(msg);
+            const op = if (d.client_op_id.len > 0) try l0.dupe(u8, d.client_op_id) else "";
+            errdefer if (op.len > 0) l0.free(op);
+            break :blk .{ .done = .{
+                .turn_id = d.turn_id,
+                .ok = d.ok,
+                .err_msg = msg,
+                .client_op_id = op,
+                .summary_json = if (d.summary_json.len > 0) try l0.dupe(u8, d.summary_json) else "",
+            } };
+        },
         else => payload,
     };
 }
@@ -13578,7 +13607,7 @@ fn executeTurnWithInput(
             self.turn_active_for_steer = false;
             self.mailbox_mutex.unlock(self.io);
             emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err), .client_op_id = input_meta.message_id } });
             return err;
         };
     } else {
@@ -13587,7 +13616,7 @@ fn executeTurnWithInput(
             self.turn_active_for_steer = false;
             self.mailbox_mutex.unlock(self.io);
             emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err), .client_op_id = input_meta.message_id } });
             return err;
         };
     }
@@ -20774,7 +20803,10 @@ test "bound steers expire on turn exit even when interrupted before the next ste
     try std.testing.expect(try sess.steerIfActive(42, "one", "never start later"));
     try sess.pushCommand(.{ .inject = .{ .client_op_id = "legacy", .mode = .steer, .text = "independent" } });
     try std.testing.expect(try sess.steerIfActive(null, "two", "also bound"));
-    sess.cancel_scope.cancelActiveOnly(io);
+    try std.testing.expect(!sess.interruptMatchingTurn(41));
+    try std.testing.expect(!token.isCancelled());
+    try std.testing.expect(sess.interruptMatchingTurn(42));
+    try std.testing.expect(token.isCancelled());
     try std.testing.expect(!try sess.steerIfActive(42, "stopping", "keep in draft"));
     try std.testing.expectEqual(3, sess.steer_queue.items.len);
     sess.finishSteerWindow(42);

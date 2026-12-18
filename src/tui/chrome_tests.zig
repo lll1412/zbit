@@ -2456,9 +2456,12 @@ test "workbench uses one moving marker for the active thought" {
 
 test "everything keeps one activity indicator during thought, tool and stop" {
     const a = std.testing.allocator;
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
     for ([_]bool{ false, true }) |tool| {
         var h = try Harness.init(a, std.testing.io, 100, 32);
         defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
         const st = &h.state;
         st.focus_layout = true;
         st.timeline_prefs.detail = theme.TimelineDetail.fromPreset(.everything);
@@ -5023,6 +5026,9 @@ test "an interrupt request racing a successful server reply preserves its text a
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);
     defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
     h.state.focus_layout = true;
     try uxEvent(&h,
         \\{"type":"turn_started","prompt":"first","turn_id":7}
@@ -5657,6 +5663,108 @@ test "steer recovery: late refusal cannot pause a new local or attached turn" {
         try std.testing.expect(!st.queue_auto_paused and st.queue.items.items.len == 0);
         try std.testing.expect(st.composer.items.len == 0 and st.pending_steers.items.items.len == 0);
     }
+}
+
+test "steer recovery: earlier attached turns cannot claim a pending prompt or its interrupt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ true, false }) |stop| {
+        const requests = try tmp.dir.createFile(std.testing.io, "shared.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try rpc.sendPromptRpc(a, &h.client, "local", st);
+        try rpc.sendSteerRpc(a, &h.client, st, "more");
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":1,"ok":false,"client_op_id":"other","err_msg":"InvalidReference"}
+        );
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"other","turn_id":2,"client_op_id":"other2"}
+        );
+        try uxEvent(&h,
+            \\{"type":"text_delta","text":"foreign"}
+        );
+        if (stop) try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":2,"ok":true}
+        );
+        try std.testing.expect(st.is_running and st.awaiting_turn_start and st.req_turn_inject == null);
+        try std.testing.expectEqual(1, st.pending_steers.items.items.len);
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        defer a.free(start);
+        try event(&h, start);
+        const wire = try tmp.dir.readFileAlloc(std.testing.io, "shared.ndjson", a, .limited(8192));
+        defer a.free(wire);
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, if (stop) "turn/interrupt" else "turn/inject"));
+        try std.testing.expectEqual(0, std.mem.count(u8, wire, if (stop) "turn/inject" else "turn/interrupt"));
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"turn_id\":3"));
+        if (!stop) try steerAck(&h, true);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":3,"ok":true}
+        );
+        try h.render();
+        try std.testing.expect(!try h.screenHas("foreign"));
+        try std.testing.expect(!st.is_running and !st.turn_interrupt_requested);
+        try std.testing.expectEqualStrings(if (stop) "more" else "", st.composer.items);
+    }
+}
+
+test "steer recovery: a failed queue item stays out of the next attached client's turn during editing" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.queue.enqueueWithEpoch(a, "keep B", .follow_up, st.session_epoch);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(st.editing_queue);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false}
+    );
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"external","turn_id":8}
+    );
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("keep B", st.composer.items);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":8,"ok":true}
+    );
+    try std.testing.expect(!st.is_running and st.req_turn_send == null and st.queue.items.items.len == 0);
+    try std.testing.expectEqualStrings("keep B", st.composer.items);
+}
+
+test "steer recovery: failed resume releases ordinary follow-up after a late positive reply" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(std.testing.io);
+    h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+    const st = &h.state;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.queue.enqueueWithEpoch(a, "B", .follow_up, st.session_epoch);
+    try rpc.sendSteerRpc(a, &h.client, st, "A");
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":true}
+    );
+    try rpc.sendSessionResumeRpc(a, &h.client, st, "another");
+    try steerAck(&h, true);
+    try std.testing.expect(st.req_turn_send == null and st.switching_session);
+    try busyResponse(&h, st.req_session_resume.?);
+    try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
+    try std.testing.expect(st.queue.items.items.len == 0 and !st.switching_session);
 }
 
 test "a disconnect while waiting for steer acknowledgement keeps a sealed reply" {

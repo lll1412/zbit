@@ -34,7 +34,8 @@ Supply `root_session_id` and `root_generation` to guard writes, including retrie
 
 | Method | Contract |
 | --- | --- |
-| `turn/send` | Nonblank `prompt`. Pass a unique `client_op_id` for retry correlation. |
+| `turn/send` | Nonblank `prompt`. Pass a unique `client_op_id` to match a `turn_started` event or a validation failure that emits only `done`. |
+| `turn/interrupt` | With scope `current_turn` on the root session, an optional `turn_id` limits cancellation to the matching active turn. A stale target returns `interrupted: false`. |
 | `turn/inject` | Nonblank `text` and optional `mode` of `steer` or `follow_up`. For `steer`, set `if_active` to true to target the open turn. An optional `turn_id` pins that turn. A closed or mismatched turn returns `accepted: false` without enqueueing anything. |
 | `queue/list`, `queue/edit`, `queue/remove` | Inspect injected user messages. Use the queue item `id` and replacement `text` for edits. An already consumed ID returns `-32602`. A change exceeding the 4 MiB queue budget, including JSON escaping and item overhead, returns `-32011` and leaves the existing items intact. |
 | `session/fork` | Copy a verified idle, nonempty root WAL with no delegation records, incomplete turns or unresolved calls. Returns an independent session ID in the same workspace. |
