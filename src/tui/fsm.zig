@@ -2073,15 +2073,10 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .tab => {
-                    if (s.composer == .s1) {
-                        var t = s;
-                        t.composer = if (focus or s.subag or s.child) .s1o else .text;
-                        return one(t, .none);
-                    }
                     var t = s;
-                    t.composer = .s1o;
-                    o.add(.{ .s = canon(t), .pick = true });
                     t.composer = .text;
+                    // The first item of "/" has no inline argument list.
+                    if (s.composer == .s1) return one(t, .none);
                     o.add(.{ .s = canon(t), .pick = true });
                     t.composer = .arg;
                     t.dismissed = false;
@@ -2795,6 +2790,12 @@ fn composerSubmit(s: State, steer_override: bool) Out {
             addSlashMenuOutcomes(&o, s, true);
             const u = unknownSlashEnter(s, steer_override);
             for (u.slice()) |sc| o.add(.{ .s = sc.s, .fx = sc.fx, .pick = true });
+            // Moving the highlight on a bare "/" also projects to s1o. During
+            // a turn, Alt+Enter submits that unchanged draft just as in s1.
+            if (steer_override) {
+                const sub = submitMode(s, true);
+                for (sub.slice()) |sc| o.add(.{ .s = sc.s, .fx = sc.fx, .pick = true });
+            }
             return o;
         },
         .arg => {

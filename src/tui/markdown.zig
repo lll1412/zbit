@@ -489,6 +489,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
         var pos: usize = 0;
         var last_sp_start: ?usize = null;
         var last_sp_end: ?usize = null;
+        var has_ideograph = false;
 
         while (pos < sp.text.len) {
             while (pos < sp.text.len and cur_cols < max_cols) {
@@ -506,6 +507,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
             const b0 = sp.text[pos];
             var next_pos: usize = pos + 1;
             var w: usize = 1;
+            var ideograph = false;
             if (b0 < 0x20 or b0 >= 0x7F) {
                 const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch 1;
                 next_pos = @min(sp.text.len, pos + seq_len);
@@ -514,6 +516,8 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                 else
                     b0;
                 w = codepointDisplayWidth(cp);
+                ideograph = (cp >= 0x3400 and cp <= 0x9fff) or (cp >= 0xf900 and cp <= 0xfaff) or
+                    (cp >= 0x20000 and cp <= 0x323af);
             }
 
             if (cur_cols + w > max_cols and (cur_cols > 0 or pos > seg_start)) {
@@ -529,7 +533,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                         continue;
                     }
                 }
-                if (seg_start == 0 and last_sp_start == null and cur_row.items.len > 0) {
+                if (seg_start == 0 and !has_ideograph and last_sp_start == null and cur_row.items.len > 0) {
                     const last_idx = cur_row.items.len - 1;
                     const prev_txt = cur_row.items[last_idx].text;
                     if (prev_txt.len > 0 and prev_txt[prev_txt.len - 1] == ' ' and
@@ -558,7 +562,13 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                 continue;
             }
 
-            if (sp.text[pos] == ' ') {
+            // A Chinese run after a space can wrap between ideographs. Never
+            // rewind the whole run to that space as the live paragraph grows.
+            if (ideograph) {
+                has_ideograph = true;
+                last_sp_start = null;
+                last_sp_end = null;
+            } else if (sp.text[pos] == ' ') {
                 last_sp_start = pos;
                 last_sp_end = next_pos;
             }
@@ -2051,7 +2061,7 @@ pub fn formatThinkingHeaderBounded(
 ) ![]const u8 {
     const live = streaming_only or stats.any_think_active;
     if (focus) {
-        // Only the marker animates. Details belong to an explicit expansion.
+        // The workbench paints the live line separately, even on cache hits.
         if (live) return lang.text("Thinking", "思考中");
         if (folded or !stats.has_thinking) return lang.text("Thought", "思考完成");
     }

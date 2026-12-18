@@ -19,6 +19,14 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
+// Capability and resize diagnostics on the same TTY overwrite the first frame.
+pub const std_options: std.Options = .{
+    .log_scope_levels = &.{
+        .{ .scope = .vaxis, .level = .warn },
+        .{ .scope = .vaxis_parser, .level = .warn },
+    },
+};
+
 pub const ZBIT_VERSION: []const u8 = "0.5.0";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
@@ -1414,12 +1422,46 @@ fn reportCorruptWal(io: std.Io, writer: ?*std.Io.Writer, target: []const u8) u8 
     return serve_mod.ExitCode.wal_corrupt;
 }
 
+// A read-only visit does not change the WAL's mtime. Record the session that
+// actually closed, including a switch made from the in-app /resume picker.
+const last_tui_session = ".last-tui-session";
+
+fn rememberTuiSession(io: std.Io, sessions_dir: []const u8, path: []const u8) !void {
+    const parent = std.Io.Dir.path.dirname(path) orelse return;
+    if (!std.mem.eql(u8, parent, std.mem.trimEnd(u8, sessions_dir, "/"))) return;
+    const name = std.Io.Dir.path.basename(path);
+    if (!std.mem.endsWith(u8, name, ".wal")) return;
+    var dir = try std.Io.Dir.cwd().openDir(io, sessions_dir, .{});
+    defer dir.close(io);
+    var file = try dir.createFileAtomic(io, last_tui_session, .{ .replace = true, .permissions = .fromMode(0o600) });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, name);
+    try file.replace(io);
+}
+
+fn lastTuiSession(io: std.Io, sessions_dir: []const u8, items: []const store_mod.SessionSummary) ?usize {
+    var dir = std.Io.Dir.cwd().openDir(io, sessions_dir, .{}) catch return null;
+    defer dir.close(io);
+    const st = dir.statFile(io, last_tui_session, .{ .follow_symlinks = false }) catch return null;
+    var buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
+    if (st.kind != .file or st.size == 0 or st.size >= buf.len) return null;
+    const name = dir.readFile(io, last_tui_session, &buf) catch return null;
+    // Only select from this workspace's resumable roots. Never open a path
+    // supplied by the marker, even if it is stale or points to a child.
+    for (items, 0..) |item, i| {
+        if (std.mem.eql(u8, std.Io.Dir.path.basename(item.path), name)) return i;
+    }
+    return null;
+}
+
+const ContinueMode = enum { none, latest, interactive };
+
 fn resolveWorkspaceResumeTarget(
     gpa: std.mem.Allocator,
     io: std.Io,
     sessions_dir: []const u8,
     resume_id: []const u8,
-    continue_latest: bool,
+    continuation: ContinueMode,
 ) !ResumeResolution {
     if (resume_id.len > 0) {
         if (std.mem.indexOfScalar(u8, resume_id, '/') != null or std.mem.endsWith(u8, resume_id, ".wal")) {
@@ -1482,13 +1524,14 @@ fn resolveWorkspaceResumeTarget(
         return .not_found;
     }
 
-    if (continue_latest) {
+    if (continuation != .none) {
         const items = try store_mod.listSessionsInDir(io, gpa, sessions_dir);
         defer store_mod.freeSessionSummaries(gpa, items);
         if (items.len == 0) return .no_previous_for_continue;
-        const id_dup = try gpa.dupe(u8, items[0].id);
+        const index = if (continuation == .interactive) lastTuiSession(io, sessions_dir, items) orelse 0 else 0;
+        const id_dup = try gpa.dupe(u8, items[index].id);
         errdefer gpa.free(id_dup);
-        const path_dup = try gpa.dupe(u8, items[0].path);
+        const path_dup = try gpa.dupe(u8, items[index].path);
         return .{ .matched = .{ .id = id_dup, .path = path_dup } };
     }
 
@@ -1641,7 +1684,7 @@ fn execHeadlessRunWithTrace(
             lookup_sdir_owned = d;
             break :blk d;
         };
-        resume_res = try resolveWorkspaceResumeTarget(gpa, io, sdir, opts.resume_id, opts.continue_latest);
+        resume_res = try resolveWorkspaceResumeTarget(gpa, io, sdir, opts.resume_id, if (opts.continue_latest) .latest else .none);
         switch (resume_res) {
             .not_found => {
                 printResumeError(io, opts.resume_id, false);
@@ -1821,7 +1864,7 @@ fn execSessionResume(
 ) !u8 {
     const dir = try sessionDirAlloc(gpa, io, env_map, dir_path);
     defer gpa.free(dir);
-    var resolved = try resolveWorkspaceResumeTarget(gpa, io, dir, target_id, false);
+    var resolved = try resolveWorkspaceResumeTarget(gpa, io, dir, target_id, .none);
     defer resolved.deinit(gpa);
     // Prefer listed IDs. A legacy WAL may also be a bare filename with no .wal suffix.
     const target = if (resolved == .matched)
@@ -3379,7 +3422,7 @@ fn execInteractiveTuiWithTrace(
     defer gpa.free(sessions_dir);
     _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, sessions_dir, .fromMode(0o700));
 
-    var resume_res = try resolveWorkspaceResumeTarget(gpa, io, sessions_dir, opts.resume_id, opts.continue_latest);
+    var resume_res = try resolveWorkspaceResumeTarget(gpa, io, sessions_dir, opts.resume_id, if (opts.continue_latest) .interactive else .none);
     defer resume_res.deinit(gpa);
     var resume_target_opt: ?[]const u8 = null;
     var startup_notice_opt: ?[]const u8 = null;
@@ -3479,6 +3522,7 @@ fn execInteractiveTuiWithTrace(
         session.active_wal_path.len > 0;
     exit_summary.session_saved = !will_remove_empty and session.active_wal_path.len > 0;
     if (exit_summary.session_saved) {
+        rememberTuiSession(io, sessions_dir, session.active_wal_path) catch {};
         const wal_base = std.fs.path.basename(session.active_wal_path);
         const sid = if (std.mem.endsWith(u8, wal_base, ".wal"))
             wal_base[0 .. wal_base.len - ".wal".len]
@@ -6523,11 +6567,11 @@ test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial I
 
     // 1. Empty workspace -> -c reports no_previous_for_continue; --resume reports not_found
     {
-        var r_empty = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", true);
+        var r_empty = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
         defer r_empty.deinit(gpa);
         try std.testing.expect(r_empty == .no_previous_for_continue);
 
-        var r_miss = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_missing", false);
+        var r_miss = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_missing", .none);
         defer r_miss.deinit(gpa);
         try std.testing.expect(r_miss == .not_found);
     }
@@ -6549,27 +6593,48 @@ test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial I
     }
 
     {
-        var r_cont = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", true);
+        var r_cont = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
         defer r_cont.deinit(gpa);
         try std.testing.expectEqualStrings("s_1700000200_1_222", r_cont.matched.id);
 
-        var r_exact = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700000100_1_111", false);
+        // Reading an old conversation and closing it must not affect headless runs.
+        try rememberTuiSession(io, sdir, p1);
+        var r_visited = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
+        defer r_visited.deinit(gpa);
+        try std.testing.expectEqualStrings(p1, r_visited.matched.path);
+        var r_script = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .latest);
+        defer r_script.deinit(gpa);
+        try std.testing.expectEqualStrings(p2, r_script.matched.path);
+        var r_explicit = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700000200_1_222", .interactive);
+        defer r_explicit.deinit(gpa);
+        try std.testing.expectEqualStrings(p2, r_explicit.matched.path);
+
+        try rememberTuiSession(io, sdir, "unrelated/session.wal");
+        var r_local = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
+        defer r_local.deinit(gpa);
+        try std.testing.expectEqualStrings(p1, r_local.matched.path);
+        try tmp.dir.writeFile(io, .{ .sub_path = "sessions/" ++ last_tui_session, .data = "../s_1700000100_1_111.wal" });
+        var r_invalid = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", .interactive);
+        defer r_invalid.deinit(gpa);
+        try std.testing.expectEqualStrings(p2, r_invalid.matched.path);
+
+        var r_exact = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700000100_1_111", .none);
         defer r_exact.deinit(gpa);
         try std.testing.expectEqualStrings(p1, r_exact.matched.path);
 
-        var r_suffix = try resolveWorkspaceResumeTarget(gpa, io, sdir, "111", false);
+        var r_suffix = try resolveWorkspaceResumeTarget(gpa, io, sdir, "111", .none);
         defer r_suffix.deinit(gpa);
         try std.testing.expectEqualStrings("s_1700000100_1_111", r_suffix.matched.id);
 
-        var r_title = try resolveWorkspaceResumeTarget(gpa, io, sdir, "beta", false);
+        var r_title = try resolveWorkspaceResumeTarget(gpa, io, sdir, "beta", .none);
         defer r_title.deinit(gpa);
         try std.testing.expectEqualStrings("s_1700000200_1_222", r_title.matched.id);
 
-        var r_ambig = try resolveWorkspaceResumeTarget(gpa, io, sdir, "1700000", false);
+        var r_ambig = try resolveWorkspaceResumeTarget(gpa, io, sdir, "1700000", .none);
         defer r_ambig.deinit(gpa);
         try std.testing.expect(r_ambig == .ambiguous);
 
-        var r_wal = try resolveWorkspaceResumeTarget(gpa, io, sdir, p1, false);
+        var r_wal = try resolveWorkspaceResumeTarget(gpa, io, sdir, p1, .none);
         defer r_wal.deinit(gpa);
         try std.testing.expectEqualStrings("s_1700000100_1_111", r_wal.matched.id);
     }
@@ -6765,7 +6830,7 @@ test "resolveWorkspaceResumeTarget exact-ID fast path skips directory WAL scan" 
 
     // Exact session_id match with cold dir (no sessions_index.json yet) must perform 0 WAL reads
     const r0 = store_mod.walReadCount();
-    var res = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700001000_exact", false);
+    var res = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700001000_exact", .none);
     defer res.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), store_mod.walReadCount() - r0);
     try std.testing.expectEqualStrings("s_1700001000_exact", res.matched.id);

@@ -532,6 +532,29 @@ test "sanitizeTerminalText strips dangerous CSI and OSC terminal escapes" {
     try std.testing.expectEqualStrings("hello red world\n!", clean);
 }
 
+test "Tab completes every builtin with exactly one space and the cursor after it" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |focus| {
+        var h = try TestRenderHarness.init(gpa, std.testing.io, 100, 30);
+        defer h.deinit();
+        h.state.focus_layout = focus;
+        h.state.active_supports_reasoning = true;
+        for (BUILTIN_SLASH_COMMANDS) |spec| {
+            const name = if (focus and spec.id == .fork) "rewind" else spec.name;
+            const expected = try gpa.print("/{s} ", .{name});
+            defer gpa.free(expected);
+            try state_mod.insertSanitizedText(gpa, &h.state, expected[0 .. expected.len - 1]);
+            try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.tab });
+            try std.testing.expectEqualStrings(expected, h.state.composer.items);
+            try std.testing.expectEqual(expected.len, h.state.cursor);
+            try std.testing.expect(!h.state.should_quit and !h.state.isModalOpen());
+            try std.testing.expect(!isSlashPopupOpen(&h.state));
+            try std.testing.expectEqual(slashCmdHasArgPicker(spec.id), state_mod.isSlashArgPopupOpen(&h.state));
+            h.state.clearComposerDraft(gpa);
+        }
+    }
+}
+
 test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P toggle" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -974,6 +997,22 @@ test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts
     const ack_json = try std.fmt.bufPrint(&ack_buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"session_resolved\":true}}}}", .{ack_id});
     try handleRpcEvent(gpa, &state, &live_client, ack_json);
     try std.testing.expect(state.pending_approval == null);
+}
+
+test "a growing Chinese paragraph never rewinds to the space after an English word" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "API 这段中文", "API 这段中文正在生成", "API **这段中文正在生成**" }) |text| {
+        const spans = try parseInlineMarkdown(gpa, text);
+        defer gpa.free(spans);
+        const rows = try wrapSpansToWidth(gpa, spans, 12);
+        defer freeWrappedSpanRows(gpa, rows);
+        if (rows[0].len == 1) {
+            try std.testing.expectEqualStrings("API 这段中文", rows[0][0].text);
+        } else {
+            try std.testing.expectEqualStrings("API ", rows[0][0].text);
+            try std.testing.expectEqualStrings("这段中文", rows[0][1].text);
+        }
+    }
 }
 
 test "wrapSpansToWidth preserves inline styles across CJK and ASCII wraps, plus tool blocks and mouse scroll" {
@@ -5259,6 +5298,100 @@ test "P1-03: expanded live thinking + changed_files renders footer after live ta
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, footer_txt, "src/failed.zig"));
 }
 
+test "fresh ink follows a line break, leaves history alone and settles without holding text" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 20);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.is_running = true;
+    st.md.clock_override_ms = 100;
+    const ink = st.tokens().fg_primary;
+    try st.md.appendUserMessage(gpa, "stream");
+    try st.md.feedText(gpa, "history\n");
+    try st.pacer.enqueueText(gpa, "甲乙丙丁\n戊己\n");
+    try std.testing.expect(try st.pacer.stepDrain(gpa, &st.md, false));
+    try h.render();
+    const screen = &h.vx.screen;
+    const history = (try findRowContaining(gpa, screen, "history")).?;
+    const first = (try findRowContaining(gpa, screen, "甲乙丙丁")).?;
+    try std.testing.expect((try findCellAtText(gpa, screen, history, "history")).?.style.fg.eql(ink));
+    const left = (try findCellAtText(gpa, screen, first, "甲")).?.style;
+    const right = (try findCellAtText(gpa, screen, first, "丁")).?.style;
+    try std.testing.expect(!left.fg.eql(right.fg) and !right.fg.eql(ink));
+
+    st.md.clock_override_ms = 150;
+    try std.testing.expect(try st.pacer.stepDrain(gpa, &st.md, false));
+    try std.testing.expect(!st.pacer.hasPending());
+    try h.render();
+    const second = (try findRowContaining(gpa, screen, "戊己")).?;
+    try std.testing.expect(second > first);
+    const changed = (try findCellAtText(gpa, screen, first, "丁")).?.style;
+    try std.testing.expect(!changed.fg.eql(right.fg) and changed.bg.eql(right.bg));
+    try std.testing.expect(!(try findCellAtText(gpa, screen, second, "戊")).?.style.fg.eql(ink));
+    try std.testing.expect(st.pacer.glow.next_ns != 0);
+
+    st.md.clock_override_ms = 280;
+    try h.render();
+    try std.testing.expectEqual(@as(i64, 0), st.pacer.glow.next_ns);
+    try std.testing.expect((try findCellAtText(gpa, screen, first, "甲乙丙丁")).?.style.fg.eql(ink));
+    try std.testing.expect((try findCellAtText(gpa, screen, second, "戊己")).?.style.fg.eql(ink));
+}
+
+test "a stream glow never survives manual scroll, motion opt-out or transcript reset" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 20);
+    defer h.deinit();
+    const st = &h.state;
+    st.md.clock_override_ms = 100;
+    st.is_running = true;
+    try st.md.appendUserMessage(gpa, "stream");
+    for (0..3) |i| {
+        try st.pacer.enqueueText(gpa, "字");
+        try std.testing.expect(try st.pacer.stepDrain(gpa, &st.md, false));
+        try h.render();
+        try std.testing.expect(st.pacer.glow.next_ns > 0);
+        switch (i) {
+            0 => st.auto_scroll = false,
+            1 => st.shimmer_enabled = false,
+            else => st.pacer.clearRetainingCapacity(),
+        }
+        try h.render();
+        try std.testing.expectEqual(@as(i64, 0), st.pacer.glow.next_ns);
+        try std.testing.expectEqual(@as(usize, 0), st.pacer.glow.len);
+        st.auto_scroll = true;
+        st.shimmer_enabled = true;
+    }
+}
+
+test "streaming advances one stable row per paint and respects the reader's scroll position" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 60, 18);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "stream");
+    for (0..20) |_| try h.state.md.feedText(gpa, "earlier\n");
+    try h.render();
+    try std.testing.expect(h.state.pacer.columns > 0 and h.state.pacer.columns < 60);
+    try h.state.pacer.enqueueText(gpa, "a\nb\nc\nd\ne\nf\n");
+    for (0..6) |_| {
+        const before = h.state.timeline_vp.scroll_offset;
+        try std.testing.expect(try h.state.pacer.stepDrain(gpa, &h.state.md, false));
+        try h.render();
+        try std.testing.expectEqual(before + 1, h.state.timeline_vp.scroll_offset);
+    }
+    try std.testing.expect(!h.state.pacer.hasPending());
+    h.state.auto_scroll = false;
+    h.state.timeline_vp.scroll_offset = 4;
+    try h.render();
+    for (0..48) |_| try h.state.pacer.enqueueText(gpa, "more\n");
+    while (try h.state.pacer.stepDrain(gpa, &h.state.md, false)) {
+        try h.render();
+        try std.testing.expectEqual(@as(usize, 4), h.state.timeline_vp.scroll_offset);
+    }
+}
+
 test "paced text stays on the same row across stats, done and the last commit" {
     const gpa = std.testing.allocator;
     var h = try TestRenderHarness.init(gpa, std.testing.io, 100, 28);
@@ -8532,7 +8665,8 @@ fn expectIssue60ApprovalRendered(
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const row_1 = 1;")) != null);
 
     if (expect_more) {
-        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "more lines")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "还有 ")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "more lines")) == null);
         const omitted_line = try gpa.print("const row_{d} = {d};", .{ line_count, line_count });
         defer gpa.free(omitted_line);
         try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, omitted_line));
@@ -8641,7 +8775,8 @@ test "issue #60: focus_layout 87x31 13 diff lines with truncated=true or 2 hunks
         try h.render();
         try expectIssue60ApprovalRendered(gpa, &h, 901, 13, false);
         try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const row_13 = 13;")) != null);
-        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… diff truncated")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… 文件差异已截断")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "diff truncated")) == null);
     }
 
     // 2. Home (top_hdr_rows = 0): 2 hunks totaling 13 lines (6 + 7) => unified_rows == 14

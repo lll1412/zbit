@@ -3183,6 +3183,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     try flushStreamPacer(l0, state);
                     state.immediate_render_needed = true;
                     try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                    // A fast command can finish in the same event batch. Paint its
+                    // actual action first, without sleeping or delaying the tool.
+                    if (state.focus_layout) state.break_event_batch = true;
                 }
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
                 try flushStreamPacer(l0, state);

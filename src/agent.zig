@@ -10535,6 +10535,19 @@ fn extractToolDisplayTarget(
     if (std.mem.eql(u8, tool_name, "bash")) {
         if (extractJsonStrField(alloc, args_json, "command")) |cmd| {
             defer alloc.free(cmd);
+            // Keep the command in the display summary even if a working
+            // directory alone would exhaust the byte budget. Execution and
+            // approvals continue to use the original arguments.
+            const line = std.mem.trim(u8, cmd, " \t\r\n");
+            if (line.len > 72 and std.mem.startsWith(u8, line, "cd ")) {
+                if (std.mem.indexOf(u8, line, " && ")) |sep| {
+                    if (sep > 24 and std.mem.indexOfAny(u8, line[3..sep], ";&|$()<>" ++ "\x60\r\n") == null) {
+                        const preview = try alloc.print("cd …{s}", .{line[sep..]});
+                        defer alloc.free(preview);
+                        return collapseInlineWhitespaceTruncated(alloc, preview, 72);
+                    }
+                }
+            }
             return collapseInlineWhitespaceTruncated(alloc, cmd, 72);
         }
     } else if (std.mem.eql(u8, tool_name, "read") or std.mem.eql(u8, tool_name, "write") or std.mem.eql(u8, tool_name, "edit")) {
@@ -21472,6 +21485,12 @@ test "extractToolDisplayTarget formats workspace-relative paths and collapses ba
     const t_bash = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"  git status\\n  && echo ok  \"}");
     defer gpa.free(t_bash);
     try std.testing.expectEqualStrings("git status && echo ok", t_bash);
+    const long_cd = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"cd /workspace/a-long-folder/another-long-folder/project/fixtures/src && sed -n 1p example.txt\"}");
+    defer gpa.free(long_cd);
+    try std.testing.expectEqualStrings("cd … && sed -n 1p example.txt", long_cd);
+    const chained = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"cd /workspace && echo step-one && echo this-line-is-long-enough-to-truncate-at-the-end\"}");
+    defer gpa.free(chained);
+    try std.testing.expect(std.mem.startsWith(u8, chained, "cd /workspace && echo step-one") and chained.len <= 72);
 }
 
 test "switchToWal hydrates empty-tool-output session (405233 shape) and continues next turn cleanly" {

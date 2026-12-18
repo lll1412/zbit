@@ -953,11 +953,18 @@ fn emitThinkingItem(
     const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, t_stats, folded_think, tail_pending_seg != null and li == run_end, live_thought, hdr_budget, state.focus_layout);
     const hdr = try truncateUtf8ToWidth(ca, raw_hdr, hdr_budget);
     if (t_stats.any_think_active) has_active_shimmer.* = true;
+    const delegate_tail = tail_pending_seg != null;
+    const at_end = state.focus_layout and afterActivity(lines_slice, run_end) == lines_slice.len;
+    const last_thought = if (t_stats.any_think_active or delegate_tail or at_end)
+        lastNonEmptyThinkingIdx(lines_slice, li, run_end)
+    else
+        null;
     const hdr_idx = visual_rows.items.len;
     try visual_rows.append(ca, .{
         .vkind = .thinking_header,
         .turn_num = turn_num,
         .is_active = t_stats.any_think_active,
+        .progress_line = if (at_end) last_thought else null,
         .fold_key = think_fk,
         .fold_is_folded = folded_think,
         .in_group = in_group,
@@ -967,7 +974,6 @@ fn emitThinkingItem(
         .source_offset = 0,
     });
     const think_w: usize = detailWidth(state.focus_layout, in_group, card_w);
-    const delegate_tail = (tail_pending_seg != null);
     var body_rows: usize = 0;
     if (!folded_think) {
         for (lines_slice[li..run_end]) |tln| {
@@ -1025,7 +1031,7 @@ fn emitThinkingItem(
         row_cache.active_thinking.think_w = think_w;
         row_cache.active_thinking.hdr_budget = hdr_budget;
         row_cache.active_thinking.base_dur_ms = t_stats.think_dur_ms -| active_elapsed_ms;
-        row_cache.active_thinking.last_committed_thought_li = lastNonEmptyThinkingIdx(lines_slice, li, run_end);
+        row_cache.active_thinking.last_committed_thought_li = last_thought;
         row_cache.active_thinking.committed_body_rows = body_rows;
         row_cache.active_thinking.tail_open = !folded_think and delegate_tail;
     }
@@ -1071,6 +1077,7 @@ fn emitToolItem(
         .turn_num = turn_num,
         .level = child_level,
         .is_active = (st_lvl == 0),
+        .progress_line = if (state.focus_layout and !in_group and (st_lvl == 0 or afterActivity(lines_slice, out_end) == lines_slice.len)) li else null,
         .fold_key = if (st_lvl != 0 and (out_count > 0 or ln.display_json.len > 0)) tool_fk else null,
         .fold_is_folded = tool_folded,
         .in_group = in_group,
@@ -1472,6 +1479,14 @@ fn blankParagraph(line: *const RenderedLine) bool {
     return line.kind == .paragraph and std.mem.trimStart(u8, line.text, " \t\r").len == 0;
 }
 
+// Whitespace-only content between two operations has no workbench row.
+// Keep it out of tool output, thought text and the group's step count.
+fn afterActivity(lines: []const RenderedLine, end: usize) usize {
+    var i = end;
+    while (i < lines.len and blankParagraph(&lines[i])) i += 1;
+    return i;
+}
+
 fn lastKind(rows: []const VisualRow, fallback: ?VisualRowKind) ?VisualRowKind {
     return if (rows.len == 0) fallback else rows[rows.len - 1].vkind;
 }
@@ -1595,28 +1610,26 @@ fn appendTurnRows(
             // including brand-new un-newlined pending thinking if thinking placement is .grouped.
             var grouped_count: usize = 0;
             var scan_end: usize = li;
-            var scan_li: usize = li;
-            var last_item_was_think = false;
-            while (scan_li < t.end_li) {
-                const lk = lines_slice[scan_li].kind;
+            var pending_in_last_item = false;
+            while (scan_end < t.end_li) {
+                const lk = lines_slice[scan_end].kind;
                 if (lk != .thinking and lk != .tool_running and lk != .tool_ok and lk != .tool_err) break;
-                const sp = nextActivityItemEnd(lines_slice, scan_li, t.end_li);
+                const sp = nextActivityItemEnd(lines_slice, scan_end, t.end_li);
                 const pa = has_pending_thinking and sp.is_think and t.turn_num == total_turns and sp.end_li == lines_slice.len;
-                const res = resolveActivityPlacement(state, lines_slice, scan_li, sp, pa);
+                const res = resolveActivityPlacement(state, lines_slice, scan_end, sp, pa);
                 if (res.placement == .separate) break;
                 if (res.placement == .grouped) {
                     grouped_count += 1;
-                    last_item_was_think = sp.is_think;
+                    pending_in_last_item = pa;
                 }
-                scan_end = sp.end_li;
-                scan_li = sp.end_li;
+                scan_end = if (state.focus_layout) afterActivity(lines_slice[0..t.end_li], sp.end_li) else sp.end_li;
             }
 
             const pend_think_setting = state.timeline_prefs.detail.category(.thinking);
             const append_pending_think_to_group = has_pending_thinking and
                 t.turn_num == total_turns and
                 scan_end == lines_slice.len and
-                !last_item_was_think and
+                !pending_in_last_item and
                 pend_think_setting.placement == .grouped;
             if (append_pending_think_to_group) grouped_count += 1;
 
@@ -1652,10 +1665,12 @@ fn appendTurnRows(
             var total_dur_ms: u64 = 0;
             var running_tool_name: []const u8 = "";
             var running_tool_target: []const u8 = "";
+            var progress_line: ?usize = null;
 
             var cur_i = li;
             while (cur_i < scan_end) {
                 const sp = nextActivityItemEnd(lines_slice, cur_i, scan_end);
+                const next = if (state.focus_layout) afterActivity(lines_slice[0..scan_end], sp.end_li) else sp.end_li;
                 const pa = has_pending_thinking and sp.is_think and t.turn_num == total_turns and sp.end_li == lines_slice.len;
                 const res = resolveActivityPlacement(state, lines_slice, cur_i, sp, pa);
                 if (res.placement != .hidden) {
@@ -1664,6 +1679,8 @@ fn appendTurnRows(
                         const tseg: ?usize = if (pa) md.active_thinking_seg else null;
                         const ts = summarizeActivityRange(lines_slice[cur_i..sp.end_li], segs, tseg, now_ms);
                         if (ts.any_think_active) any_think_active = true;
+                        if (state.focus_layout and !any_tool_running and next == lines_slice.len)
+                            progress_line = lastNonEmptyThinkingIdx(lines_slice, cur_i, sp.end_li);
                         total_dur_ms += ts.think_dur_ms;
                         appendUniqueCat(&cats, &cat_n, "Thought");
                         const fks = thinkingFoldKeys(lines_slice, cur_i, sp.end_li, tseg, t.turn_num);
@@ -1672,6 +1689,8 @@ fn appendTurnRows(
                         }
                     } else {
                         const tln = &lines_slice[cur_i];
+                        if (state.focus_layout and (tln.kind == .tool_running or
+                            (!any_tool_running and next == lines_slice.len))) progress_line = cur_i;
                         if (tln.kind == .tool_running) {
                             any_tool_running = true;
                             running_tool_name = tln.text;
@@ -1690,7 +1709,7 @@ fn appendTurnRows(
                 } else if (pa) {
                     group_owns_pending_thinking = true;
                 }
-                cur_i = sp.end_li;
+                cur_i = next;
             }
             if (append_pending_think_to_group) {
                 var ps: ActivityRunStats = .{};
@@ -1767,6 +1786,7 @@ fn appendTurnRows(
                 .turn_num = t.turn_num,
                 .level = if (err_count > 0) 2 else if (any_active) 0 else 1,
                 .is_active = any_active,
+                .progress_line = if (append_pending_think_to_group and !any_tool_running) null else progress_line,
                 .fold_key = group_fk,
                 .fold_is_folded = group_folded,
                 .text = grp_hdr,
@@ -1794,7 +1814,7 @@ fn appendTurnRows(
                     } else if (pa) {
                         consumed_pending_thinking.* = true;
                     }
-                    emit_i = sp.end_li;
+                    emit_i = if (state.focus_layout) afterActivity(lines_slice[0..scan_end], sp.end_li) else sp.end_li;
                 }
                 if (append_pending_think_to_group) {
                     if (row_cache.roomy) try startWorkbenchBlock(ca, visual_rows, null, t.turn_num, true, .child, &.{});
@@ -2213,7 +2233,9 @@ fn stableSegmentEnd(md: *const md_mod.MarkdownStreamState, lines: []const Render
                     .tool_ok, .tool_err => {},
                     else => break,
                 }
-                cur = nextActivityItemEnd(lines, cur, lines.len).end_li;
+                // Don't freeze a group while an invisible separator can
+                // still be followed by another activity in the same group.
+                cur = afterActivity(lines, nextActivityItemEnd(lines, cur, lines.len).end_li);
             }
             return cur;
         },
@@ -2704,6 +2726,7 @@ pub fn rebuildTailRowsFor(
     body_text_w: usize,
     card_w: u16,
 ) !void {
+    if (md == &state.md) state.pacer.columns = proseWidth(state.focus_layout, card_w, body_text_w);
     const pend_kind = md.previewCurrentLine();
     if (pend_kind == .thinking) {
         const at = row_cache.active_thinking;

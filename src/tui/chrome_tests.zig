@@ -708,7 +708,7 @@ test "home centers the actual composer and restores it across commands, settings
         try std.testing.expectEqual(x + 2, h.vx.screen.cursor.col);
         try std.testing.expectEqual(y + 2, (try locate(&h, "test-model")).row);
         const path = try locate(&h, "worktree/zbit");
-        try std.testing.expectEqual(y + 4, path.row);
+        try std.testing.expectEqual(size[1] - 1, path.row);
         try std.testing.expect(!try h.screenHas("tok/s"));
         const editor = h.state.composer_rect;
         const cmd = try locate(&h, "/ 命令");
@@ -765,6 +765,27 @@ test "home centers the actual composer and restores it across commands, settings
     try std.testing.expectEqual(h.vx.screen.width - 2, h.state.composer_rect.x1);
 }
 
+test "home keeps the project and branch tails visible together on narrow screens" {
+    const branch = "feature/long-prefix/issue-中文-layout";
+    for ([_][2]u16{ .{ 26, 12 }, .{ 40, 20 }, .{ 80, 24 } }) |size| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, size[0], size[1]);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.setWorkspaceAbs("/home/projects/很长很长的工作目录/应用");
+        @memcpy(h.state.workspace_branch_buf[0..branch.len], branch);
+        h.state.workspace_branch_len = branch.len;
+        try h.render();
+        const path = try locate(&h, "应用");
+        const git = try locate(&h, "git ");
+        const suffix = try locate(&h, "layout");
+        try std.testing.expectEqual(path.row, suffix.row);
+        try std.testing.expectEqual(path.row, git.row);
+        try std.testing.expect(git.col >= path.col + 6);
+        try std.testing.expect(h.state.settings_rect.y0 < path.row);
+    }
+}
+
 test "home reads a branch from a worktree and omits detached HEAD" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -779,11 +800,15 @@ test "home reads a branch from a worktree and omits detached HEAD" {
     h.state.setWorkspaceAbs("/workspace/relay");
     h.state.loadWorkspaceBranch(io, tmp.dir);
     try h.render();
-    try std.testing.expect(try h.screenHas("/workspace/relay:feat/ui"));
+    const path = try locate(&h, "/workspace/relay");
+    const branch = try locate(&h, "git feat/ui");
+    try std.testing.expectEqual(path.row, branch.row);
+    try std.testing.expect(path.col + "/workspace/relay".len + 2 <= branch.col);
+    try std.testing.expect(branch.row > h.state.settings_rect.y0);
     try tmp.dir.writeFile(io, .{ .sub_path = "meta/HEAD", .data = "123abc\n" });
     h.state.loadWorkspaceBranch(io, tmp.dir);
     try h.render();
-    try std.testing.expect(!try h.screenHas(":feat/ui"));
+    try std.testing.expect(!try h.screenHas("feat/ui"));
 }
 
 test "focus layout: keep permissions, allow sidebar, preserve exit notice" {
@@ -1306,9 +1331,10 @@ test "command search keeps anchors, completes by mouse and returns from settings
         try std.testing.expect(rect.active and h.state.composer_rect.active);
         const config = try locate(&h, "/config");
         try clickAt(&h, config.col, config.row);
-        try std.testing.expectEqualStrings("/config", h.state.composer.items);
+        try std.testing.expectEqualStrings("/config ", h.state.composer.items);
+        try std.testing.expectEqual("/config ".len, h.state.cursor);
         try h.render();
-        try expectCompletionAnchor(&h, rect);
+        try std.testing.expect(!h.state.popup_rect.active);
         try press(&h, .{ .codepoint = vaxis.Key.enter });
         try std.testing.expect(h.state.panel.open and h.state.panel.tab == .config);
         try press(&h, .{ .codepoint = vaxis.Key.escape });
@@ -1502,8 +1528,47 @@ test "slash results keep one ASCII order across locales, actions, custom command
             try h.render();
             try press(&h, .{ .codepoint = vaxis.Key.tab });
             try std.testing.expectEqualStrings("/abc-theme ", h.state.composer.items);
+            try std.testing.expectEqual("/abc-theme ".len, h.state.cursor);
             h.state.clearComposerDraft(alloc);
         }
+    }
+}
+
+test "Tab fills the selected command and Enter activates it, including palette shortcuts" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 100, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/");
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqualStrings("/context ", h.state.composer.items);
+    try std.testing.expect(!h.state.panel.open);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.panel.open and h.state.panel.tab == .context);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/wid");
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqualStrings("/width ", h.state.composer.items);
+    try std.testing.expect(!h.state.panel.open);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.panel.timeline_nested);
+    try std.testing.expectEqual(2, h.state.panel.timeline_vp.selected);
+}
+
+test "an empty transcript while resume is pending uses the session layout" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    for ([_]bool{ true, false }) |focus| {
+        h.state.focus_layout = focus;
+        h.state.req_session_resume = 37;
+        try h.render();
+        try std.testing.expect(!h.state.isWelcomeVisible());
+        try std.testing.expect(try h.screenHas(if (focus) "正在恢复会话" else "Resuming session"));
+        try std.testing.expect(!try h.screenHas("████"));
+        h.state.req_session_resume = null;
+        try std.testing.expect(h.state.isWelcomeVisible());
     }
 }
 
@@ -2505,7 +2570,8 @@ test "header actions and command completion follow the visible controls in both 
         try mouseAt(&h, row.col, row.row, .motion);
         try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
         try clickAt(&h, row.col, row.row);
-        try std.testing.expectEqualStrings("/theme", h.state.composer.items);
+        try std.testing.expectEqualStrings("/theme ", h.state.composer.items);
+        try std.testing.expect(state_mod.isSlashArgPopupOpen(&h.state));
         try std.testing.expect(!h.state.panel.open);
     }
 }
@@ -3786,7 +3852,107 @@ test "UX metrics: composer and status rows never move while streaming, scrollbac
     }
 }
 
-// `PendingApproval.args_buf` holds 256 bytes, so 120-col layouts never reach the four-row cap here.
+test "command approval separates scope and command once, including after fullscreen and language changes" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 88, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    uxSetLang(&h, false);
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":7,"tool_name":"bash","is_escalation":true,
+        \\ "args_summary":"[cwd: . -> /work] folder] [extra_write_roots: /tmp/data, /tmp/bin, /tmp/cache] printf demo",
+        \\ "reason":"bash requested extra_write_roots: [/tmp/data, /tmp/bin, /tmp/cache]",
+        \\ "preview":{"kind":"command","cwd":".","extra_write_roots":["/tmp/data","/tmp/bin","/tmp/cache"],
+        \\ "text":"[cwd: .]\n[extra_write_roots: /tmp/data, /tmp/bin, /tmp/cache]\nprintf demo"}}
+    );
+    for (0..3) |step| {
+        try h.render();
+        for ([_][]const u8{ "工作目录", ". → /work] folder", "额外写入", "执行命令", "/tmp/data", "/tmp/bin", "/tmp/cache", "printf demo" }) |needle| {
+            var count: usize = 0;
+            for (0..h.vx.screen.height) |r| {
+                const row = try uxRow(&h, @intCast(r));
+                defer gpa.free(row);
+                count += std.mem.count(u8, row, needle);
+            }
+            try std.testing.expectEqual(@as(usize, 1), count);
+        }
+        for ([_][]const u8{ "extra_write_roots", "bash requested", "[cwd:", "$ command", "t 布局", "←→ 平移", "[a]" }) |raw| {
+            try std.testing.expect(!try h.screenHas(raw));
+        }
+        if (step == 1) {
+            try std.testing.expect(try h.screenHas("f/Esc 返回"));
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expectEqual(state_mod.ModalSubmitState.pending, h.state.pending_approval.?.submit_state);
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+        } else {
+            try std.testing.expect(try h.screenHas("仅允许一次"));
+            try std.testing.expect(try h.screenHas("拒绝并说明原因"));
+            try press(&h, .{ .codepoint = 't' });
+            try std.testing.expect(!h.state.approval_preview.split_toggled);
+            if (step == 0) try press(&h, .{ .codepoint = 'f' });
+        }
+    }
+    uxSetLang(&h, true);
+    try h.render();
+    try std.testing.expect(try h.screenHas("Write to"));
+    try std.testing.expect(try h.screenHas("Command"));
+    try std.testing.expect(!try h.screenHas("额外写入"));
+}
+
+test "short approval cards retain scope, command and denial with an explicit full-screen path" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 30, 16);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    uxSetLang(&h, false);
+    try h.state.md.appendUserMessage(gpa, "test");
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":8,"tool_name":"bash","is_escalation":true,
+        \\ "preview":{"kind":"command","extra_write_roots":["/data","/bin","/cache","/more","/last"],
+        \\ "text":"printf a-very-long-argument"}}
+    );
+    try h.render();
+    for ([_][]const u8{ "额外写入", "执行命令", "printf…", "还有", "f 全屏", "[n] 拒绝" }) |s|
+        try std.testing.expect(try h.screenHas(s));
+    try press(&h, .{ .codepoint = 'f' });
+    try h.render();
+    try std.testing.expect(try h.screenHas("/last"));
+    try std.testing.expect(try h.screenHas("f/Esc 返回"));
+}
+
+test "approval messages show risks, custom reasons and fallback details without internal labels" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 84, 26);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    uxSetLang(&h, false);
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":1,"tool_name":"bash","is_escalation":true,
+        \\ "reason":"bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)",
+        \\ "preview":{"kind":"command","sandbox_unrestricted":true,"text":"[sandbox_unrestricted: true]\nprintf demo","truncated":true}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("在系统沙箱外执行"));
+    try std.testing.expect(try h.screenHas("命令预览已截断"));
+    try std.testing.expect(!try h.screenHas("sandbox_unrestricted"));
+    const Case = struct { tool: []const u8, summary: []const u8, reason: []const u8, shown: []const u8, hidden: []const u8 };
+    for ([_]Case{
+        .{ .tool = "bash", .summary = "[extra_write_roots: /logs] printf demo", .reason = "bash requested extra_write_roots: [/logs]", .shown = "/logs", .hidden = "extra_write_roots" },
+        .{ .tool = "bash", .summary = "printf demo", .reason = "OS sandbox unavailable; approve unsandboxed one-shot fallback", .shown = "系统沙箱不可用", .hidden = "fallback" },
+        .{ .tool = "bash", .summary = "printf demo", .reason = "Custom hook policy", .shown = "Custom hook policy", .hidden = "系统沙箱不可用" },
+        .{ .tool = "step_checkpoint", .summary = "{}", .reason = "reached step checkpoint; allow (+50 steps) or deny to stop", .shown = "增加 50 步", .hidden = "{}" },
+        .{ .tool = "mcp_search", .summary = "{\"query\":\"logs\",\"refresh\":true,\"server\":\"demo\"}", .reason = "discover and refresh MCP server tools", .shown = "demo · 搜索“logs”", .hidden = "refresh" },
+        .{ .tool = "job", .summary = "{\"action\":\"kill\",\"job_id\":\"one\"}", .reason = "terminate background job", .shown = "任务 one", .hidden = "job_id" },
+        .{ .tool = "job", .summary = "{\"action\":\"kill\",\"job_id\":\"one\",\"other\":true}", .reason = "terminate background job", .shown = "\"other\":true", .hidden = "任务 one" },
+    }) |case| {
+        h.state.clearAllInteractions(gpa);
+        try h.state.enqueueApproval(gpa, state_mod.PendingApproval.init(2, case.tool, case.summary, true, case.reason), null);
+        try h.render();
+        try std.testing.expect(try h.screenHas(case.shown));
+        try std.testing.expect(!try h.screenHas(case.hidden));
+    }
+}
+
 test "approval target wraps within the rows the terminal leaves and marks a cut with an ellipsis" {
     const gpa = std.testing.allocator;
     for ([_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 } }) |sz| {
@@ -4241,11 +4407,11 @@ test "workbench keeps one anchored status through first token, thinking, text an
         try h.state.md.feedThinking(gpa, "first");
         h.state.shimmer_phase = 1;
         try h.render();
-        try std.testing.expectEqual(mark, try locate(&h, "⠙ 思考中"));
+        try std.testing.expectEqual(mark, try locate(&h, "⠙ 思考中 first"));
         try h.state.md.feedThinking(gpa, " line\nmore");
         h.state.shimmer_phase = 2;
         try h.render();
-        try std.testing.expectEqual(mark, try locate(&h, "⠹ 思考中"));
+        try std.testing.expectEqual(mark, try locate(&h, "⠹ 思考中 more"));
         try std.testing.expect(!try h.screenHas("first"));
         h.state.decode_start_ms = 1;
         try h.state.md.feedText(gpa, "正文");
@@ -4454,6 +4620,82 @@ test "workbench turns stay visible and prompt padding matches the text even when
     }
 }
 
+test "compact live steps replace one row across newlines, fast commands, waiting and the final answer" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 36, 80 }) |cols| {
+        var h = try Harness.init(gpa, std.testing.io, cols, 28);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.is_running = true;
+        const md = &st.md;
+        try md.appendUserMessage(gpa, "检查");
+        try h.render();
+        const anchor = try locate(&h, "⠋");
+        const height = st.row_cache.last_total_rows;
+        try md.feedThinking(gpa, "先看");
+        try h.render();
+        const misses = st.row_cache.misses;
+        try md.feedThinking(gpa, "目录");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "⠋ 思考中 先看目录"));
+        try std.testing.expectEqual(misses, st.row_cache.misses);
+        try md.feedThinking(gpa, "\n\n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "⠋ 思考中 先看目录"));
+        for (0..500) |_| try md.feedThinking(gpa, "长行");
+        try md.feedThinking(gpa, "终点\tA");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "⠋ 思考中 …"));
+        try std.testing.expectEqual(anchor.row, (try locate(&h, "终点 A")).row);
+        try std.testing.expect(!try h.screenHas("先看目录"));
+        try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+        // Usage closes the segment just before the tool start.
+        try md.flushPending(gpa);
+        try h.render();
+        try std.testing.expectEqual(anchor.row, (try locate(&h, "终点 A")).row);
+        try std.testing.expect(!try h.screenHas("✓"));
+        try md.feedText(gpa, "\n \n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "⠋ 思考中 …"));
+        try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+
+        for ([_][]const u8{ "ls", "sed" }) |name| {
+            const command = try gpa.print("cd /workspace/very-long-folder/temporary-file-fixture/subdirectory/src && {s}", .{name});
+            defer gpa.free(command);
+            try md.appendToolStartWithTarget(gpa, name, "bash", command);
+            try h.render();
+            try std.testing.expectEqual(anchor, try locate(&h, "⠋ 执行命令 cd … &&"));
+            try std.testing.expectEqual(anchor.row, (try locate(&h, name)).row);
+            try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+            try md.appendToolEndWithTarget(gpa, name, "bash", command, false, "ok");
+            try h.render();
+            try std.testing.expectEqual(anchor, try locate(&h, "⠋ 等待回复 cd … &&"));
+            try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+            try md.feedText(gpa, "\n");
+            try h.render();
+            try std.testing.expectEqual(anchor, try locate(&h, "⠋ 等待回复 cd … &&"));
+        }
+        try md.feedThinking(gpa, "检查结果\n\n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "⠋ 思考中 检查结果"));
+        try md.feedThinking(gpa, "整理");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "⠋ 思考中 整理"));
+        try std.testing.expect(!try h.screenHas("检查结果"));
+        try std.testing.expectEqual(height, st.row_cache.last_total_rows);
+        try md.feedText(gpa, "正文");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "✓ 已完成 4 步"));
+        try std.testing.expectEqual(anchor.row + 2, (try locate(&h, "正文")).row);
+        try md.feedText(gpa, "\n\n");
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "✓ 已完成 4 步"));
+        try std.testing.expect(!try h.screenHas("⠋"));
+    }
+}
+
 test "workbench keeps grouped actions anchored and never reintroduces a waiting row" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 80, 28);
@@ -4482,10 +4724,11 @@ test "workbench keeps grouped actions anchored and never reintroduces a waiting 
     try h.render();
     try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
     try h.render();
-    try std.testing.expectEqual(mark, try locate(&h, "✓ 已完成 2 步"));
-    try std.testing.expect(!try h.screenHas("●"));
+    try std.testing.expectEqual(mark, try locate(&h, "● 等待回复 src/file.zig"));
     try h.state.md.feedText(gpa, "读完");
     try h.render();
+    try std.testing.expectEqual(mark, try locate(&h, "✓ 已完成 2 步"));
+    try std.testing.expect(!try h.screenHas("●"));
     const answer = try locate(&h, "读完");
     try std.testing.expectEqual(mark.row + 2, answer.row);
     try h.state.md.feedText(gpa, "了。\n");

@@ -134,7 +134,12 @@ pub fn runWithOptions(
 
     try vx.enterAltScreen(tty.writer());
     vx.setBracketedPaste(tty.writer(), true) catch {};
-    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    // Request colors in the same round trip as terminal identification.
+    if (!no_color) {
+        vx.queryColor(tty.writer(), .cursor) catch {};
+        vx.queryColor(tty.writer(), .bg) catch {};
+    }
+    try queryTerminal(&vx, tty.writer());
     // Keep both RGB and indexed SGR in the semicolon form.
     vx.sgr = .legacy;
     try setTerminalMouse(&vx, tty.writer(), true);
@@ -142,12 +147,7 @@ pub fn runWithOptions(
         tty.writer().writeAll("\x1b[?1004l") catch {};
         tty.writer().flush() catch {};
     }
-    // Query the user's cursor before the first themed frame can change it.
-    if (!no_color) {
-        vx.queryColor(tty.writer(), .cursor) catch {};
-        if (vx.caps.color_scheme_updates) vx.subscribeToColorSchemeUpdates(tty.writer()) catch {};
-        vx.queryColor(tty.writer(), .bg) catch {};
-    }
+    if (!no_color and vx.caps.color_scheme_updates) vx.subscribeToColorSchemeUpdates(tty.writer()) catch {};
     if (tty.getWinsize()) |ws| {
         resizeScreen(l0, &vx, ws) catch {};
     } else |_| {}
@@ -210,11 +210,17 @@ pub fn runWithOptions(
             }
         }
     }
-    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.frame_deadline_ns, &state.tick_pending, &state.ticker_wake });
-
-    try renderFrame(l0, &vx, tty.writer(), &state);
+    // Drain startup events before publishing the first frame. Arm the normal
+    // ticker once so a missing color report or slow replay cannot stall it.
     var last_render_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
-    updateFrameTicker(&state, last_render_ns);
+    // A system-themed transcript also needs the remote terminal's background
+    // for its message blocks. The first ready batch bypasses this limit.
+    const budget_ms: i96 = if (state.req_session_resume != null and state.usesTerminalBackground()) 200 else 100;
+    const first_deadline = last_render_ns + budget_ms * std.time.ns_per_ms;
+    var first_frame = true;
+    state.frame_deadline_ns.store(@intCast(first_deadline), .release);
+    state.ticker_active.store(true, .release);
+    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.frame_deadline_ns, &state.tick_pending, &state.ticker_wake });
 
     var ui_trace: UiTelemetryTracker = .{};
     var last_mem_pub_ns: i96 = 0;
@@ -260,9 +266,20 @@ pub fn runWithOptions(
             state.immediate_render_needed = true;
         }
         const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        if (first_frame) {
+            if (deferred_mouse == null and !state.should_quit and now_ns < first_deadline and waitingForFirstFrame(&state)) {
+                // Transcript hydration stops the streaming ticker. The first
+                // frame still needs its deadline if the terminal stays silent.
+                if (!state.ticker_active.swap(true, .acq_rel)) state.wakeTicker();
+                continue;
+            }
+            first_frame = false;
+            state.immediate_render_needed = true;
+        }
         const paced = needsPacedFrame(&state);
         const frame_due = paced and (now_ns - last_render_ns) >= state.frame_pacing.interval();
-        if (state.immediate_render_needed or frame_due) {
+        const fade_due = state.pacer.glow.next_ns != 0 and now_ns >= state.pacer.glow.next_ns;
+        if (state.immediate_render_needed or frame_due or fade_due) {
             // Only one drain per eligible frame, never one per RPC or timer wake.
             // An early keyboard paint must not postpone a pending stream forever.
             if (frame_due) _ = try state.pacer.stepDrain(l0, &state.md, state.frame_pacing.slow);
@@ -273,7 +290,8 @@ pub fn runWithOptions(
             try renderFrame(l0, &vx, tty.writer(), &state);
             const render_end_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
             if (frame_due) state.frame_pacing.observe(render_end_ns - now_ns);
-            if (frame_due or !paced) last_render_ns = now_ns;
+            // A color-only paint must not push back delivery of the next delta.
+            if (frame_due or (!paced and !fade_due)) last_render_ns = now_ns;
             state.immediate_render_needed = false;
             state.paced_dirty = false;
             ui_trace.flushAfterRender(io, render_start_ns, render_end_ns);
@@ -982,6 +1000,40 @@ const AppEvent = union(enum) {
     color_scheme: vaxis.Color.Scheme,
 };
 
+fn waitingForFirstFrame(state: *const TuiAppState) bool {
+    return state.req_session_resume != null or state.req_config_get != null or
+        (state.usesTerminalBackground() and state.chrome.system_bg == null);
+}
+
+fn queryTerminal(vx: *vaxis.Vaxis, tty: *std.Io.Writer) !void {
+    // Some terminals print the payload of an unsupported graphics APC at
+    // (0,0). Conceal the probes and clear their cells in the same write,
+    // before vaxis waits for replies. Keep the actual graphics negotiation.
+    const Probe = struct {
+        writer: std.Io.Writer,
+        tty: *std.Io.Writer,
+
+        fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            const ctl = vaxis.ctlseqs;
+            const bytes = w.buffered();
+            if (std.mem.indexOf(u8, bytes, ctl.kitty_graphics_query) != null) {
+                try self.tty.writeAll(ctl.sync_set ++ ctl.hide_cursor ++ "\x1b[8m");
+                try self.tty.writeAll(bytes);
+                try self.tty.writeAll(ctl.sgr_reset ++ ctl.home ++ ctl.erase_below_cursor ++ ctl.sync_reset);
+            } else try self.tty.writeAll(bytes);
+            w.end = 0;
+            try self.tty.flush();
+        }
+    };
+    var buf: [1024]u8 = undefined;
+    var probe: Probe = .{
+        .writer = .{ .buffer = &buf, .vtable = &.{ .drain = std.Io.Writer.fixedDrain, .flush = Probe.flush } },
+        .tty = tty,
+    };
+    try vx.queryTerminal(&probe.writer, .fromSeconds(1));
+}
+
 /// Writes a queued OSC 9 / BEL notification (only ever queued while the terminal is unfocused).
 fn flushPendingNotify(tty_w: *std.Io.Writer, state: *TuiAppState) void {
     const kind = state.chrome.pending_notify orelse return;
@@ -1061,6 +1113,8 @@ fn applyPendingResizeCore(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAp
     const ws = state.pending_resize orelse return null;
     try resizeScreen(l0, vx, ws);
     state.pending_resize = null;
+    // A reflow changes the transcript coordinates of the tinted cells.
+    state.pacer.glow = .{};
     // Never turn a press on the old layout into a click on a different target.
     state.clearMousePress();
     return ws;
@@ -1560,7 +1614,7 @@ fn needsPacedFrame(state: *const TuiAppState) bool {
 // the active flag before this check and swallow the idle-to-active wakeup.
 fn updateFrameTicker(state: *TuiAppState, last_render_ns: i96) void {
     // New stream fragments and resize reports share the next deadline.
-    const deadline: i64 = if (needsPacedFrame(state)) @intCast(last_render_ns + state.frame_pacing.interval()) else 0;
+    const deadline: i64 = if (needsPacedFrame(state)) @intCast(last_render_ns + state.frame_pacing.interval()) else state.pacer.glow.next_ns;
     const need_anim = state.motion() and (state.shimmer_active.load(.acquire) or state.is_running or state.pendingAction() != null);
     const need_elapsed = state.is_running or state.md.hasActiveActivity();
     const next_active = deadline != 0 or need_anim or need_elapsed;
@@ -1757,7 +1811,9 @@ test "resize: coalesce cells, preserve terminal shapes and remain idle on duplic
     queueResize(&vx, &state, small);
     queueResize(&vx, &state, final);
     try std.testing.expect(sameGrid(&vx, home));
+    state.pacer.glow.next_ns = 100;
     try applyPendingResize(gpa, &vx, &state);
+    try std.testing.expectEqual(@as(i64, 0), state.pacer.glow.next_ns);
     try std.testing.expect(sameGrid(&vx, final) and vx.refresh);
     try std.testing.expect(vx.screen_last.mouse_shape == .text and vx.screen_last.cursor_shape == .beam_blink);
     updateFrameTicker(&state, 0);

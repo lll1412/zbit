@@ -657,6 +657,76 @@ class BackgroundScreen(VirtualScreen):
                 self.backgrounds[self.r][col] = self.bg
 
 
+def check_resume_on_exit(root: Path, env: dict[str, str], port: int) -> None:
+    """Reopening an older conversation and reading it is sufficient for the next -c."""
+    ws = root / "continue"
+    ws.mkdir()
+    local = dict(env, ZBIT_CONFIG_DIR=str(root / "continue-config"), ZBIT_ENDPOINT=f"http://127.0.0.1:{port}/focus")
+    local.pop("ZBIT_FOCUS", None)
+
+    def sessions():
+        return json.loads(run_cli(["session", "list", "--json"], ws, local))["sessions"]
+
+    run_cli(["run", "older-orange"], ws, local)
+    older, = sessions()
+    run_cli(["run", "newer-green"], ws, local)
+    older_path = Path(older["path"])
+    stamp = time.time() - 120
+    os.utime(older_path, (stamp, stamp))
+    assert sessions()[0]["id"] != older["id"]
+
+    def visit(args, expected, *, answer_color=True):
+        terminal = PtySession(ws, local, 80, 24, extra_args=args)
+        try:
+            if answer_color:
+                terminal.wait_for(lambda s: b"\x1b]11;?" in s.raw_bytes, desc="startup background query")
+                if args == ["-c"]:
+                    terminal.write(b"z")  # Input during startup must survive the first paint.
+                # Let the local transcript arrive ahead of a remote terminal's reply.
+                terminal.drain(.025)
+                terminal.write(b"\x1b]11;rgb:f9f9/f9f9/f7f7\x1b\\")
+            terminal.wait_for(lambda s: expected in s.full_text(), desc=f"{args}: {expected}")
+            terminal.drain(.04)
+            replay = BackgroundScreen(80, 24)
+            colors = []
+            for frame in terminal.screen.raw_bytes.split(b"\x1b[?2026l")[:-1]:
+                # This emulator prints unknown APC payloads like a legacy terminal.
+                # Neither those nor library diagnostics may escape a frame.
+                before, sync, draw = frame.partition(b"\x1b[?2026h")
+                previous = replay.full_text()
+                replay.feed(before, lambda _: None)
+                assert replay.full_text() == previous, "visible output outside a startup frame"
+                replay.feed(sync + draw + b"\x1b[?2026l", lambda _: None)
+                assert "Gi=1,a=q" not in replay.full_text()
+                if args:
+                    assert "████" not in replay.full_text(), "welcome logo flashed before resume"
+                    if answer_color:
+                        assert "正在恢复会话" not in replay.full_text() and "Resuming session" not in replay.full_text()
+                    for row in range(24):
+                        col = replay.row_text(row).find(expected)
+                        if col >= 0:
+                            colors.append(replay.backgrounds[row][col])
+                            break
+            if args and answer_color:
+                assert colors and colors[0] is not None and len(set(colors)) == 1, colors
+            if args == ["-c"]:
+                assert "› z" in terminal.screen.full_text()
+                terminal.write(b"\x01\x0b")
+                terminal.wait_for(lambda s: "› z" not in s.full_text(), desc="clear early input")
+            terminal.close_and_assert_clean()
+        finally:
+            if terminal.proc.poll() is None:
+                terminal.proc.kill()
+                terminal.proc.wait()
+
+    visit(["--resume", older["id"]], "older-orange")
+    visit([], "问点什么")  # Empty launches must not displace a saved session.
+    visit(["-c"], "older-orange")
+    assert len(sessions()) == 2
+    older_path.unlink()
+    visit(["--continue"], "newer-green", answer_color=False)  # No OSC 11 support.
+
+
 def check_apple_terminal(root: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
     for indexed in (False, True):
         ws = root / ("apple-256" if indexed else "apple-rgb")
@@ -877,6 +947,18 @@ def main() -> int:
                 assert "深色" in dock.screen.full_text() and "dark" not in dock.screen.full_text()
                 dock.write(b"\x1b")
                 dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "设置 / 主题" not in s.full_text(), timeout=4, desc="close theme search")
+                # A blank terminal cell alone cannot prove Tab inserted a space.
+                # Type a marker to expose the real separator and cursor position.
+                for prefix, name in (("the", "theme"), ("conf", "config"), ("qui", "quit")):
+                    dock.write(f"/{prefix}\tX".encode())
+                    dock.wait_for(lambda s: home_query(s, f"/{name} X"), desc=f"Tab leaves one space after /{name}")
+                    dock.write(b"\x01\x0b")
+                    dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), desc="clear completion")
+                dock.write(b"/the\t")
+                dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
+                              and "Enter 应用" in s.full_text(), timeout=4, desc="Tab opens theme choices in one step")
+                dock.write(b"\x01\x0b")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), desc="clear completed theme")
                 dock.write(b"/theme ")
                 dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
                               and "Enter 应用" in s.full_text(), timeout=4, desc="anchored theme preview")
@@ -1514,6 +1596,7 @@ def main() -> int:
 
         check_focus_content(tmp_root, env, port, mock_state)
         check_apple_terminal(tmp_root, env, port, mock_state)
+        check_resume_on_exit(tmp_root, env, port)
         check_subagent_e2e(tmp_root, env, port, mock_state)
         print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")
         return 0

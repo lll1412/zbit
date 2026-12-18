@@ -385,6 +385,9 @@ pub const VisualRow = struct {
     links: []const DetectedLink = &.{},
     /// Structured tool header data or the aggregate +/- counts of a changed-files row.
     tool_meta: ?ToolRowMeta = null,
+    /// Index in this transcript, never a pointer into the growable line buffer.
+    /// The running tool or the last visible step in the current activity group.
+    progress_line: ?usize = null,
     subagent_meta: ?SubagentRowMeta = null,
     has_review_diff: bool = false,
     /// `.code_open`: total source lines in block; `.code_line`: 1-based line number (0 = wrapped continuation).
@@ -895,11 +898,39 @@ pub const FramePacing = struct {
     }
 };
 
+/// Short-lived foreground accents in transcript coordinates. They own no
+/// text and are never part of the stream queue or its completion condition.
+pub const StreamGlow = struct {
+    pub const Band = struct { row: usize, left: u16, right: u16, at_ms: i64 };
+    bands: [8]Band = undefined,
+    len: usize = 0,
+    edge: ?struct { row: usize, col: u16 } = null,
+    fresh: bool = false,
+    next_ns: i64 = 0,
+
+    pub fn add(self: *StreamGlow, row: usize, left: u16, right: u16, now: i64) void {
+        var start = left;
+        if (self.edge) |prev| {
+            if (prev.row == row) start = @max(start, prev.col);
+        }
+        self.edge = .{ .row = row, .col = right };
+        if (right <= start) return;
+        if (self.len == self.bands.len) {
+            std.mem.copyForwards(Band, self.bands[0 .. self.len - 1], self.bands[1..]);
+            self.len -= 1;
+        }
+        self.bands[self.len] = .{ .row = row, .left = @max(start, right -| 20), .right = right, .at_ms = now };
+        self.len += 1;
+    }
+};
+
 pub const StreamPacer = struct {
     pub const compact_threshold: usize = 4096;
     smooth: bool = true,
-    // Keep a stable stride through a burst. A partial final line is committed
-    // only after its last visible slice, even when stats and done arrive together.
+    glow: StreamGlow = .{},
+    // Last measured prose width. This is a pacing hint only, never a wrap point.
+    columns: usize = 80,
+    // Display cells per paint, reset when the queue drains.
     stride: usize = 0,
     finish: enum { none, boundary, completed } = .none,
 
@@ -914,6 +945,7 @@ pub const StreamPacer = struct {
     }
 
     pub fn clearRetainingCapacity(self: *StreamPacer) void {
+        self.glow = .{};
         self.stride = 0;
         self.finish = .none;
         self.text_buf.clearRetainingCapacity();
@@ -956,21 +988,65 @@ pub const StreamPacer = struct {
         return self.think_buf.capacity + self.text_buf.capacity;
     }
 
-    // At 60 Hz reveal two graphemes per frame for short deltas and spread a
-    // burst over at most twelve frames. Keep the same time budget at 30 Hz.
-    fn sliceLen(self: *StreamPacer, remaining: []const u8, slow: bool) usize {
-        self.stride = @max(self.stride, (remaining.len + 11) / 12);
+    // A completed row can be committed in one paint. When there are more
+    // rows than ticks left, commit the excess together once. Keep the tail
+    // moving one row at a time instead of jumping several rows on every tick.
+    fn sliceLen(self: *StreamPacer, remaining: []const u8, slow: bool, fast: bool) usize {
         const scale: usize = if (slow) 2 else 1;
-        const target = self.stride * scale;
-        if (target >= remaining.len) return remaining.len;
-        var iter = vaxis.unicode.graphemeIterator(remaining);
-        var count: usize = 0;
-        while (iter.next()) |g| {
-            count += 1;
-            const end = g.start + g.len;
-            if (count >= 2 * scale and end >= target) return end;
+        const ticks: usize = (if (self.finish != .none or fast) @as(usize, 6) else 12) / scale;
+        // The renderer halves the frame rate under sustained load. Cover two
+        // ordinary ticks then, keeping the same catch-up budget in wall time.
+        const width = @max(self.columns, 1) * scale;
+        // Walk only the newest rows. Include soft wraps in the budget, even
+        // when the producer combines the last paragraph and done in one event.
+        var head_len = remaining.len;
+        var available = ticks;
+        while (true) {
+            const end = head_len - @as(usize, @intFromBool(remaining[head_len - 1] == '\n'));
+            const nl = std.mem.lastIndexOfScalar(u8, remaining[0..end], '\n') orelse break;
+            const cols = theme.utf8DisplayWidth(remaining[nl + 1 .. end]);
+            available -|= @max(1, (cols + width - 1) / width);
+            head_len = nl + 1;
+            if (available <= 1) {
+                self.stride = 0;
+                return head_len;
+            }
         }
-        return remaining.len;
+
+        const head = remaining[0..head_len];
+        const cells = theme.utf8DisplayWidth(head);
+        if (head[head.len - 1] == '\n' and cells <= width and
+            (head_len < remaining.len or fast or cells <= 8 * scale))
+        {
+            self.stride = 0;
+            return head_len;
+        }
+
+        // Finish short replies quickly while allowing one paint per wrapped row.
+        const frames = if (self.finish == .none) available else @min(available, (ticks + 1) / 2);
+        const base: usize = if (fast) 8 else 4;
+        self.stride = @min(width, @max(self.stride, base * scale, (cells + frames - 1) / frames));
+        const target = @max(self.stride, cells -| width * (available - 1));
+        if (cells <= target) return head_len;
+        var iter = vaxis.unicode.graphemeIterator(head);
+        var used: usize = 0;
+        while (iter.next()) |g| {
+            const end = g.start + g.len;
+            used += theme.utf8DisplayWidth(head[g.start..end]);
+            if (used < target) continue;
+            // Avoid revealing a short fragment just before the word wraps.
+            // Bound the lookahead for identifiers, paths and unbroken text.
+            if (!fast and std.ascii.isAlphanumeric(head[end - 1])) {
+                var start = g.start;
+                while (start > 0 and end - start < 16 and std.ascii.isAlphanumeric(head[start - 1])) start -= 1;
+                var stop = end;
+                while (stop < head.len and stop - start < 16 and std.ascii.isAlphanumeric(head[stop])) stop += 1;
+                if (used + (stop - end) <= width and
+                    (stop == head.len or head[stop] == ' ' or head[stop] == '\n')) return stop;
+            }
+            return end;
+        }
+        return head_len;
     }
 
     pub fn stepDrain(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState, slow: bool) !bool {
@@ -983,8 +1059,9 @@ pub const StreamPacer = struct {
         const buf = if (thinking) &self.think_buf else &self.text_buf;
         const head = if (thinking) &self.think_head else &self.text_head;
         const remaining = buf.items[head.*..];
-        const slice = remaining[0..self.sliceLen(remaining, slow)];
+        const slice = remaining[0..self.sliceLen(remaining, slow, thinking or md.in_code_fence)];
         if (thinking) try md.feedThinking(alloc, slice) else try md.feedText(alloc, slice);
+        if (!thinking) self.glow.fresh = true;
         head.* += slice.len;
         compactIfNeeded(buf, head);
         if (buf.items.len == 0) self.stride = 0;
@@ -1012,6 +1089,7 @@ pub const StreamPacer = struct {
     }
 
     pub fn flushAll(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
+        self.glow = .{};
         try self.flushThinking(alloc, md);
         if (self.text_head < self.text_buf.items.len) {
             try md.feedText(alloc, self.text_buf.items[self.text_head..]);
@@ -1203,6 +1281,12 @@ test "PendingApproval keeps long targets whole up to 1 KiB and marks the cut wit
 /// Preview (diff or full command) attached to the current approval request. Owns its own arena;
 /// matched to a PendingApproval by `approval_id`, so stale data is ignored once the approval changes.
 pub const ApprovalPreview = struct {
+    pub const CommandRow = struct {
+        label: []const u8 = "",
+        text: []const u8,
+        kind: enum { command, directory, permission, notice },
+        continued: bool = false,
+    };
     alloc: ?std.mem.Allocator = null,
     arena: ?std.heap.ArenaAllocator = null,
     approval_id: u64 = 0,
@@ -1217,6 +1301,7 @@ pub const ApprovalPreview = struct {
     // Cached diff/command layout so shimmer/scroll frames do not recompute LCS DP
     layout_arena: ?std.heap.ArenaAllocator = null,
     layout_valid: bool = false,
+    layout_lang: theme.Language = .en,
     layout_split: bool = false,
     layout_width: usize = 0,
     layout_max_rows: usize = 0,
@@ -1227,7 +1312,7 @@ pub const ApprovalPreview = struct {
     layout_removed: usize = 0,
     layout_new_file: bool = false,
     layout_diff: diff_mod.Layout = .{},
-    layout_cmd: []const []const u8 = &.{},
+    layout_cmd: []const CommandRow = &.{},
     layout_rows: usize = 0,
     layout_hits: usize = 0,
 
@@ -2145,7 +2230,7 @@ pub const TuiAppState = struct {
     }
 
     pub fn isWelcomeVisible(self: *const TuiAppState) bool {
-        return self.md.lines.items.len == 0 and self.md.line_buf.items.len == 0 and !self.is_running;
+        return self.req_session_resume == null and self.md.lines.items.len == 0 and self.md.line_buf.items.len == 0 and !self.is_running;
     }
 
     pub fn sessionsNextCursor(self: *const TuiAppState) []const u8 {
@@ -4186,8 +4271,14 @@ pub const CommandMenu = struct {
     items: [BUILTIN_SLASH_COMMANDS.len + 32 + 3 + comp.ConfigFieldId.count + discoverable.len + timeline_options.len]Item = undefined,
     len: usize = 0,
 
+    // Palette-only actions such as /files still need an exact match on Enter
+    // after Tab has written the separator. Leave multi-word searches intact.
+    fn matchesName(item: Item, q: []const u8) bool {
+        return std.mem.eql(u8, item.name, std.mem.trimEnd(u8, q, " "));
+    }
+
     fn rank(item: Item, q: []const u8) u8 {
-        if (std.mem.eql(u8, item.name, q)) return 0;
+        if (matchesName(item, q)) return 0;
         if (std.ascii.eqlIgnoreCase(item.name, q)) return 1;
         if (item.action == .builtin) {
             const spec = BUILTIN_SLASH_COMMANDS[@backingInt(item.action.builtin)];
@@ -4226,7 +4317,7 @@ pub const CommandMenu = struct {
     }
 
     fn add(self: *CommandMenu, item: Item, q: []const u8, extra: []const u8) void {
-        if (q.len > 0 and !containsAsciiIgnoreCase(item.name, q) and !containsAsciiIgnoreCase(item.label, q) and
+        if (q.len > 0 and !matchesName(item, q) and !containsAsciiIgnoreCase(item.name, q) and !containsAsciiIgnoreCase(item.label, q) and
             !containsAsciiIgnoreCase(item.shortcut, q) and !containsAsciiIgnoreCase(extra, q))
         {
             if (item.action != .builtin) return;
@@ -4552,6 +4643,8 @@ pub fn collectSlashArgOptions(
 /// drops pending modals and appends the disconnect notice to the transcript. `state` is mutated in place.
 pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.is_running = false;
+    state.req_session_resume = null;
+    state.switching_session = false;
     state.active_turn_epoch = null;
     state.req_turn_send = null;
     state.req_turn_inject = null;
@@ -4976,13 +5069,19 @@ test "Wave 2a state: O(1) history ring wraps above max and StreamPacer compacts 
     defer gpa.free(big_chunk);
     @memset(big_chunk, 'x');
     try state.pacer.enqueueText(gpa, big_chunk);
-    // A paced burst advances by a fixed stride, compacting halfway through.
-    for (0..5) |_| try std.testing.expect(try state.pacer.stepDrain(gpa, &md, false));
-    try std.testing.expect(state.pacer.text_head >= StreamPacer.compact_threshold);
+    // Check the compaction threshold independently of how many rows fit a frame.
+    state.pacer.text_head = StreamPacer.compact_threshold;
+    StreamPacer.compactIfNeeded(&state.pacer.text_buf, &state.pacer.text_head);
+    try std.testing.expectEqual(StreamPacer.compact_threshold, state.pacer.text_head);
+    state.pacer.text_head = big_chunk.len / 2;
+    StreamPacer.compactIfNeeded(&state.pacer.text_buf, &state.pacer.text_head);
+    try std.testing.expectEqual(big_chunk.len / 2, state.pacer.text_buf.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
     try std.testing.expect(try state.pacer.stepDrain(gpa, &md, false));
     try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
-    try std.testing.expect(state.pacer.text_buf.items.len < big_chunk.len);
+    try std.testing.expect(state.pacer.text_buf.items.len <= 11 * state.pacer.columns);
     while (try state.pacer.stepDrain(gpa, &md, false)) {}
+    try std.testing.expectEqualStrings(big_chunk[big_chunk.len / 2 ..], md.line_buf.items);
     try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
 }
 
@@ -5142,6 +5241,52 @@ test "a burst drains at a steady rate in grapheme clusters with bounded catch-up
         try std.testing.expectEqual(@as(usize, if (slow) 6 else 12), frames);
         try std.testing.expectEqualStrings(&burst, md.line_buf.items);
     }
+}
+
+test "stream pacing keeps available words intact, never waits for input and shortens the final tail" {
+    const alloc = std.testing.allocator;
+    var pacer = StreamPacer{};
+    defer pacer.deinit(alloc);
+    var md = MarkdownStreamState.init();
+    defer md.deinit(alloc);
+    try pacer.enqueueText(alloc, "甲");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expectEqualStrings("甲", md.line_buf.items);
+    try pacer.enqueueText(alloc, " configuration ok");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expectEqualStrings("甲 configuration", md.line_buf.items);
+    try pacer.flushAll(alloc, &md);
+    try md.flushPending(alloc);
+
+    // The provider has signalled completion. A moderate tail still gets
+    // intermediate paints without making the user wait a full live burst.
+    const final: [120]u8 = @splat('x');
+    try pacer.enqueueText(alloc, &final);
+    pacer.finish = .completed;
+    for (0..3) |_| try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expect(!pacer.hasPending());
+    try std.testing.expectEqualStrings(&final, md.lines.items[md.lines.items.len - 1].text);
+}
+
+test "a flood of newlines catches up once then reveals stable rows without losing any" {
+    const alloc = std.testing.allocator;
+    var pacer = StreamPacer{};
+    defer pacer.deinit(alloc);
+    var md = MarkdownStreamState.init();
+    defer md.deinit(alloc);
+    for (0..48) |_| try pacer.enqueueText(alloc, "行\n");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    var n = md.lines.items.len;
+    try std.testing.expect(n > 1 and n < 48);
+    var paints: usize = 1;
+    while (try pacer.stepDrain(alloc, &md, false)) {
+        paints += 1;
+        n += 1;
+        try std.testing.expectEqual(n, md.lines.items.len);
+    }
+    try std.testing.expect(paints <= 12);
+    try std.testing.expectEqual(@as(usize, 48), n);
+    for (md.lines.items) |line| try std.testing.expectEqualStrings("行", line.text);
 }
 
 test "appearance: disabling pacing drains buffered UTF-8 without dropping a chunk" {

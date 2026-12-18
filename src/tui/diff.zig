@@ -57,9 +57,18 @@ pub const Diff = struct {
     hunks: []const Hunk = &.{},
 };
 
+/// Display-only fields, copied into the same arena as the command.
+pub const Command = struct {
+    text: []const u8,
+    cwd: []const u8 = "",
+    roots: []const []const u8 = &.{},
+    unrestricted: bool = false,
+    truncated: bool = false,
+};
+
 pub const Preview = union(enum) {
     diff: Diff,
-    command: []const u8,
+    command: Command,
 };
 
 // ── Parsing ─────────────────────────────────────────────────────────────
@@ -143,14 +152,49 @@ pub fn parseValue(arena: std.mem.Allocator, v: std.json.Value) !?Diff {
     return d;
 }
 
-/// Parse an `approval_required.preview` object: a diff or `{"kind":"command","text":...}`.
+// Older clients read a compatibility header in text. Remove it exactly once,
+// only when the structured fields reproduce it byte for byte. A command may
+// itself start with bracketed text, and a path may contain commas or ']'.
+fn parseCommand(arena: std.mem.Allocator, obj: std.json.ObjectMap, raw: []const u8) !Command {
+    var cmd: Command = .{
+        .text = "",
+        .unrestricted = jsonBool(obj.get("sandbox_unrestricted")),
+        .truncated = jsonBool(obj.get("truncated")),
+    };
+    var prefix: std.Io.Writer.Allocating = .init(arena);
+    if (jsonStr(obj.get("cwd"))) |cwd| {
+        cmd.cwd = try cleanLine(arena, cwd);
+        try prefix.writer.print("[cwd: {s}]\n", .{cwd});
+    }
+    if (cmd.unrestricted) {
+        try prefix.writer.writeAll("[sandbox_unrestricted: true]\n");
+    }
+    if (obj.get("extra_write_roots")) |val| {
+        if (val != .array) return error.InvalidPreview;
+        const roots = try arena.alloc([]const u8, val.array.items.len);
+        for (val.array.items, 0..) |item, i| {
+            const path = jsonStr(item) orelse return error.InvalidPreview;
+            roots[i] = try cleanLine(arena, path);
+            if (cmd.unrestricted) continue; // The compatibility header contains only the stronger request.
+            try prefix.writer.writeAll(if (i == 0) "[extra_write_roots: " else ", ");
+            try prefix.writer.writeAll(path);
+        }
+        if (roots.len > 0 and !cmd.unrestricted) try prefix.writer.writeAll("]\n");
+        cmd.roots = roots;
+    }
+    const text = if (std.mem.startsWith(u8, raw, prefix.written())) raw[prefix.written().len..] else raw;
+    cmd.text = try theme.sanitizeTerminalText(arena, text);
+    if (std.mem.trim(u8, cmd.text, " \t\n").len == 0) return error.InvalidPreview;
+    return cmd;
+}
+
+/// Parse a diff or command. Input is borrowed_in_cb, result is owned by arena.
 pub fn parsePreviewValue(arena: std.mem.Allocator, v: std.json.Value) !?Preview {
     if (v != .object) return null;
     const kind = jsonStr(v.object.get("kind")) orelse return null;
     if (std.mem.eql(u8, kind, "command")) {
         const text = jsonStr(v.object.get("text")) orelse return null;
-        // Keep newlines for multi-line commands; strip terminal escapes only.
-        return .{ .command = try theme.sanitizeTerminalText(arena, text) };
+        return .{ .command = try parseCommand(arena, v.object, text) };
     }
     if (try parseValue(arena, v)) |d| return .{ .diff = d };
     return null;
@@ -817,7 +861,7 @@ fn printBounded(win: vaxis.Window, text: []const u8, style: vaxis.Style, col: us
 
 /// Draw `bg_card_header` file header bar (`• path  +A −R  [t] split/unified`).
 /// `fh` is borrowed_in_cb; allocates nothing.
-pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) void {
+fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader, lang: theme.Language) void {
     const bg = t.bg_card_header;
     const base_st: vaxis.Style = .{ .fg = t.fg_primary, .bg = bg };
     fillRow(win, base_st);
@@ -833,7 +877,7 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
     const icon: []const u8 = if (fh.new_file) " " ++ theme.Glyph.added ++ " " else " " ++ theme.Glyph.dot ++ " ";
     const icon_fg = if (fh.new_file) t.ok else if (t.workbench) t.accent else t.fg_secondary;
     var col = printAt(win, icon, .{ .fg = icon_fg, .bg = bg, .bold = true }, 0);
-    const p = if (fh.path.len > 0) fh.path else "(file)";
+    const p = if (fh.path.len > 0) fh.path else lang.text("(file)", "（文件）");
     if (col < path_limit) {
         const pw = theme.utf8DisplayWidth(p);
         if (col + pw <= path_limit) {
@@ -856,7 +900,7 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
         col = drawNum(win, fh.removed, rem_digits, rem_st, col, false);
     }
     if (fh.new_file and col + 6 <= right_start) {
-        col = printBounded(win, " (new)", .{ .fg = t.accent, .bg = bg }, col, right_start);
+        col = printBounded(win, lang.text(" (new)", " 新增"), .{ .fg = t.accent, .bg = bg }, col, right_start);
     }
 
     if (hint_total_w > 0) {
@@ -871,9 +915,9 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
             .{ .fg = t.accent_alt, .bg = bg, .bold = true }
         else
             .{ .fg = t.fg_muted, .bg = bg };
-        hc = printAt(win, "split", split_st, hc);
+        hc = printAt(win, lang.text("split", "并排"), split_st, hc);
         hc = printAt(win, "/", .{ .fg = t.fg_muted, .bg = bg }, hc);
-        _ = printAt(win, "unified", unif_st, hc);
+        _ = printAt(win, lang.text("unified", "统一"), unif_st, hc);
     }
 }
 
@@ -896,11 +940,13 @@ fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize, 
     drawTextScrolled(win, c.text, c.spans, st.line, st.hl, ov_st, col, hscroll, show_overflow);
 }
 
-fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row, hscroll: usize, show_overflow: bool) void {
+fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row, opts: DrawOptions) void {
+    const hscroll = opts.hscroll;
+    const show_overflow = opts.show_overflow;
     const g: usize = lay.gutter;
     const dim = t.mutedStyle(t.bg_canvas);
     switch (row) {
-        .file_header => |fh| drawFileHeader(win, t, fh),
+        .file_header => |fh| drawFileHeader(win, t, fh, opts.lang),
         .hunk => |text| {
             const hunk_st: vaxis.Style = .{ .fg = t.accent_alt, .bg = t.bg_card_header, .bold = true };
             fillRow(win, hunk_st);
@@ -909,13 +955,13 @@ fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row, hscro
         },
         .more => |n| {
             fillRow(win, dim);
-            var c = printAt(win, "… ", dim, 0);
+            var c = printAt(win, opts.lang.text("… ", "… 还有 "), dim, 0);
             c = drawNum(win, @intCast(@min(n, std.math.maxInt(u32))), 0, dim, c, false);
-            _ = printAt(win, " more lines", dim, c);
+            _ = printAt(win, opts.lang.text(" more lines", " 行"), dim, c);
         },
         .truncated => {
             fillRow(win, dim);
-            _ = printAt(win, "… diff truncated", dim, 0);
+            _ = printAt(win, opts.lang.text("… diff truncated", "… 文件差异已截断"), dim, 0);
         },
         .line => |l| {
             const st = opStyles(t, l.op);
@@ -945,6 +991,7 @@ fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row, hscro
 }
 
 pub const DrawOptions = struct {
+    lang: theme.Language = .en,
     scroll: usize = 0,
     hscroll: usize = 0,
     /// Show `‹` / `›` overflow indicators when horizontal content extends outside the viewport.
@@ -999,7 +1046,7 @@ pub fn drawWithOptions(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, opt
         idx += 1;
     }) {
         const rw = win.child(.{ .y_off = @intCast(y), .height = 1 });
-        drawRow(rw, t, lay, lay.rows[idx], opts.hscroll, opts.show_overflow);
+        drawRow(rw, t, lay, lay.rows[idx], opts);
     }
     return y;
 }
@@ -1037,13 +1084,36 @@ test "parse diff fixture and sanitize" {
     try std.testing.expect((try parseText(a, "not json")) == null);
 }
 
+test "command preview only removes an exact compatibility header and keeps separate path boundaries" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const json =
+        \\{"kind":"command","cwd":".","extra_write_roots":["/a, b]","/项目 甲"],"truncated":true,
+        \\ "text":"[cwd: .]\n[extra_write_roots: /a, b], /项目 甲]\n[cwd: .]\nprintf hello"}
+    ;
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const cmd = (try parsePreviewValue(a, v)).?.command;
+    try std.testing.expect(cmd.truncated);
+    try std.testing.expectEqualStrings(".", cmd.cwd);
+    try std.testing.expectEqual(@as(usize, 2), cmd.roots.len);
+    try std.testing.expectEqualStrings("/a, b]", cmd.roots[0]);
+    try std.testing.expectEqualStrings("/项目 甲", cmd.roots[1]);
+    try std.testing.expectEqualStrings("[cwd: .]\nprintf hello", cmd.text);
+    const mismatch = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"kind":"command","cwd":"/real","text":"[cwd: /literal]\nprintf '[extra_write_roots: /x]'"}
+    , .{});
+    const literal = (try parsePreviewValue(a, mismatch)).?.command;
+    try std.testing.expectEqualStrings("[cwd: /literal]\nprintf '[extra_write_roots: /x]'", literal.text);
+}
+
 test "parse preview command and diff" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const pj = try std.json.parseFromSlice(std.json.Value, a, "{\"kind\":\"command\",\"text\":\"ls -la\\necho hi\"}", .{});
     const p = (try parsePreviewValue(a, pj.value)).?;
-    try std.testing.expectEqualStrings("ls -la\necho hi", p.command);
+    try std.testing.expectEqualStrings("ls -la\necho hi", p.command.text);
     const dj = try std.json.parseFromSlice(std.json.Value, a, fixture, .{});
     const p2 = (try parsePreviewValue(a, dj.value)).?;
     try std.testing.expectEqual(@as(usize, 2), p2.diff.hunks.len);

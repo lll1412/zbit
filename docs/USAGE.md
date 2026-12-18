@@ -29,13 +29,17 @@ In the [file search example](../README.md#what-changed), the old line compares t
 
 Choose **Allow once** to apply just this change. If the scope looks wrong, choose **Deny with note** and explain what you want. Review the test command separately when prompted.
 
+**Write to** lists the additional files or directories the command wants to modify. **Outside the OS sandbox** means the command would run without the OS sandbox for this invocation. Press `f` to inspect the command and paths in full screen, scroll with ↑↓, then press Esc to return before deciding. For file changes, `t` switches between split and unified views.
+
 The screenshots show a sample project with scripted model replies. Zbit applied the edit and ran the tests in that project.
 
 <a name="sessions-and-recovery"></a>
 
 ## Resume a session
 
-From the same project directory, run `zbit --continue`. To pick an older conversation, run `zbit session list` and then `zbit --resume <ID>`.
+From the same project directory, run `zbit -c` or `zbit --continue` to reopen the conversation you were viewing when you quit. This works even if you only reread an older conversation. Closing an empty home screen leaves that choice intact.
+
+If Zbit has no record of your last visit or the session was deleted, it opens the most recently updated saved session. To choose a specific conversation, run `zbit session list` and then `zbit --resume <ID>`. Scripts using `zbit run -c` still use the most recently updated session.
 
 Use `/rewind` to preview what you can restore. Check the file list before confirming. A rewind can’t undo external effects such as a Git push.
 
@@ -55,7 +59,10 @@ The second example sends the staged diff to your provider. Check it for secrets 
 
 ## Find more
 
-- Type `/` to browse commands or press **Ctrl+P** to open settings.
+- Type `/` to browse commands. **Tab** completes the selected name and adds one space. **Enter** runs it. Try `/contex`, then **Tab** to complete `/context` and **Enter** to see usage.
+- Type `/the` and press **Tab** to see themes. Press **↑↓** to preview, **Enter** to apply or **Esc** to cancel. **Ctrl+P** opens settings.
+- New text briefly takes on the theme's accent color. In **Ctrl+P**, turn off **Motion** to remove the tint and leave **Smooth output** on to keep the same text pacing.
+- Compact view shows the latest line of reasoning when the model provides it. During a tool call, the same row shows the command or file path. Click the row to inspect the steps.
 - Use `/agents` to check delegated work and `/context` to inspect token usage.
 - Run `zbit --help` for CLI options or `zbit update` to get a newer release.
 

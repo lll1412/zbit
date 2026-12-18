@@ -301,6 +301,10 @@ class Driver:
         self._used_locked_preset = False
         self.w = get_worker()
         self.mock = self.w.mock
+        # Building a worker's first session template resets the mock and opens
+        # models_gate. Finish it before applying this case's probe controls.
+        session = root in ("idle_session", "running_session")
+        info = self.w.restore_session_root(layout) if session and not (live_snapshots and layout == "focus") else None
         self.mock.reset()
         if hold_probe:
             self.mock.models_gate.clear()
@@ -308,8 +312,8 @@ class Driver:
         self.hold_file.unlink(missing_ok=True)
         self.hold_attachment = hold_attachment
         self.temp_h: Harness | None = None
-        if root in ("idle_session", "running_session"):
-            if live_snapshots and layout == "focus":
+        if session:
+            if info is None:
                 # Focus rewind witnesses assume a 2-turn session (`[Turn 0, Turn 1 (sel=1, edited>0), Turn 2]`).
                 self.temp_h = Harness(
                     self.mock,
@@ -327,7 +331,6 @@ class Driver:
                 self.temp_h.env["ZBIT_HOLD_ATTACHMENT"] = str(self.hold_file)
                 self.p = self.temp_h.session(cols, rows)
             else:
-                info = self.w.restore_session_root(layout)
                 if permission != "auto":
                     cfg_p = info["root"] / "cfg" / "config.json"
                     cobj = json.loads(cfg_p.read_text())

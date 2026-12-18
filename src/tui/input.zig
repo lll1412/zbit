@@ -2956,15 +2956,11 @@ fn completeArgument(l0: std.mem.Allocator, state: *TuiAppState, name: []const u8
 }
 
 fn completeCommand(l0: std.mem.Allocator, client_opt: ?*serve.Client, state: *TuiAppState, item: state_mod.CommandMenu.Item) !void {
-    const arguments = switch (item.action) {
-        .builtin => |id| if (state.focus_layout) id != .theme and slashCmdHasArgPicker(id) else BUILTIN_SLASH_COMMANDS[@backingInt(id)].args_hint.len > 0,
-        .custom => true,
-        else => false,
-    };
+    // Finish the name exactly as if the user had typed the space.
     state.clearComposerDraft(l0);
     try state.composer.append(l0, '/');
     try state.composer.appendSlice(l0, item.name);
-    if (arguments) try state.composer.append(l0, ' ');
+    try state.composer.append(l0, ' ');
     state.cursor = state.composer.items.len;
     selectCurrentSlashArgOption(l0, state);
     if (item.action == .builtin and item.action.builtin == .resume_cmd) if (client_opt) |client| sendSessionsListRpc(client, state);
@@ -3736,13 +3732,13 @@ fn leaveInspection(state: *TuiAppState) void {
 pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxis.Key) bool {
     if (key.mods.ctrl or key.mods.alt) return false;
     const pv = &state.approval_preview;
-    if (pv.forApproval(approval_id) == null) return false;
+    const preview = pv.forApproval(approval_id) orelse return false;
     if (pv.fullscreen) {
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('f', .{})) {
             pv.fullscreen = false;
             return true;
         }
-        if (key.matches('t', .{})) {
+        if (preview.* == .diff and key.matches('t', .{})) {
             pv.split_toggled = !pv.split_toggled;
             pv.hscroll = 0;
             return true;
@@ -3756,11 +3752,11 @@ pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxi
             return true;
         }
         if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.left, .{ .shift = true }) or key.matches('h', .{}) or key.matches('H', .{ .shift = true })) {
-            pv.hscroll -|= if (key.mods.shift) 16 else 4;
+            if (preview.* == .diff) pv.hscroll -|= if (key.mods.shift) 16 else 4;
             return true;
         }
         if (key.matches(vaxis.Key.right, .{}) or key.matches(vaxis.Key.right, .{ .shift = true }) or key.matches('l', .{}) or key.matches('L', .{ .shift = true })) {
-            pv.hscroll +|= if (key.mods.shift) 16 else 4;
+            if (preview.* == .diff) pv.hscroll +|= if (key.mods.shift) 16 else 4;
             return true;
         }
         if (key.matches(vaxis.Key.page_up, .{})) {
@@ -3783,7 +3779,7 @@ pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxi
         // Exclusive fullscreen modal capture: never leak Enter/y/a/etc. to approval confirmation.
         return true;
     }
-    if (key.matches('t', .{})) {
+    if (preview.* == .diff and key.matches('t', .{})) {
         pv.split_toggled = !pv.split_toggled;
         pv.hscroll = 0;
         return true;
@@ -3814,7 +3810,7 @@ test "Wave 2a input: P0-01 approval barrier & fullscreen hscroll exclusive captu
 
     state.pending_approval = state_mod.PendingApproval.fromTool(77, "edit");
     state.approval_preview.approval_id = 77;
-    state.approval_preview.preview = .{ .command = "echo hello" };
+    state.approval_preview.preview = .{ .diff = .{} };
 
     // Unrendered approval (presented_approval_id == null) blocks 'y' and Enter, allows Esc
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'y' });
