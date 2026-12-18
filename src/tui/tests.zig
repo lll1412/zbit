@@ -5484,7 +5484,7 @@ test "P1-04: reasoning_delta -> turn_stats -> done preserves final line & segmen
 
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"wal write failed\"}}");
     try std.testing.expectEqual(@as(usize, 0), h.state.md.active_tool_count);
-    try std.testing.expectEqual(@as(usize, 0), h.state.md.active_tool_map.count());
+    try std.testing.expectEqual(@as(usize, 0), h.state.md.active_tools.items.len);
     var saw_tool_err = false;
     for (h.state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);
@@ -6990,10 +6990,7 @@ const Conf = struct {
         } else if (comp.findActiveSlashArgContext(text) != null) {
             r.composer = .arg;
             r.dismissed = s.slash_arg_dismissed;
-        } else if (text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null and
-            std.mem.indexOfScalar(u8, text, '\n') == null and
-            (!focus or std.mem.indexOfScalar(u8, text[1..], '/') == null))
-        {
+        } else if (state_mod.isSlashMenuDraft(s)) {
             var matches: [BUILTIN_SLASH_COMMANDS.len]comp.SlashCommandSpec = undefined;
             const n = if (focus) state_mod.CommandMenu.collect(s).len else comp.filterSlashCommands(text, &matches);
             if (std.mem.trimStart(u8, text, "/").len == 0) {

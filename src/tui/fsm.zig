@@ -2078,6 +2078,9 @@ fn mainKey(s0: State, e: Event) Out {
                     // The first item of "/" has no inline argument list.
                     if (s.composer == .s1) return one(t, .none);
                     o.add(.{ .s = canon(t), .pick = true });
+                    // Menu-only actions such as /width retain their picker
+                    // after Tab inserts the space. Esc still belongs to it.
+                    if (focus) o.add(.{ .s = canon(s), .pick = true });
                     t.composer = .arg;
                     t.dismissed = false;
                     o.add(.{ .s = canon(t), .pick = true });
@@ -2466,8 +2469,14 @@ fn typed(s0: State, e: Event) Out {
                 return one(s, .none);
             }
             if (e == .space) {
-                s.composer = .text;
-                return one(s, .none);
+                // In the workbench a space after the slash is an empty menu search.
+                s.composer = if (focus) .s1o else .text;
+                o.add(.{ .s = canon(s) });
+                if (focus) {
+                    s.composer = .text;
+                    o.add(.{ .s = canon(s), .pick = true }); // inserted before slash
+                }
+                return o;
             }
             if (e == .ch_at) {
                 var t = s;
@@ -2516,6 +2525,7 @@ fn typed(s0: State, e: Event) Out {
                 o.add(.{ .s = canon(t) });
                 t.composer = .arg;
                 o.add(.{ .s = canon(t), .pick = true }); // "/model" + space -> argument picker
+                if (focus) o.add(.{ .s = canon(s), .pick = true }); // "/width " stays in the menu
                 return o;
             } else if (e == .ch_at) {
                 var t = s;
@@ -2549,7 +2559,7 @@ fn typed(s0: State, e: Event) Out {
             }
         },
         .sx => {
-            if (e == .space or (e == .ch_slash and focus)) {
+            if ((e == .space and !focus) or (e == .ch_slash and focus)) {
                 s.composer = .text;
                 return one(s, .none);
             }
@@ -2873,8 +2883,13 @@ fn pasteStep(s0: State) Out {
         },
         .s1, .s1o, .sx => {
             // "pasted text" contains a space: "/modelpasted text" vs "/model pasted text"
+            if (s.layout == .focus) {
+                var search = s;
+                search.composer = .sx;
+                o.add(.{ .s = canon(search) });
+            }
             s.composer = .text;
-            o.add(.{ .s = canon(s) });
+            o.add(.{ .s = canon(s), .pick = s.layout == .focus });
             if (s0.composer == .s1o) {
                 var t = s;
                 t.composer = .arg;

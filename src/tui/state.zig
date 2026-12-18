@@ -2344,10 +2344,11 @@ pub const TuiAppState = struct {
         return self.shimmer_enabled and !self.no_color and self.pending_approval == null and self.pending_question == null;
     }
 
-    pub const TurnPhase = enum { running, waiting, ended };
+    pub const TurnPhase = enum { running, waiting, stopping, ended };
 
     pub fn turnPhase(self: *const TuiAppState, m: *const md_mod.TurnMetrics) TurnPhase {
         if (m.outcome != null) return .ended;
+        if (self.turn_interrupt_requested) return .stopping;
         if (self.pending_approval != null or self.pending_question != null) return .waiting;
         return .running;
     }
@@ -4453,6 +4454,10 @@ pub const CommandMenu = struct {
 
 pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
     if (state.isModalOpen() or state.queue.focused or state.slash_popup_dismissed) return false;
+    return isSlashMenuDraft(state);
+}
+
+pub fn isSlashMenuDraft(state: *const TuiAppState) bool {
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     const text = state.composer.items;
     if (std.mem.indexOfScalar(u8, text, '\n') != null) return false;

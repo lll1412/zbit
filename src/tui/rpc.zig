@@ -3007,31 +3007,25 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             if (!is_child_ev and (is_finish or is_stream_ev)) {
                 if (state.md.currentMetrics()) |m| {
                     if (m.hasProgress()) {
-                        // Stop painting text immediately, but drain the server's
-                        // tool and usage ledger through the matching done.
-                        const interrupt_ack = state.is_running and state.turn_interrupt_requested and (is_finish or
-                            (m.outcome == .interrupted and is_accounting));
-                        // A pending per-call boundary still accepts tools and
-                        // the actual done event, even on the very same frame.
-                        if ((m.outcome != null and !interrupt_ack) or state.pacer.finish == .completed) return;
+                        // An interrupt is a request. Until the authoritative
+                        // done, queued text, tools and usage still belong here.
+                        if (m.outcome != null or state.pacer.finish == .completed) return;
                         if (state.active_turn_epoch != null and state.active_turn_epoch.? != state.session_epoch) return;
                         if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
                         if (jsonU64(p, "turn_id")) |tid| {
                             if (m.server_turn != null and m.server_turn.? != tid) return;
                         }
-                        if (interrupt_ack and is_accounting and ev_gen != null and ev_gen.? != state.branch_generation) return;
-                        const seq = jsonU64(p, "seq");
-                        if (is_accounting and seq != null) {
-                            if (m.last_accounted_seq != null and seq.? <= m.last_accounted_seq.?) return;
-                            m.last_accounted_seq = seq;
-                        } else if (interrupt_ack and is_tool_end) {
-                            // Legacy, unsequenced transports can replay an end.
-                            const id = jsonStr(p, "call_id") orelse "";
-                            if (id.len != 0) {
-                                if (state.md.interruptedTool(id, jsonStr(p, "name") orelse "tool")) |idx| {
-                                    if (!state.md.lines.items[idx].cancelled) return;
-                                }
-                            }
+                        if (state.turn_interrupt_requested and is_stream_ev and ev_gen != null and ev_gen.? != state.branch_generation) return;
+                        if (is_accounting) {
+                            if (jsonU64(p, "seq")) |seq| {
+                                if (m.last_accounted_seq != null and seq <= m.last_accounted_seq.?) return;
+                                m.last_accounted_seq = seq;
+                            } else if (state.turn_interrupt_requested and is_tool_end) {
+                                // Older unsequenced peers can repeat the same final result.
+                                const signature = std.hash.Wyhash.hash(0, raw_json);
+                                if (m.last_unsequenced_end == signature) return;
+                                m.last_unsequenced_end = signature;
+                            } else m.last_unsequenced_end = null;
                         }
                     }
                 }
@@ -3248,15 +3242,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     try flushStreamPacer(l0, state);
                     state.immediate_render_needed = true;
                     try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
-                    if (state.turn_interrupt_requested) {
-                        // Keep the new header for its result, including a reused
-                        // call ID, without flashing a running state after Esc.
-                        try state.md.finalizeIncompleteTurn(l0, .interrupted);
-                        return;
-                    }
                     // A fast command can finish in the same event batch. Paint its
                     // actual action first, without sleeping or delaying the tool.
-                    if (state.focus_layout) state.break_event_batch = true;
+                    if (state.focus_layout and !state.turn_interrupt_requested) state.break_event_batch = true;
                 }
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
                 try flushStreamPacer(l0, state);
@@ -3560,7 +3548,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (ok and epoch_matches) _ = readReplySummary(m, p);
                     };
                 }
-                if (ok and state.pacer.smooth and state.pacer.hasPending() and state.md.active_tool_count == 0) {
+                if (ok and !state.turn_interrupt_requested and state.pacer.smooth and state.pacer.hasPending() and state.md.active_tool_count == 0) {
                     state.pacer.finish = .completed;
                 } else {
                     try flushStreamPacer(l0, state);

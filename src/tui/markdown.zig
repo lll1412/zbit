@@ -643,13 +643,6 @@ pub const TurnIndex = std.ArrayList(usize);
 pub const ActiveToolEntry = struct {
     line_idx: usize,
     stable_id: u64,
-    call_id: [64]u8 = @splat(0),
-    call_id_len: u8 = 0,
-};
-
-pub const ActiveToolRef = struct {
-    line_idx: usize,
-    stable_id: u64,
 };
 
 /// Optional metadata carried by a `tool_end` event (all fields additive in the wire protocol).
@@ -687,6 +680,7 @@ pub const TurnMetrics = struct {
     server_turn: ?u64 = null,
     // Ordered event identity survives a steer. Tool call IDs can be reused.
     last_accounted_seq: ?u64 = null,
+    last_unsequenced_end: ?u64 = null,
     outcome: ?TurnOutcome = null,
     elapsed_ms: ?u64 = null,
     model: [128]u8 = @splat(0),
@@ -779,7 +773,6 @@ pub const MarkdownStreamState = struct {
     turn_ids: std.ArrayList(u64) = .empty,
     next_turn_id_hint: u64 = 1,
     active_tools: std.ArrayList(ActiveToolEntry) = .empty,
-    active_tool_map: std.StringHashMapUnmanaged(ActiveToolRef) = .empty,
     thinking_segments: std.ArrayList(ThinkingSegment) = .empty,
     active_thinking_seg: ?usize = null,
     attempt_line_mark: usize = 0,
@@ -807,30 +800,25 @@ pub const MarkdownStreamState = struct {
         return idx;
     }
 
-    fn freeActiveToolMap(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
-        var it = self.active_tool_map.keyIterator();
-        while (it.next()) |k| alloc.free(k.*);
-        self.active_tool_map.clearRetainingCapacity();
-    }
-
-    fn registerActiveTool(self: *MarkdownStreamState, alloc: std.mem.Allocator, line_idx: usize, line: *const RenderedLine) !void {
-        try self.active_tools.ensureUnusedCapacity(alloc, 1);
-        if (line.call_id_len > 0) {
-            const cid = line.callIdSlice();
-            if (self.active_tool_map.getPtr(cid)) |existing| {
-                existing.* = .{ .line_idx = line_idx, .stable_id = line.stable_id };
-            } else {
-                const key_copy = try alloc.dupe(u8, cid);
-                errdefer alloc.free(key_copy);
-                try self.active_tool_map.put(alloc, key_copy, .{ .line_idx = line_idx, .stable_id = line.stable_id });
+    // IDs identify calls within a provider step, but distinct tool indices
+    // can share one ID. Match only active headers, preferring the same target.
+    // The server emits identical calls in dispatch order.
+    fn takeActiveTool(self: *MarkdownStreamState, call_id: []const u8, name: []const u8, target: []const u8) ?usize {
+        const cid = call_id[0..@min(call_id.len, 64)];
+        var selected: ?usize = null;
+        for (self.active_tools.items, 0..) |entry, i| {
+            if (entry.line_idx >= self.lines.items.len) continue;
+            const line = &self.lines.items[entry.line_idx];
+            if (line.stable_id != entry.stable_id or line.kind != .tool_running or !std.mem.eql(u8, line.text, name)) continue;
+            if (cid.len != 0 and !std.mem.eql(u8, cid, line.callIdSlice())) continue;
+            if (selected == null) selected = i;
+            if (target.len > 0 and std.mem.eql(u8, target, line.tool_target)) {
+                selected = i;
+                break;
             }
         }
-        self.active_tools.appendAssumeCapacity(.{
-            .line_idx = line_idx,
-            .stable_id = line.stable_id,
-            .call_id = line.call_id,
-            .call_id_len = line.call_id_len,
-        });
+        const index = selected orelse return null;
+        return self.active_tools.orderedRemove(index).line_idx;
     }
 
     pub fn pendingCodeLineNo(self: *const MarkdownStreamState) usize {
@@ -848,10 +836,6 @@ pub const MarkdownStreamState = struct {
         for (self.lines.items) |ln| {
             total += ln.text.len + ln.tool_target.len + ln.display_json.len;
         }
-        var map_it = self.active_tool_map.keyIterator();
-        while (map_it.next()) |k| {
-            total += k.*.len;
-        }
         return total;
     }
 
@@ -867,9 +851,6 @@ pub const MarkdownStreamState = struct {
         self.turn_metrics.deinit(alloc);
         self.turn_ids.deinit(alloc);
         self.active_tools.deinit(alloc);
-        var map_it = self.active_tool_map.keyIterator();
-        while (map_it.next()) |k| alloc.free(k.*);
-        self.active_tool_map.deinit(alloc);
         self.thinking_segments.deinit(alloc);
     }
 
@@ -887,7 +868,6 @@ pub const MarkdownStreamState = struct {
         self.turn_ids.clearRetainingCapacity();
         self.next_turn_id_hint = 1;
         self.active_tools.clearRetainingCapacity();
-        self.freeActiveToolMap(alloc);
         self.thinking_segments.clearRetainingCapacity();
         self.active_thinking_seg = null;
         self.turn_count = 0;
@@ -938,14 +918,6 @@ pub const MarkdownStreamState = struct {
             const entry = self.active_tools.items[ai];
             if (entry.line_idx >= line_mark) {
                 _ = self.active_tools.orderedRemove(ai);
-                if (entry.call_id_len > 0) {
-                    const cid = entry.call_id[0..entry.call_id_len];
-                    if (self.active_tool_map.get(cid)) |ref| {
-                        if (ref.stable_id == entry.stable_id) {
-                            if (self.active_tool_map.fetchRemove(cid)) |kv| alloc.free(kv.key);
-                        }
-                    }
-                }
             }
         }
         while (self.turn_starts.items.len > 0 and self.turn_starts.items[self.turn_starts.items.len - 1] >= line_mark) {
@@ -1132,7 +1104,6 @@ pub const MarkdownStreamState = struct {
             if (entry.line_idx < self.last_turn_start_li) prefix_changed = true;
         }
         self.active_tools.clearRetainingCapacity();
-        self.freeActiveToolMap(alloc);
         if (self.active_tool_count != 0) {
             self.active_tool_count = 0;
             changed = true;
@@ -1169,7 +1140,6 @@ pub const MarkdownStreamState = struct {
         name: []const u8,
         target: []const u8,
     ) !void {
-        if (call_id.len > 0 and call_id.len <= 64 and self.active_tool_map.contains(call_id)) return;
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
@@ -1199,7 +1169,7 @@ pub const MarkdownStreamState = struct {
             alloc.free(popped.text);
             if (popped.tool_target.len > 0) alloc.free(popped.tool_target);
         }
-        try self.registerActiveTool(alloc, line_idx, &self.lines.items[line_idx]);
+        try self.active_tools.append(alloc, .{ .line_idx = line_idx, .stable_id = self.lines.items[line_idx].stable_id });
         if (self.currentMetrics()) |m| {
             m.action = .tool;
             m.last_tool = line_idx -| self.last_turn_start_li;
@@ -1243,31 +1213,6 @@ pub const MarkdownStreamState = struct {
         return self.appendToolEndInfo(alloc, call_id, name, target, is_err, content, .{});
     }
 
-    // An interrupt freezes active tools immediately. Until done arrives the
-    // server can still confirm a change committed before cancellation.
-    pub fn interruptedTool(self: *const MarkdownStreamState, call_id: []const u8, name: []const u8) ?usize {
-        // Steer adds a prompt to the existing server turn while its tools run.
-        // Search just those prompts, never an earlier turn reusing a call ID.
-        var first = self.turn_metrics.items.len;
-        if (first == 0) return null;
-        first -= 1;
-        const current = &self.turn_metrics.items[first];
-        while (first > 0) {
-            const prior = &self.turn_metrics.items[first - 1];
-            if (prior.outcome != null or prior.started_ms == null or prior.started_ms != current.started_ms or
-                prior.server_turn != current.server_turn) break;
-            first -= 1;
-        }
-        var idx = self.lines.items.len;
-        while (idx > self.turn_starts.items[first]) {
-            idx -= 1;
-            const ln = &self.lines.items[idx];
-            if ((ln.kind == .tool_err or ln.kind == .tool_ok) and (ln.cancelled or call_id.len != 0) and std.mem.eql(u8, ln.text, name) and
-                std.mem.eql(u8, ln.callIdSlice(), call_id[0..@min(64, call_id.len)])) return idx;
-        }
-        return null;
-    }
-
     pub fn appendToolEndInfo(
         self: *MarkdownStreamState,
         alloc: std.mem.Allocator,
@@ -1285,69 +1230,7 @@ pub const MarkdownStreamState = struct {
         self.current_code_line_no = 0;
         const end_kind: LineKind = if (is_err) .tool_err else .tool_ok;
 
-        var matched_idx: ?usize = null;
-        if (call_id.len > 0) {
-            const cid = call_id[0..@min(call_id.len, 64)];
-            if (self.active_tool_map.fetchRemove(cid)) |kv| {
-                alloc.free(kv.key);
-                const ref = kv.value;
-                if (ref.line_idx < self.lines.items.len and
-                    self.lines.items[ref.line_idx].stable_id == ref.stable_id and
-                    self.lines.items[ref.line_idx].kind == .tool_running)
-                {
-                    matched_idx = ref.line_idx;
-                    for (self.active_tools.items, 0..) |entry, ai| {
-                        if (entry.stable_id == ref.stable_id) {
-                            _ = self.active_tools.orderedRemove(ai);
-                            break;
-                        }
-                    }
-                }
-            }
-            if (matched_idx == null) {
-                var ai = self.active_tools.items.len;
-                while (ai > 0) {
-                    ai -= 1;
-                    const entry = self.active_tools.items[ai];
-                    if (entry.line_idx < self.lines.items.len and
-                        self.lines.items[entry.line_idx].stable_id == entry.stable_id and
-                        self.lines.items[entry.line_idx].kind == .tool_running and
-                        std.mem.eql(u8, self.lines.items[entry.line_idx].callIdSlice(), cid))
-                    {
-                        matched_idx = entry.line_idx;
-                        _ = self.active_tools.orderedRemove(ai);
-                        break;
-                    }
-                }
-            }
-        } else {
-            var ai = self.active_tools.items.len;
-            while (ai > 0) {
-                ai -= 1;
-                const entry = self.active_tools.items[ai];
-                if (entry.line_idx < self.lines.items.len and
-                    self.lines.items[entry.line_idx].stable_id == entry.stable_id and
-                    self.lines.items[entry.line_idx].kind == .tool_running and
-                    std.mem.eql(u8, self.lines.items[entry.line_idx].text, name))
-                {
-                    matched_idx = entry.line_idx;
-                    _ = self.active_tools.orderedRemove(ai);
-                    break;
-                }
-            }
-        }
-
-        if (matched_idx == null) {
-            if (self.currentMetrics()) |m| {
-                if (m.outcome == .interrupted) {
-                    matched_idx = self.interruptedTool(call_id, name);
-                    if (matched_idx) |i| {
-                        if (!self.lines.items[i].cancelled) matched_idx = null;
-                    }
-                    if (matched_idx == null) m.tool_count +|= 1;
-                }
-            }
-        }
+        const matched_idx = self.takeActiveTool(call_id, name, target);
         var insert_idx: usize = self.lines.items.len;
         var hdr_idx: usize = 0;
         if (matched_idx) |mi| {
@@ -1371,6 +1254,7 @@ pub const MarkdownStreamState = struct {
             };
             item.call_id_len = copyCallId(&item.call_id, call_id);
             hdr_idx = try self.appendLineWithId(alloc, item);
+            if (self.currentMetrics()) |m| m.tool_count +|= 1;
             insert_idx = self.lines.items.len;
         }
         {
@@ -1440,10 +1324,6 @@ pub const MarkdownStreamState = struct {
                     }
                     for (self.active_tools.items) |*e| {
                         if (e.line_idx >= insert_idx) e.line_idx += inserted;
-                    }
-                    var map_it = self.active_tool_map.valueIterator();
-                    while (map_it.next()) |v| {
-                        if (v.line_idx >= insert_idx) v.line_idx += inserted;
                     }
                 }
             }
@@ -1524,8 +1404,6 @@ pub const MarkdownStreamState = struct {
         }
         for (self.turn_starts.items) |*ts| ts.* += old_line_count;
         for (self.active_tools.items) |*at| at.line_idx += old_line_count;
-        var map_it = self.active_tool_map.valueIterator();
-        while (map_it.next()) |ref| ref.line_idx += old_line_count;
         if (self.lines.items.len > 0) {
             self.last_turn_start_li += old_line_count;
             self.attempt_line_mark += old_line_count;
@@ -2464,7 +2342,7 @@ test "turn_starts tracks appendUserMessage, discardCurrentAttempt, and reset" {
     try std.testing.expectEqual(@as(usize, 0), md.turn_starts.items.len);
 }
 
-test "active tool map tracks out-of-order completions and slice insertions" {
+test "active tool list tracks out-of-order completions and slice insertions" {
     const a = std.testing.allocator;
     var md = MarkdownStreamState.init();
     defer md.deinit(a);

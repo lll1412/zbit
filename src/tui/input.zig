@@ -810,8 +810,7 @@ fn handleKeyPressInner(
             state.ctrl_c_armed = false;
             try restoreQueuedFollowUps(l0, state);
             try state_mod.flushStreamPacer(l0, state);
-            try state.md.finalizeIncompleteTurn(l0, .interrupted);
-            state.setNotice("interrupted");
+            state.immediate_render_needed = true;
             return;
         }
         if (state.ctrl_c_armed) {
@@ -2045,10 +2044,9 @@ fn handleKeyPressInner(
             rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {};
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
-            state.setNotice("interrupted");
+            state.immediate_render_needed = true;
             try restoreQueuedFollowUps(l0, state);
             try state_mod.flushStreamPacer(l0, state);
-            try state.md.finalizeIncompleteTurn(l0, .interrupted);
             return;
         }
         state.esc_count += 1;

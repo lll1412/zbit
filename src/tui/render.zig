@@ -427,6 +427,7 @@ fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.
         return .{ .symbol = "↳", .label = lang.text("Continued below", "已在下方继续") };
     const working: LiveStep = .{ .label = lang.text("Working", "处理中") };
     switch (state.turnPhase(m)) {
+        .stopping => return .{ .label = lang.text("Stopping", "正在停止") },
         .ended => return switch (m.outcome.?) {
             .completed => .{ .label = lang.text("Reply complete", "回复完成"), .symbol = Glyph.done },
             .failed => .{ .label = lang.text("Turn failed", "本轮出错"), .symbol = Glyph.failed, .failed = true },

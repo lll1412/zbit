@@ -1551,7 +1551,13 @@ test "Tab fills the selected command and Enter activates it, including palette s
     try state_mod.insertSanitizedText(h.alloc, &h.state, "/wid");
     try press(&h, .{ .codepoint = vaxis.Key.tab });
     try std.testing.expectEqualStrings("/width ", h.state.composer.items);
-    try std.testing.expect(!h.state.panel.open);
+    try std.testing.expect(!h.state.panel.open and state_mod.isSlashPopupOpen(&h.state));
+    h.state.is_running = true;
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.composer.items.len == 0 and !h.state.turn_interrupt_requested);
+    h.state.is_running = false;
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/wid");
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(h.state.panel.timeline_nested);
     try std.testing.expectEqual(2, h.state.panel.timeline_vp.selected);
@@ -4700,8 +4706,11 @@ test "one live turn owns parallel tools, retry, waiting, reply receipt and late 
     try h.render();
     const anchor = try locate(&h, "◐ 处理中");
     try st.md.appendToolStartWithTarget(a, "one", "read", "file.txt");
-    try st.md.appendToolStartWithTarget(a, "two", "bash", "zig test");
-    try st.md.appendToolStartWithTarget(a, "two", "bash", "zig test");
+    const start =
+        \\{"type":"tool_start","seq":2,"name":"bash","call_id":"two","args_summary":"zig test"}
+    ;
+    try uxEvent(&h, start);
+    try uxEvent(&h, start);
     try h.render();
     try std.testing.expectEqual(anchor, try locate(&h, "◐ 执行命令 zig test"));
     try st.md.appendToolEndWithTarget(a, "two", "bash", "", true, "error");
@@ -4764,6 +4773,48 @@ test "a steer leaves a single live marker on the most recent prompt" {
     try std.testing.expect((try locate(&h, "◐ 处理中")).row > (try locate(&h, "补充要求")).row);
 }
 
+test "an interrupt request racing a successful server reply preserves its text and receipt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try h.render();
+    try std.testing.expect(try h.screenHas("正在停止"));
+    try uxEvent(&h,
+        \\{"type":"text_delta","turn_id":7,"text":"final reply"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":true,"turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("✓ 回复完成"));
+    try std.testing.expect(try h.screenHas("final reply"));
+    try std.testing.expect(try h.screenHas("saved · 1.4s · 31 tok/s"));
+    try std.testing.expect(!try h.screenHas("已停止"));
+}
+
+test "parallel calls sharing an ID bind results to the right target" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const md = &h.state.md;
+    try md.appendUserMessage(a, "read both");
+    const first = md.lines.items.len;
+    try md.appendToolStartWithTarget(a, "one", "read", "a");
+    try md.appendToolStartWithTarget(a, "one", "read", "b");
+    try std.testing.expectEqual(2, md.active_tool_count);
+    try md.appendToolEndWithTarget(a, "one", "read", "b", true, "missing");
+    try std.testing.expect(md.lines.items[first].kind == .tool_running and md.lines.items[first + 1].kind == .tool_err);
+    try md.appendToolEndWithTarget(a, "one", "read", "a", false, "found");
+    try std.testing.expect(md.lines.items[first].kind == .tool_ok and md.lines.items[first + 2].kind == .tool_err);
+    try std.testing.expectEqual(2, md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(0, md.active_tool_count);
+}
+
 test "a local interruption still consumes its server acknowledgement and releases the composer" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);
@@ -4776,7 +4827,7 @@ test "a local interruption still consumes its server acknowledgement and release
         \\{"type":"tool_start","turn_id":7,"name":"write","call_id":"w1","args_summary":"out"}
     );
     h.state.turn_interrupt_requested = true;
-    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
     const before = h.state.path_generation;
     try uxEvent(&h,
         \\{"type":"tool_end","turn_id":6,"name":"write","call_id":"w1","display":{"kind":"diff","path":"other"}}
@@ -4788,12 +4839,13 @@ test "a local interruption still consumes its server acknowledgement and release
     try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 1);
     const tool = h.state.md.lines.items[h.state.md.lines.items.len - 1];
     try std.testing.expect(tool.kind == .tool_ok and !tool.cancelled);
-    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == null);
     try event(&h,
         \\{"jsonrpc":"2.0","method":"event","params":{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}}
     );
     try h.render();
     try std.testing.expect(!h.state.is_running and !h.state.turn_interrupt_requested);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted);
     try std.testing.expect(try h.screenHas("■ 已停止"));
     try std.testing.expect(!try h.screenHas("回复完成"));
 }
@@ -4813,7 +4865,7 @@ test "a committed tool preceding a steer survives interrupt and keeps the new pr
     try h.state.md.appendUserMessage(a, "steer");
     h.state.beginMetrics();
     h.state.turn_interrupt_requested = true;
-    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
     const before = h.state.path_generation;
     try uxEvent(&h,
         \\{"type":"tool_end","turn_id":7,"name":"write","call_id":"w1","content":"saved","display":{"kind":"diff","path":"out"}}
@@ -4821,7 +4873,7 @@ test "a committed tool preceding a steer survives interrupt and keeps the new pr
     try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 1);
     const md = &h.state.md;
     try std.testing.expect(md.lines.items[tool_idx].kind == .tool_ok and !md.lines.items[tool_idx].cancelled);
-    try std.testing.expect(md.currentMetrics().?.outcome == .interrupted);
+    try std.testing.expect(md.currentMetrics().?.outcome == null);
     try std.testing.expect(md.lines.items[md.last_turn_start_li].kind == .user_message);
     try std.testing.expectEqual(md.last_turn_start_li, md.turn_starts.items[1]);
     try h.render();
@@ -4837,7 +4889,7 @@ test "interrupt before a queued start still records the matching write exactly o
         \\{"type":"turn_started","prompt":"first","turn_id":7}
     );
     h.state.turn_interrupt_requested = true;
-    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
     const before = h.state.path_generation;
     try uxEvent(&h,
         \\{"type":"tool_start","name":"write","call_id":"w1","args_summary":"out"}
@@ -4851,7 +4903,7 @@ test "interrupt before a queued start still records the matching write exactly o
     try uxEvent(&h, result);
     try std.testing.expectEqual(after, h.state.path_generation);
     try std.testing.expectEqual(1, h.state.md.currentMetrics().?.tool_count);
-    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == null);
     try uxEvent(&h,
         \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
     );
@@ -4876,7 +4928,7 @@ test "interrupt drains usage and distinct calls sharing an ID without replaying 
         \\{"type":"tool_end","seq":2,"name":"write","call_id":"w","display":{"kind":"diff","path":"one"}}
     );
     h.state.turn_interrupt_requested = true;
-    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    try std.testing.expect(h.state.turnPhase(h.state.md.currentMetrics().?) == .stopping);
     const before = h.state.path_generation;
     const usage =
         \\{"type":"turn_stats","seq":3,"prompt_tokens":100,"cached_tokens":80,"completion_tokens":10}
@@ -4886,7 +4938,7 @@ test "interrupt drains usage and distinct calls sharing an ID without replaying 
     try uxEvent(&h,
         \\{"type":"tool_start","seq":4,"name":"write","call_id":"w","args_summary":"two"}
     );
-    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted and h.state.md.active_tool_count == 0);
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == null and h.state.md.active_tool_count == 1);
     const result =
         \\{"type":"tool_end","seq":5,"name":"write","call_id":"w","display":{"kind":"diff","path":"two"}}
     ;
