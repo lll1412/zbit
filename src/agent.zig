@@ -1779,6 +1779,7 @@ pub const Session = struct {
 
         // 仅在 WAL 持久化成功后才移除 unknown_meta 与 unknown_calls
         markSessionMemoryDirty(self);
+        errdefer publishSessionMemorySnapshot(self);
         {
             self.history_mutex.lockUncancelable(self.io);
             defer self.history_mutex.unlock(self.io);
@@ -5004,6 +5005,7 @@ pub const Session = struct {
         errdefer if (!owned_in_history) l0.free(content_d);
 
         markSessionMemoryDirty(self);
+        errdefer publishSessionMemorySnapshot(self);
         {
             self.history_mutex.lockUncancelable(self.io);
             defer self.history_mutex.unlock(self.io);
@@ -5880,7 +5882,7 @@ pub const Session = struct {
                 } else |err| {
                     const fail_turn_id = self.next_turn_id -| 1;
                     emitEvent(self, .{ .done = .{ .turn_id = fail_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
-                    emitTerminalTurnFailureSample(self, fail_turn_id);
+                    emitTerminalTurnFailureSample(self, fail_turn_id, true);
                 }
                 continue;
             }
@@ -9255,9 +9257,13 @@ fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     }
 }
 
-fn emitTerminalTurnFailureSample(self: *Session, turn_id: u64) void {
+fn emitTerminalTurnFailureSample(self: *Session, turn_id: u64, reset_l2_metrics: bool) void {
     self.state_op_mutex.lockUncancelable(self.io);
     defer self.state_op_mutex.unlock(self.io);
+    if (reset_l2_metrics) {
+        self.l2_step_peak_bytes = self.turn_arena.queryCapacity();
+        self.l2_last_reset_ok = null;
+    }
     publishSessionMemorySnapshot(self);
     emitSessionMemorySample(self, .turn_post_reset, turn_id);
 }
@@ -9276,7 +9282,7 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
         }
         if (!emitted_done) {
             emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
-            emitTerminalTurnFailureSample(self, attempted_turn_id);
+            emitTerminalTurnFailureSample(self, attempted_turn_id, err == error.Canceled);
         }
     };
 }
@@ -32722,4 +32728,92 @@ test "memory attribution preserves active-turn dirty state across intermediate p
     try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"type\":\"turn_done\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"type\":\"memory_sample\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"phase\":\"turn_post_reset\"") != null);
+}
+
+test "memory attribution clears stale on reconciliation OOM and resets L2 metrics on steer OOM" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var root_tracker = mem_mod.TrackingAllocator.init(gpa);
+    const tracked_gpa = root_tracker.allocator();
+
+    var tel = mem_mod.MemoryTelemetry.init(io, .other, &root_tracker, null, null);
+    var allocs = mem_mod.Allocators.initWithTelemetry(tracked_gpa, &tel);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", tracked_gpa);
+    defer tracked_gpa.free(ws_abs);
+
+    var ext = try ext_mod.ExtManager.load(tracked_gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(tracked_gpa, false);
+    defer reg.deinit();
+
+    var fail_alloc = std.testing.FailingAllocator.init(tracked_gpa, .{ .fail_index = 0 });
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .model = "mock-oom",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. Reconciliation failures across every OOM point (including after markSessionMemoryDirty) must re-publish snapshot instead of leaving .stale
+    var rec_oom_seen = false;
+    var rec_ok = false;
+    var rec_fi: usize = 0;
+    while (rec_fi < 32) : (rec_fi += 1) {
+        if (sess.unknown_calls.items.len == 0) {
+            try sess.unknown_calls.append(tracked_gpa, try tracked_gpa.dupe(u8, "call_oom_rec"));
+        }
+        fail_alloc = std.testing.FailingAllocator.init(tracked_gpa, .{ .fail_index = rec_fi });
+        allocs.l0 = fail_alloc.allocator();
+        const rec_res = sess.reconcileUnknownCall("call_oom_rec", "external");
+        allocs.l0 = tracked_gpa;
+        if (rec_res) |did| {
+            try std.testing.expect(did);
+            rec_ok = true;
+            break;
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            rec_oom_seen = true;
+            const v_rec_oom = tel.captureSnapshot(mem_mod.traceNowMs(io));
+            try std.testing.expectEqual(mem_mod.AttributionStatus.complete, v_rec_oom.attribution_status);
+        }
+    }
+    try std.testing.expect(rec_oom_seen);
+    try std.testing.expect(rec_ok);
+    try std.testing.expectEqual(mem_mod.AttributionStatus.complete, tel.captureSnapshot(mem_mod.traceNowMs(io)).attribution_status);
+
+    // 2. Steer OOM must reset stale previous-turn L2 peak/reset metrics and emit clean turn_post_reset sample
+    sess.l2_step_peak_bytes = 9_999_999;
+    sess.l2_last_reset_ok = true;
+
+    const trace_path = try std.fs.path.join(tracked_gpa, &.{ ws_abs, "steer_oom.jsonl" });
+    defer tracked_gpa.free(trace_path);
+    try std.testing.expect(mem_mod.initTraceFile(io, trace_path, .fromMode(0o600)));
+    defer mem_mod.deinitTrace(io);
+
+    try sess.steer_queue.append(tracked_gpa, .{
+        .client_op_id = try tracked_gpa.dupe(u8, "op_steer_1"),
+        .text = try tracked_gpa.dupe(u8, "steer payload"),
+        .enqueue_epoch = 0,
+    });
+    try sess.pushCommand(.close);
+
+    fail_alloc = std.testing.FailingAllocator.init(tracked_gpa, .{ .fail_index = 0 });
+    allocs.l0 = fail_alloc.allocator();
+    try sess.run();
+    allocs.l0 = tracked_gpa;
+
+    try std.testing.expectEqual(@as(usize, 0), sess.l2_step_peak_bytes);
+    try std.testing.expectEqual(@as(?bool, null), sess.l2_last_reset_ok);
+    try std.testing.expectEqual(mem_mod.AttributionStatus.complete, tel.captureSnapshot(mem_mod.traceNowMs(io)).attribution_status);
+
+    mem_mod.deinitTrace(io);
+    const trace_got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, tracked_gpa, .limited(64 * 1024));
+    defer tracked_gpa.free(trace_got);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"type\":\"memory_sample\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"phase\":\"turn_post_reset\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"l2_step_peak_bytes\":9999999") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_got, "\"l2_reset_ok\"") == null);
 }

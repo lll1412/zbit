@@ -1766,11 +1766,11 @@ fn writeMemorySampleV2Internal(
             }) catch return null;
 
             const owner_l2_peak: ?usize = if (trigger) |tr|
-                (if (tr.owner_parts) |op| (if (op.l2_step_peak_bytes > 0) op.l2_step_peak_bytes else view.l2_step_peak_bytes) else view.l2_step_peak_bytes)
+                (if (tr.owner_parts) |op| (if (op.l2_step_peak_bytes > 0) op.l2_step_peak_bytes else null) else null)
             else
                 view.l2_step_peak_bytes;
             const owner_l2_reset: ?bool = if (trigger) |tr|
-                (if (tr.owner_parts) |op| (op.l2_reset_ok orelse view.l2_reset_ok) else view.l2_reset_ok)
+                (if (tr.owner_parts) |op| op.l2_reset_ok else null)
             else
                 view.l2_reset_ok;
 
@@ -2346,6 +2346,41 @@ test "MemoryTelemetry v2 serialization fits within inline slot and uses zero hot
     defer popped.deinit();
     try std.testing.expect(popped.overflow_owned == null);
     try std.testing.expectEqualStrings(line, popped.slice);
+}
+
+test "MemoryTelemetry trigger sample omits cross-session L2 details when owner lacks them" {
+    const io = std.testing.io;
+    var root_tracker = TrackingAllocator.init(std.testing.allocator);
+    var tel = MemoryTelemetry.init(io, .other, &root_tracker, null, null);
+
+    const h1 = tel.registerSession();
+    defer tel.unregisterSession(h1);
+    tel.publishSession(h1, .{
+        .l2_arena_bytes = 4096,
+        .l2_step_peak_bytes = 8388608,
+        .l2_reset_ok = true,
+    });
+
+    const h2 = tel.registerSession();
+    defer tel.unregisterSession(h2);
+
+    var buf: [TRACE_SLOT_BYTES]u8 = undefined;
+    const with_empty_owner = tel.formatSampleLine(io, &buf, .turn_post_reset, .{
+        .lineage = .{ .session_id = "s_b", .parent_session_id = "", .root_session_id = "s_b", .role = "root", .owner_id = h2.owner_id },
+        .owner_parts = .{
+            .l2_step_peak_bytes = 0,
+            .l2_reset_ok = null,
+        },
+    }).?;
+    try std.testing.expect(std.mem.indexOf(u8, with_empty_owner, "\"l2_step_peak_bytes\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, with_empty_owner, "\"l2_reset_ok\"") == null);
+
+    const without_owner = tel.formatSampleLine(io, &buf, .session_change, .{
+        .lineage = .{ .session_id = "s_c", .parent_session_id = "", .root_session_id = "s_c", .role = "root", .owner_id = 99999 },
+        .owner_parts = null,
+    }).?;
+    try std.testing.expect(std.mem.indexOf(u8, without_owner, "\"l2_step_peak_bytes\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, without_owner, "\"l2_reset_ok\"") == null);
 }
 
 test "MemoryTelemetry 128-slot saturation reports partial and recovers to complete on unregister" {
