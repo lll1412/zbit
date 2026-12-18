@@ -773,6 +773,9 @@ pub const MarkdownStreamState = struct {
     leading_summary: ?TurnMetrics = null,
     turn_ids: std.ArrayList(u64) = .empty,
     next_turn_id_hint: u64 = 1,
+    // Only confirmed server IDs belong here. Optimistic prompts, including
+    // steers, can advance next_turn_id_hint without starting a server turn.
+    last_done_turn: u64 = 0,
     active_tools: std.ArrayList(ActiveToolEntry) = .empty,
     thinking_segments: std.ArrayList(ThinkingSegment) = .empty,
     active_thinking_seg: ?usize = null,
@@ -878,6 +881,7 @@ pub const MarkdownStreamState = struct {
         self.leading_summary = null;
         self.turn_ids.clearRetainingCapacity();
         self.next_turn_id_hint = 1;
+        self.last_done_turn = 0;
         self.active_tools.clearRetainingCapacity();
         self.thinking_segments.clearRetainingCapacity();
         self.active_thinking_seg = null;
@@ -1391,6 +1395,7 @@ pub const MarkdownStreamState = struct {
     /// Transfers line ownership out of `older` atomically after pre-allocating capacity.
     pub fn prependFrom(self: *MarkdownStreamState, alloc: std.mem.Allocator, older: *MarkdownStreamState) !void {
         try older.flushPending(alloc);
+        self.last_done_turn = @max(self.last_done_turn, older.last_done_turn);
         if (older.lines.items.len == 0) {
             if (self.leading_summary == null) self.leading_summary = older.leading_summary;
             return;

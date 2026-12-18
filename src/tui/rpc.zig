@@ -1225,6 +1225,14 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
     state.panel.jobs_vp.ensureVisible(state.panel.bodyRows());
 }
 
+// A completed reply may still have text queued for smooth rendering. Drain
+// the earlier stream and commit its receipt before inserting a local notice.
+fn appendLocalMessage(l0: std.mem.Allocator, state: *TuiAppState, text: []const u8) !void {
+    try flushStreamPacer(l0, state);
+    try state.md.feedText(l0, text);
+    try state.md.flushPending(l0);
+}
+
 pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj: std.json.ObjectMap) !void {
     const enabled = if (robj.get("enabled")) |v| if (v == .bool) v.bool else false else false;
     const busy = if (robj.get("busy")) |v| if (v == .bool) v.bool else false else false;
@@ -1232,16 +1240,14 @@ pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj:
     const live_servers: u64 = if (robj.get("live_servers")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
 
     if (!enabled) {
-        try state.md.feedText(l0, "\n[mcp] disabled — enable via Ctrl+P (mcp enabled) or `zbit config set mcp.enabled true`\n");
-        try state.md.flushPending(l0);
+        try appendLocalMessage(l0, state, "\n[mcp] disabled — enable via Ctrl+P (mcp enabled) or `zbit config set mcp.enabled true`\n");
         state.setNotice("mcp disabled");
         return;
     }
     if (load_error.len > 0) {
         const line = try l0.print("\n[mcp] load error: {s}\n", .{load_error});
         defer l0.free(line);
-        try state.md.feedText(l0, line);
-        try state.md.flushPending(l0);
+        try appendLocalMessage(l0, state, line);
         state.setNotice("mcp load error");
         return;
     }
@@ -1287,8 +1293,7 @@ pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj:
             }
         }
     }
-    try state.md.feedText(l0, w.written());
-    try state.md.flushPending(l0);
+    try appendLocalMessage(l0, state, w.written());
     state.setNotice(if (busy) "mcp status cached (call in flight)" else "mcp status loaded");
 }
 
@@ -1622,12 +1627,16 @@ fn feedTranscriptMessagesIntoMarkdown(
             if (md.currentMetrics()) |m| {
                 const same_turn = msg_turn_id == null or msg_turn_id.? == md.turn_ids.items[md.turn_ids.items.len - 1];
                 if (same_turn and readReplySummary(m, mobj)) {
+                    if (msg_turn_id) |id| md.last_done_turn = @max(md.last_done_turn, id);
                     m.outcome = .completed;
                     m.reply_end = md.lines.items.len -| md.last_turn_start_li;
                 }
             } else if (msg_turn_id) |id| {
                 var summary: md_mod.TurnMetrics = .{ .server_turn = id, .outcome = .completed, .reply_end = md.lines.items.len };
-                if (readReplySummary(&summary, mobj)) md.leading_summary = summary;
+                if (readReplySummary(&summary, mobj)) {
+                    md.last_done_turn = @max(md.last_done_turn, id);
+                    md.leading_summary = summary;
+                }
             }
         } else if (std.mem.eql(u8, role, "tool")) {
             const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
@@ -2045,8 +2054,7 @@ pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, cli
     state.rewind_restore_files = false;
     const msg_count: usize = if (obj.get("messages")) |mv| if (mv == .array) mv.array.items.len else 0 else 0;
     if (msg_count == 0) {
-        try state.md.feedText(l0, "\n[session resumed: 0 active messages (rewound to turn 0) · press Esc Esc or /rewind to restore a previous branch]\n");
-        try state.md.flushPending(l0);
+        try appendLocalMessage(l0, state, "\n[session resumed: 0 active messages (rewound to turn 0) · press Esc Esc or /rewind to restore a previous branch]\n");
         state.setNotice("session resumed (0 active)");
     } else {
         state.setNotice("session resumed");
@@ -2057,8 +2065,7 @@ pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, cli
             .{state.unknown_calls.items.len},
         );
         defer l0.free(warn);
-        try state.md.feedText(l0, warn);
-        try state.md.flushPending(l0);
+        try appendLocalMessage(l0, state, warn);
         state.setNotice("unresolved tool calls (use /reconcile)");
     }
     if (needsSessionsListRefresh(state)) {
@@ -2447,8 +2454,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (!is_busy) {
                             const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "compact", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
-                            try state.md.feedText(l0, err_line);
-                            try state.md.flushPending(l0);
+                            try appendLocalMessage(l0, state, err_line);
                         }
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
@@ -2502,8 +2508,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (!is_busy) {
                             const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "resume", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
-                            try state.md.feedText(l0, err_line);
-                            try state.md.flushPending(l0);
+                            try appendLocalMessage(l0, state, err_line);
                         }
                     } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
                         state.req_turn_inject = null;
@@ -2527,8 +2532,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         try state.md.finalizeIncompleteTurn(l0, .failed);
                         const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "send", msg, friendlyErrorLong(state.language(), msg));
                         defer l0.free(err_line);
-                        try state.md.feedText(l0, err_line);
-                        try state.md.flushPending(l0);
+                        try appendLocalMessage(l0, state, err_line);
                     } else if ((state.pending_model_req_id != null and resp_id < state.pending_model_req_id.?) or
                         (state.pending_provider_req_id != null and resp_id < state.pending_provider_req_id.?) or
                         (state.req_config_set != null and resp_id < state.req_config_set.?))
@@ -2592,8 +2596,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 .{state.unknown_calls.items.len},
                             );
                             defer l0.free(warn);
-                            try state.md.feedText(l0, warn);
-                            try state.md.flushPending(l0);
+                            try appendLocalMessage(l0, state, warn);
                             state.setNotice("unresolved tool calls (use /reconcile)");
                         }
                     } else if (state.req_outcome_reconcile != null and resp_id == state.req_outcome_reconcile.?) {
@@ -2683,8 +2686,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (expl.len > 0) {
                             const line = try l0.print("\n[config] {s}\n", .{expl});
                             defer l0.free(line);
-                            try state.md.feedText(l0, line);
-                            try state.md.flushPending(l0);
+                            try appendLocalMessage(l0, state, line);
                             state.setNotice(expl);
                         }
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
@@ -2771,8 +2773,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         const summary_line = nbuf[0..nw.end];
                         const md_note = try l0.print("\n[{s}]\n", .{summary_line});
                         defer l0.free(md_note);
-                        try state.md.feedText(l0, md_note);
-                        try state.md.flushPending(l0);
+                        try appendLocalMessage(l0, state, md_note);
                         state.setNotice(summary_line);
                         sendContextStatsRpc(client, state);
                     } else if (state.req_provider_probe != null and resp_id == state.req_provider_probe.?) {
@@ -3014,6 +3015,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (ev_sid != null and state.root_session_id_len != 0 and !std.mem.eql(u8, ev_sid.?, state.rootSessionId())) return;
                 if (state.active_turn_epoch != null and state.active_turn_epoch.? != state.session_epoch) return;
                 if (is_start and ev_gen != null and ev_gen.? < state.branch_generation) return;
+                if (jsonU64(p, "turn_id")) |tid| {
+                    if (tid > 0 and tid <= state.md.last_done_turn) return;
+                }
             }
             if (!is_child_ev and (is_finish or is_stream_ev)) {
                 if (state.md.currentMetrics()) |m| {
@@ -3476,8 +3480,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!is_child_ev) {
                     try flushStreamPacer(l0, state);
                     state.ctx_telemetry.cache_regressions += 1;
-                    try state.md.feedText(l0, "\n[warning] L0 KV prefix cache regression detected\n");
-                    try state.md.flushPending(l0);
+                    try appendLocalMessage(l0, state, "\n[warning] L0 KV prefix cache regression detected\n");
                     state.setNotice("L0 cache regression");
                     state.immediate_render_needed = true;
                 }
@@ -3487,8 +3490,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     const ctok: u64 = if (p.get("context_tokens")) |cv| if (cv == .integer and cv.integer >= 0) @intCast(cv.integer) else 0 else 0;
                     const warn_line = try l0.print("\n[warning] context window limit reached ({d} tok); run /compact\n", .{ctok});
                     defer l0.free(warn_line);
-                    try state.md.feedText(l0, warn_line);
-                    try state.md.flushPending(l0);
+                    try appendLocalMessage(l0, state, warn_line);
                     state.setNotice("context overflow");
                     state.immediate_render_needed = true;
                 }
@@ -3550,9 +3552,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     return;
                 }
 
-                if (p.get("turn_id")) |tv| if (tv == .integer and tv.integer > 0) {
-                    state.md.setLastTurnId(@intCast(tv.integer));
-                };
+                const finished_id = jsonU64(p, "turn_id") orelse
+                    (if (state.md.currentMetrics()) |m| m.server_turn orelse 0 else 0);
+                if (finished_id > 0) {
+                    state.md.last_done_turn = @max(state.md.last_done_turn, finished_id);
+                    state.md.setLastTurnId(finished_id);
+                }
                 const epoch_matches = (state.active_turn_epoch == null or state.active_turn_epoch.? == state.session_epoch);
 
                 // Capture elapsed time at the event, before draining the final text.
@@ -3593,8 +3598,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.setNotice(reason);
                     const err_line = try formatTranscriptErrorAlloc(l0, state.language(), null, reason, friendlyErrorLong(state.language(), err_msg));
                     defer l0.free(err_line);
-                    try state.md.feedText(l0, err_line);
-                    try state.md.flushPending(l0);
+                    try appendLocalMessage(l0, state, err_line);
                 } else if (!ok) {
                     state.setNotice("turn failed");
                 } else {

@@ -4835,6 +4835,90 @@ test "late starts and local status cannot claim the current reply" {
     try std.testing.expect(st.md.currentMetrics().?.action == .replying);
 }
 
+test "replayed turn cannot take over the next optimistic prompt or end it early" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    const old =
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    ;
+    const done =
+        \\{"type":"done","turn_id":7,"ok":true}
+    ;
+    try uxEvent(&h, old);
+    try uxEvent(&h, done);
+    try uxEvent(&h, old);
+    try std.testing.expect(!st.is_running);
+    try st.md.appendUserMessage(a, "second");
+    st.beginMetrics();
+    st.is_running = true;
+    st.active_turn_epoch = st.session_epoch;
+    try uxEvent(&h, old);
+    try uxEvent(&h, done);
+    try std.testing.expect(st.is_running and st.md.currentMetrics().?.server_turn == null);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"second","turn_id":8}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":8,"ok":true}
+    );
+    try std.testing.expect(!st.is_running and st.md.currentMetrics().?.server_turn == 8);
+}
+
+test "a local notice follows the paced reply even before the last frame paints" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.stream_pacing_enabled = true;
+    st.pacer.smooth = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try uxEvent(&h,
+        \\{"type":"text_delta","turn_id":7,"text":"tail fragment"}
+    );
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":true,"turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":31}}
+    );
+    try std.testing.expect(st.pacer.finish == .completed and st.pacer.hasPending());
+    const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
+    defer status.deinit();
+    try rpc.handleMcpStatusResponse(a, st, status.value.object);
+    try std.testing.expect(!st.pacer.hasPending() and st.md.currentMetrics().?.outcome == .completed);
+    try h.render();
+    const row = (try locate(&h, "saved · 1.4s · 31 tok/s")).row;
+    try std.testing.expectEqual((try locate(&h, "tail fragment")).row + 2, row);
+    try std.testing.expect(row < (try locate(&h, "[mcp] disabled")).row);
+}
+
+test "hidden tool categories keep active actions and errors but hide successful arguments" {
+    const a = std.testing.allocator;
+    for ([_]theme.TimelinePreset{ .text_only, .quiet }) |preset| {
+        var h = try Harness.init(a, std.testing.io, 80, 28);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs.detail = theme.TimelineDetail.fromPreset(preset);
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try st.md.appendToolStartWithTarget(a, "id", "bash", "echo hidden");
+        try h.render();
+        try std.testing.expect(try h.screenHas("echo hidden"));
+        try st.md.appendToolEndWithTarget(a, "id", "bash", "echo hidden", false, "ok");
+        try h.render();
+        try std.testing.expect(!try h.screenHas("echo hidden"));
+        try st.md.appendToolStartWithTarget(a, "id2", "bash", "echo failed");
+        try st.md.appendToolEndWithTarget(a, "id2", "bash", "echo failed", true, "bad");
+        try h.render();
+        try std.testing.expect(try h.screenHas("echo failed"));
+    }
+}
+
 test "an interrupt request racing a successful server reply preserves its text and receipt" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);

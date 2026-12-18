@@ -763,7 +763,7 @@ pub fn isMarkdownTableSeparator(line: []const u8) bool {
     return has_dash;
 }
 
-fn toolCategory(name: []const u8) theme.TimelineCategory {
+pub fn toolCategory(name: []const u8) theme.TimelineCategory {
     if (std.mem.eql(u8, name, "bash") or
         std.mem.eql(u8, name, "shell") or
         std.mem.eql(u8, name, "exec") or

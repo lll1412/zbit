@@ -452,8 +452,12 @@ fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.
         .processing => {},
         .replying => return .{ .label = lang.text("Replying", "正在回复") },
         .tool => if (m.last_tool) |i| {
-            if (i < lines.len and (lines[i].kind == .tool_ok or lines[i].kind == .tool_err))
-                return toolStep(fa, lang, &lines[i]);
+            if (i < lines.len) {
+                const line = &lines[i];
+                const visible = state.timeline_prefs.detail.category(layout.toolCategory(line.text)).placement != .hidden;
+                if (line.kind == .tool_err or (line.kind == .tool_ok and visible))
+                    return toolStep(fa, lang, line);
+            }
         },
         .thinking => {
             const visible = state.timeline_prefs.detail.thinking.placement != .hidden;
