@@ -451,9 +451,10 @@ fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.
     switch (m.action) {
         .processing => {},
         .replying => return .{ .label = lang.text("Replying", "正在回复") },
-        .tool => if (m.last_tool) |i| {
-            if (i < lines.len) {
-                const line = &lines[i];
+        .tool => if (m.last_tool) |offset| {
+            const i = @as(isize, @intCast(md.last_turn_start_li)) + offset;
+            if (i >= 0 and i < md.lines.items.len) {
+                const line = &md.lines.items[@intCast(i)];
                 const visible = state.timeline_prefs.detail.category(layout.toolCategory(line.text)).placement != .hidden;
                 if (line.kind == .tool_err or (line.kind == .tool_ok and visible))
                     return toolStep(fa, lang, line);
@@ -558,7 +559,10 @@ fn toolPreview(fa: std.mem.Allocator, win: vaxis.Window, step: LiveStep, cols: u
     if (win.gwidth(text) <= cols) return text;
     if (step.kind == .command and std.mem.startsWith(u8, text, "cd ")) {
         if (std.mem.indexOf(u8, text, " && ")) |i| {
-            if (win.gwidth(text[0..i]) > 5)
+            // Only elide a simple directory operand. Preserve compound
+            // commands, substitutions and quoted separators on narrow screens.
+            if (i > 3 and win.gwidth(text[0..i]) > 5 and
+                std.mem.indexOfAny(u8, text[3..i], " \t;&|$()<>\\'\"\x60\r\n") == null)
                 text = try fa.print("cd …{s}", .{text[i..]});
         }
     }
@@ -1683,7 +1687,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try layout.rebuildVisualRowCacheFor(l0, state, tl_md, tl_cache, is_root_tl, cache_key, body_text_w, card_w);
         }
         try layout.rebuildTailRowsFor(l0, state, tl_md, tl_cache, child_is_running, body_text_w, card_w);
-        if (is_root_tl) layout.projectFoldMotion(state);
+        if (is_root_tl) try layout.projectFoldMotion(l0, state);
 
         const total = layout.cacheTotalRows(tl_cache);
         tl_vp.total_items = total;

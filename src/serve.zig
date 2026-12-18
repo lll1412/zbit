@@ -3706,9 +3706,26 @@ fn serverEventPumpTask(
         }
         const line = serializeEventNotification(l0, wire_ev) catch return;
         defer l0.free(line);
+        // Root events carry no session id. Fence the sequence check and the
+        // write together: a session/new or resume response must never overtake
+        // an accepted notification from the previous session.
+        write_mutex.lock(io) catch return;
+        defer write_mutex.unlock(io);
         if (!(hub.publishWire(wire_ev, std.mem.trimEnd(u8, line, "\n")) catch return)) continue;
-        writeFrameLocked(io, out_file, write_mutex, line) catch return;
+        out_file.writeStreamingAll(io, line) catch return;
     }
+}
+
+test "an anonymous done queued before session/new cannot seal the next session's first turn" {
+    const a = std.testing.allocator;
+    var hub = SubscriptionHub.init(a, std.testing.io, 2);
+    defer hub.deinit();
+    const ev: agent.Event = .{ .seq = 12, .branch_generation = 0, .payload = .{ .done = .{ .turn_id = 1, .ok = true } } };
+    const line = try serializeEventNotification(a, ev);
+    defer a.free(line);
+    hub.resetSession(0, 13);
+    try std.testing.expect(!try hub.publishWire(ev, std.mem.trimEnd(u8, line, "\n")));
+    try std.testing.expectEqual(0, hub.core_seq);
 }
 
 fn writeSubagentLifecycleFields(w: *std.Io.Writer, lc: agent.SubagentLifecyclePayload) !void {

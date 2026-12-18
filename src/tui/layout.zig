@@ -3170,7 +3170,15 @@ pub fn cacheTotalRows(cache: *const state_mod.VisualRowCache) usize {
 }
 
 pub fn cacheVisualRowAt(cache: *const state_mod.VisualRowCache, visible: usize) VisualRow {
-    const idx = if (visible >= cache.hidden_start) visible + cache.hidden_rows else visible;
+    var idx = visible;
+    for (cache.hidden_runs) |run| {
+        if (visible < run.visible) break;
+        idx += run.len;
+    }
+    return rawVisualRowAt(cache, idx);
+}
+
+fn rawVisualRowAt(cache: *const state_mod.VisualRowCache, idx: usize) VisualRow {
     if (idx < cache.prefix_rows.len) return cache.prefix_rows[idx];
     var rem = idx - cache.prefix_rows.len;
     const stable = stableRowsOf(cache);
@@ -3196,9 +3204,18 @@ pub fn cacheVisualRowAt(cache: *const state_mod.VisualRowCache, visible: usize) 
     return cache.footer_rows[rem];
 }
 
+// All hidden runs are within one turn. Later prompts move up with the
+// projected rows, including their scroll anchors and sticky headers.
+fn visibleTurnMeta(cache: *const state_mod.VisualRowCache, meta: TurnVisualMeta) TurnVisualMeta {
+    var visible = meta;
+    if (cache.hidden_runs.len != 0 and meta.first_row > cache.hidden_runs[0].raw)
+        visible.first_row -|= cache.hidden_rows;
+    return visible;
+}
+
 pub fn turnMetaAt(cache: *const state_mod.VisualRowCache, turn_num: usize) TurnVisualMeta {
-    if (turn_num < cache.prefix_turn_meta.len) return cache.prefix_turn_meta[turn_num];
-    if (cache.turn_meta.len > 0 and turn_num == cache.total_turns) return cache.turn_meta[0];
+    if (turn_num < cache.prefix_turn_meta.len) return visibleTurnMeta(cache, cache.prefix_turn_meta[turn_num]);
+    if (cache.turn_meta.len > 0 and turn_num == cache.total_turns) return visibleTurnMeta(cache, cache.turn_meta[0]);
     return .{};
 }
 
@@ -3211,12 +3228,12 @@ pub fn turnMetaByTurnId(cache: *const state_mod.VisualRowCache, target_turn_id: 
     for (cache.prefix_turn_meta, 0..) |tm, idx| {
         if (!tm.has_rows) continue;
         const tid: u64 = if (tm.turn_id > 0) tm.turn_id else @as(u64, @intCast(idx));
-        if (tid == target_turn_id) return tm;
+        if (tid == target_turn_id) return visibleTurnMeta(cache, tm);
     }
     if (cache.turn_meta.len > 0 and cache.turn_meta[0].has_rows) {
         const tm = cache.turn_meta[0];
         const tid: u64 = if (tm.turn_id > 0) tm.turn_id else @as(u64, @intCast(cache.total_turns));
-        if (tid == target_turn_id) return tm;
+        if (tid == target_turn_id) return visibleTurnMeta(cache, tm);
     }
     return .{};
 }
@@ -3357,9 +3374,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             // Keyboard navigation must see the same rows as hit testing and
             // painting, including the offset of rows below a moving group.
             const raw_row = seg.base + it.row;
-            const after = raw_row >= cache.hidden_start;
-            if (after and raw_row - cache.hidden_start < cache.hidden_rows) continue;
-            const global_row = if (after) raw_row - cache.hidden_rows else raw_row;
+            const global_row = projectedRow(cache, raw_row) orelse continue;
             last = k;
             last_row = global_row;
             if (global_row >= cache.last_scroll_offset and global_row < cache.last_scroll_offset + cache.last_vis_body_h) {
@@ -3426,7 +3441,7 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
 
 // Only the visible disclosure moves. The expanded layout and its source ids
 // stay intact, so a second click can reverse from the current reveal.
-fn startFoldMotion(state: *TuiAppState, clicked: ?u64, opening: bool) void {
+fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
     const old = state.fold_motion;
     state.fold_motion = null;
     if (!state.focus_layout or state.child_view.active or !state.shimmer_enabled or
@@ -3441,9 +3456,12 @@ fn startFoldMotion(state: *TuiAppState, clicked: ?u64, opening: bool) void {
         if (row.vkind != .turn_progress) continue;
         const key = row.fold_key orelse continue;
         if (clicked != null and clicked.? != key) continue;
+        // Ctrl+O restores individual choices. A manually opened turn may
+        // remain open throughout both presses.
+        const opening = !progressFolded(state, key);
         const now = state.md.currentMs();
         const from = if (old != null and old.?.key == key) old.?.fraction(now) else @as(u16, if (row.fold_is_folded) 0 else 1000);
-        if ((opening and from == 1000) or (!opening and from == 0)) return;
+        if ((opening and from == 1000) or (!opening and from == 0)) continue;
         state.fold_motion = .{ .key = key, .turn = row.turn_num, .opening = opening, .global = clicked == null, .start_ms = now, .from = from };
         return;
     }
@@ -3460,24 +3478,60 @@ pub fn advanceFoldMotion(state: *TuiAppState) void {
     }
 }
 
-pub fn projectFoldMotion(state: *TuiAppState) void {
+fn projectedRow(cache: *const state_mod.VisualRowCache, raw: usize) ?usize {
+    var visible = raw;
+    for (cache.hidden_runs) |run| {
+        if (raw < run.raw) break;
+        if (raw - run.raw < run.len) return null;
+        visible -= run.len;
+    }
+    return visible;
+}
+
+pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
     const cache = &state.row_cache;
+    cache.hidden_runs = &.{};
     cache.hidden_rows = 0;
+    const runs = &state.fold_ranges;
+    runs.clearRetainingCapacity();
     const motion = state.fold_motion orelse return;
     const total = cacheTotalRows(cache);
     var i = turnMetaAt(cache, motion.turn).first_row;
     while (i < total) : (i += 1) {
-        const row = cacheVisualRowAt(cache, i);
+        const row = rawVisualRowAt(cache, i);
         if (row.turn_num != motion.turn) return;
         if (row.fold_key != motion.key) continue;
-        const start = i + 1;
-        var end = start;
-        while (end < total and cacheVisualRowAt(cache, end).in_group) end += 1;
-        const count = end - start;
+        // Reveal child rows in order even when prose separates tool calls.
+        // Prose and the reply receipt always stay visible.
+        var count: usize = 0;
+        i += 1;
+        while (i < total) : (i += 1) {
+            const child = rawVisualRowAt(cache, i);
+            if (child.turn_num != motion.turn) break;
+            if (!child.in_group) continue;
+            if (runs.getLastOrNull()) |last| {
+                if (last.raw + last.len == i) {
+                    runs.items[runs.items.len - 1].len += 1;
+                    count += 1;
+                    continue;
+                }
+            }
+            try runs.append(l0, .{ .raw = i, .visible = 0, .len = 1 });
+            count += 1;
+        }
         const fraction = motion.fraction(state.md.currentMs());
-        const shown = (@min(count, @as(usize, cache.last_vis_body_h)) * fraction + 500) / 1000;
-        cache.hidden_start = start + shown;
-        cache.hidden_rows = count - shown;
+        var shown = (@min(count, @as(usize, cache.last_vis_body_h)) * fraction + 500) / 1000;
+        var first: usize = 0;
+        for (runs.items) |*run| {
+            const reveal = @min(shown, run.len);
+            run.raw += reveal;
+            run.len -= reveal;
+            shown -= reveal;
+            if (run.len == 0) first += 1;
+            run.visible = run.raw - cache.hidden_rows;
+            cache.hidden_rows += run.len;
+        }
+        cache.hidden_runs = runs.items[first..];
         return;
     }
 }
@@ -3486,7 +3540,7 @@ pub fn toggleBlock(l0: std.mem.Allocator, state: *TuiAppState, key: u64, folded:
     const opening = if (state.fold_motion) |m| (if (m.key == key) !m.opening else folded) else folded;
     try state.toggleFoldOverride(l0, key, opening);
     if (opening) anchorExpansion(state, key);
-    startFoldMotion(state, key, opening);
+    startFoldMotion(state, key);
 }
 
 /// Preserve the clicked header (or the last visible folded activity for Ctrl+O)
@@ -3529,7 +3583,6 @@ pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     const progress = if (state.md.currentMetrics()) |m| state.focus_layout and m.hasProgress() else false;
     const opening = state.global_detail_fold == .inherit or (progress and state.global_detail_fold == .collapsed);
     if (opening) anchorExpansion(state, null);
-    startFoldMotion(state, null, opening);
     if (progress and state.global_detail_fold == .expanded) {
         // Return to the user's own disclosure choices on the second press.
         state.cycleDetailFold();
@@ -3538,6 +3591,7 @@ pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
         if (opening and state.global_detail_fold == .collapsed) state.setGlobalDetailFold(.inherit);
         state.cycleDetailFold();
     }
+    startFoldMotion(state, null);
     return true;
 }
 

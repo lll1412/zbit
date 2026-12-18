@@ -690,7 +690,8 @@ pub const TurnMetrics = struct {
     tool_count: u32 = 0,
     // Offsets from the prompt survive prepending an older transcript page.
     reply_end: ?usize = null,
-    last_tool: ?usize = null,
+    // A steer can move the active prompt past a still-running tool.
+    last_tool: ?isize = null,
     last_thought: ?usize = null,
     tracked: bool = false,
     prompt: u64 = 0,
@@ -785,7 +786,7 @@ pub const MarkdownStreamState = struct {
     attempt_thinking_mark: usize = 0,
     attempt_action: TurnMetrics.Action = .processing,
     attempt_tool_count: u32 = 0,
-    attempt_tool: ?usize = null,
+    attempt_tool: ?isize = null,
     attempt_thought: ?usize = null,
 
     pub fn init() MarkdownStreamState {
@@ -1211,7 +1212,7 @@ pub const MarkdownStreamState = struct {
         try self.active_tools.append(alloc, .{ .line_idx = line_idx, .stable_id = self.lines.items[line_idx].stable_id, .tool_index = tool_index });
         if (self.currentMetrics()) |m| {
             m.action = .tool;
-            m.last_tool = line_idx -| self.last_turn_start_li;
+            m.last_tool = @intCast(line_idx - self.last_turn_start_li);
             m.tool_count +|= 1;
         }
         self.active_tool_count += 1;
@@ -1276,8 +1277,11 @@ pub const MarkdownStreamState = struct {
             hdr_idx = mi;
             self.lines.items[mi].kind = end_kind;
             self.active_tool_count -|= 1;
-            if (target.len > 0 and self.lines.items[mi].tool_target.len == 0) {
+            // A pre-tool hook can change the target after the start event.
+            const previous = self.lines.items[mi].tool_target;
+            if (target.len > 0 and !std.mem.eql(u8, target, previous)) {
                 self.lines.items[mi].tool_target = try alloc.dupe(u8, target);
+                if (previous.len > 0) alloc.free(previous);
             }
             insert_idx = mi + 1;
             while (insert_idx < self.lines.items.len and self.lines.items[insert_idx].kind == .tool_output) : (insert_idx += 1) {}
@@ -1373,11 +1377,9 @@ pub const MarkdownStreamState = struct {
         self.committed_generation +%= 1;
         self.edit_generation +%= 1;
         if (hdr_idx < self.last_turn_start_li) self.prefix_generation +%= 1;
-        if (hdr_idx >= self.last_turn_start_li) {
-            if (self.currentMetrics()) |m| {
-                m.last_tool = hdr_idx - self.last_turn_start_li;
-                m.action = .tool;
-            }
+        if (self.currentMetrics()) |m| {
+            m.last_tool = @as(isize, @intCast(hdr_idx)) - @as(isize, @intCast(self.last_turn_start_li));
+            m.action = .tool;
         }
         self.markAttemptBoundary();
     }
@@ -1504,7 +1506,7 @@ pub const MarkdownStreamState = struct {
             for (self.lines.items[start..end], 0..) |line, offset| {
                 if (line.kind == .tool_ok or line.kind == .tool_err or line.kind == .tool_running) {
                     m.tool_count +|= 1;
-                    m.last_tool = offset;
+                    m.last_tool = @intCast(offset);
                 }
             }
             self.last_turn_start_li = self.turn_starts.items[self.turn_starts.items.len - 1];

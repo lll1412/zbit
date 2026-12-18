@@ -625,6 +625,8 @@ pub const TableGeometry = struct {
 };
 
 pub const VisualRowCache = struct {
+    pub const HiddenRun = struct { raw: usize, visible: usize, len: usize };
+
     roomy: bool = false,
     tail_table: TableGeometry = .{},
     arena: ?std.heap.ArenaAllocator = null,
@@ -674,8 +676,9 @@ pub const VisualRowCache = struct {
 
     // Last rendered viewport snapshot for ScrollAnchor vs user scroll disambiguation
     follow_after_fold: bool = false,
-    // A projection over the expanded rows. Never retain frame text or cells.
-    hidden_start: usize = 0,
+    // A single turn can interleave text and several groups of hidden rows.
+    // Borrow only coordinates from the root timeline, never text or cells.
+    hidden_runs: []const HiddenRun = &.{},
     hidden_rows: usize = 0,
     last_scroll_offset: usize = 0,
     last_vis_body_h: u16 = 0,
@@ -724,6 +727,7 @@ pub const VisualRowCache = struct {
         self.tail_rows = &.{};
         self.total_turns = 0;
         self.last_turn_id = 0;
+        self.hidden_runs = &.{};
         self.hidden_rows = 0;
         self.follow_after_fold = false;
         self.last_scroll_offset = 0;
@@ -1764,6 +1768,7 @@ pub const TuiAppState = struct {
     follow_before_inspect: bool = false,
     shimmer_enabled: bool = true,
     fold_motion: ?FoldMotion = null,
+    fold_ranges: std.ArrayList(VisualRowCache.HiddenRun) = .empty,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
     ctx_pct: u32 = 0,
@@ -2146,6 +2151,7 @@ pub const TuiAppState = struct {
         self.model_picker.deinit(alloc);
         self.queue.deinit(alloc);
         self.pacer.deinit(alloc);
+        self.fold_ranges.deinit(alloc);
         self.row_cache.deinit();
         self.path_exists_cache.deinit(alloc);
         self.md.deinit(alloc);
@@ -3106,7 +3112,8 @@ pub const TuiAppState = struct {
     }
 
     pub fn clearFoldOverrides(self: *TuiAppState) void {
-        if (self.fold_overrides.count() > 0) {
+        if (self.fold_motion != null or self.fold_overrides.count() > 0) {
+            self.fold_motion = null;
             self.fold_overrides.clearRetainingCapacity();
             self.fold_override_gen +%= 1;
         }
@@ -3137,14 +3144,12 @@ pub const TuiAppState = struct {
         for (self.md.attempt_line_mark..self.md.lines.items.len) |li| {
             const sid = self.md.lines.items[li].stable_id;
             for (tags) |tag| {
-                const k_li = (@as(u64, tag) << 48) | (@as(u64, li) & 0x0000_FFFF_FFFF_FFFF);
-                if (self.fold_overrides.remove(k_li)) changed = true;
-                if (self.focus_key != null and self.focus_key.? == k_li) self.focus_key = null;
-                if (sid != 0) {
-                    const k_sid = (@as(u64, tag) << 48) | (sid & 0x0000_FFFF_FFFF_FFFF);
-                    if (self.fold_overrides.remove(k_sid)) changed = true;
-                    if (self.focus_key != null and self.focus_key.? == k_sid) self.focus_key = null;
-                }
+                // An index is only a fallback. Removing both keys can erase a
+                // surviving prompt whose stable id happens to equal this index.
+                const id = if (sid != 0) sid else @as(u64, li);
+                const key = (@as(u64, tag) << 48) | (id & 0x0000_FFFF_FFFF_FFFF);
+                if (self.fold_overrides.remove(key)) changed = true;
+                if (self.focus_key == key) self.focus_key = null;
             }
         }
         if (changed) self.fold_override_gen +%= 1;
@@ -3665,7 +3670,16 @@ pub const TuiAppState = struct {
                 if (prev.outcome == null and prev.started_ms != null) {
                     m.server_turn = prev.server_turn;
                     m.last_accounted_seq = prev.last_accounted_seq;
+                    m.last_unsequenced_end = prev.last_unsequenced_end;
                     m.started_ms = prev.started_ms;
+                    m.tool_count = prev.tool_count;
+                    if (prev.action == .tool) {
+                        const start = self.md.turn_starts.items[self.md.turn_starts.items.len - 2];
+                        const shift: isize = @intCast(self.md.last_turn_start_li - start);
+                        if (prev.last_tool) |offset| m.last_tool = offset - shift;
+                        m.action = .tool;
+                    }
+                    self.md.markAttemptBoundary();
                 }
             }
         }

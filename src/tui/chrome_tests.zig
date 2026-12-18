@@ -5073,6 +5073,34 @@ test "a local interruption still consumes its server acknowledgement and release
     try std.testing.expect(!try h.screenHas("回复完成"));
 }
 
+test "a steer retains the call count and displays the target actually used by the hook" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try st.md.appendToolStartWithTarget(a, "r", "read", "before.txt");
+    try st.md.appendUserMessage(a, "steer");
+    st.beginMetrics();
+    try st.md.appendToolEndWithTarget(a, "r", "read", "after.txt", false, "saved");
+    try h.render();
+    try std.testing.expect(try h.screenHas("已读取 after.txt"));
+    try std.testing.expect(!try h.screenHas("已读取 before.txt"));
+    try st.md.appendUserMessage(a, "more");
+    st.beginMetrics();
+    st.md.markAttemptBoundary();
+    try st.md.feedThinking(a, "retry");
+    st.md.discardCurrentAttempt(a);
+    try h.render();
+    try std.testing.expect(try h.screenHas("已读取 after.txt"));
+    try std.testing.expectEqual(1, st.md.currentMetrics().?.tool_count);
+}
+
 test "a committed tool preceding a steer survives interrupt and keeps the new prompt anchored" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 28);
@@ -5276,6 +5304,69 @@ test "the first fold frame keeps a long disclosure anchored" {
     }
 }
 
+test "discarded line indices do not erase another prompt's stable disclosure key" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.md.next_line_id = 4;
+    try st.md.appendUserMessage(a, "first");
+    st.beginMetrics();
+    const key = (@as(u64, 2) << 48) | st.md.lines.items[0].stable_id;
+    try st.toggleFoldOverride(a, key, true);
+    st.focus_key = key;
+    try st.md.feedReply(a, "a\nb\nc\nd\ne\n");
+    try std.testing.expect(st.md.lines.items.len > 4);
+    st.pruneDiscardedFoldOverrides();
+    st.md.discardCurrentAttempt(a);
+    try std.testing.expect(st.foldOverride(key) == false and st.focus_key == key);
+}
+
+test "interleaved activity animates while prose stays visible and Ctrl+O restores a manual disclosure" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 86, 38);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "检查");
+    st.beginMetrics();
+    try st.md.feedReply(a, "开头\n");
+    try st.md.appendToolStartWithTarget(a, "r", "read", "notes.txt");
+    try st.md.appendToolEndWithTarget(a, "r", "read", "notes.txt", false, "ok");
+    try st.md.feedReply(a, "结尾");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try h.render();
+    const header = try locate(&h, "✓ 回复完成");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try std.testing.expect(st.row_cache.hidden_runs.len == 2);
+    try std.testing.expect(!try h.screenHas("notes.txt"));
+    try std.testing.expect(try h.screenHas("开头") and try h.screenHas("结尾"));
+    st.md.clock_override_ms = 180;
+    try h.render();
+    try std.testing.expect(try h.screenHas("工具调用 1 次") and !try h.screenHas("notes.txt"));
+    st.md.clock_override_ms = 270;
+    try h.render();
+    try std.testing.expect(try h.screenHas("notes.txt"));
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    for (0..2) |_| {
+        try press(&h, cycle);
+        try h.render();
+        st.md.clock_override_ms.? += 95;
+        try h.render();
+        try std.testing.expect(st.fold_motion == null and try h.screenHas("notes.txt"));
+    }
+    try std.testing.expect(st.global_detail_fold == .inherit);
+    try clickAt(&h, header.col, header.row);
+    st.md.clock_override_ms.? += 90;
+    try h.render();
+    try std.testing.expect(!try h.screenHas("notes.txt"));
+    try std.testing.expect(try h.screenHas("开头") and try h.screenHas("结尾"));
+}
+
 test "compact disclosure reverses in place without hiding a reply or replaying its status" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 84, 38);
@@ -5350,6 +5441,11 @@ test "compact live steps replace one row across newlines, fast commands, waiting
         try std.testing.expectEqual(anchor, try locate(&h, "◐ 思考中 …"));
         try std.testing.expectEqual(height, st.row_cache.last_total_rows);
 
+        const compound = "cd src; make test && echo done && echo more";
+        try md.appendToolStartWithTarget(gpa, "compound", "bash", compound);
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "◐ 执行命令 cd src;"));
+        try md.appendToolEndWithTarget(gpa, "compound", "bash", compound, false, "");
         for ([_][]const u8{ "ls", "sed" }) |name| {
             const command = try gpa.print("cd /workspace/very-long-folder/temporary-file-fixture/subdirectory/src && {s}", .{name});
             defer gpa.free(command);
