@@ -5586,11 +5586,14 @@ pub const Session = struct {
     /// The final step seals the mailbox under this same lock before emitting
     /// done. A declined injection remains entirely owned by the caller.
     pub fn steerIfActive(self: *Session, expected: ?u64, op: []const u8, text: []const u8) !bool {
+        // CancelScope's wake hook acquires mailbox_mutex. Never enter
+        // CancelScope from inside the mailbox critical section.
+        const epoch = self.cancel_scope.issueEpoch(self.io);
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
-        if (!self.turn_active_for_steer or self.active_turn_id == 0) return false;
+        if (!self.turn_active_for_steer or self.active_turn_id == 0 or self.interrupted.load(.acquire)) return false;
         if (expected) |id| if (id != self.active_turn_id) return false;
-        try self.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = .steer, .text = text, .bound_turn = self.active_turn_id } });
+        try self.enqueueInjection(.{ .client_op_id = op, .mode = .steer, .text = text, .bound_turn = self.active_turn_id }, epoch);
         return true;
     }
 
@@ -5617,42 +5620,37 @@ pub const Session = struct {
         self.steer_queue.items.len = keep;
     }
 
+    fn enqueueInjection(self: *Session, ij: @FieldType(Command, "inject"), ep: u64) !void {
+        const l0 = self.allocs.l0;
+        const op_copy = try l0.dupe(u8, ij.client_op_id);
+        errdefer l0.free(op_copy);
+        const txt_copy = try l0.dupe(u8, ij.text);
+        errdefer l0.free(txt_copy);
+
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const size = try self.queueItemBytes(op_copy, txt_copy, null);
+        switch (ij.mode) {
+            .follow_up => try self.follow_up_queue.append(l0, .{
+                .client_op_id = op_copy,
+                .text = txt_copy,
+                .wire_bytes = size,
+                .enqueue_epoch = ep,
+            }),
+            .steer => try self.steer_queue.append(l0, .{
+                .client_op_id = op_copy,
+                .text = txt_copy,
+                .bound_turn = ij.bound_turn,
+                .wire_bytes = size,
+                .enqueue_epoch = ep,
+            }),
+        }
+        self.cmd_cond.signal(self.io);
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;
-
-        switch (cmd) {
-            .inject => |ij| {
-                const op_copy = try l0.dupe(u8, ij.client_op_id);
-                errdefer l0.free(op_copy);
-                const txt_copy = try l0.dupe(u8, ij.text);
-                errdefer l0.free(txt_copy);
-                const ep = self.cancel_scope.issueEpoch(self.io);
-
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
-                const size = try self.queueItemBytes(op_copy, txt_copy, null);
-                switch (ij.mode) {
-                    .follow_up => try self.follow_up_queue.append(l0, .{
-                        .client_op_id = op_copy,
-                        .text = txt_copy,
-                        .wire_bytes = size,
-                        .enqueue_epoch = ep,
-                    }),
-                    .steer => try self.steer_queue.append(l0, .{
-                        .client_op_id = op_copy,
-                        .text = txt_copy,
-                        .bound_turn = ij.bound_turn,
-                        .wire_bytes = size,
-                        .enqueue_epoch = ep,
-                    }),
-                }
-                self.cmd_cond.signal(self.io);
-                return;
-            },
-            else => {},
-        }
-
         const owned: OwnedCommand = switch (cmd) {
             .send_turn => |st| blk: {
                 const op_copy = try l0.dupe(u8, st.client_op_id);
@@ -5665,7 +5663,7 @@ pub const Session = struct {
                     .enqueue_epoch = ep,
                 } };
             },
-            .inject => unreachable,
+            .inject => |ij| return self.enqueueInjection(ij, self.cancel_scope.issueEpoch(self.io)),
             .interrupt => blk: {
                 var targets = snapshotChildCancelTargets(self, .whole_tree);
                 defer freeChildCancelTargets(l0, &targets);
@@ -20771,9 +20769,14 @@ test "bound steers expire on turn exit even when interrupted before the next ste
     defer sess.deinit();
     sess.active_turn_id = 42;
     sess.turn_active_for_steer = true;
+    const token = sess.cancel_scope.beginEpoch(io, 0);
+    defer sess.cancel_scope.clearActiveEpoch(io, token.epoch);
     try std.testing.expect(try sess.steerIfActive(42, "one", "never start later"));
     try sess.pushCommand(.{ .inject = .{ .client_op_id = "legacy", .mode = .steer, .text = "independent" } });
     try std.testing.expect(try sess.steerIfActive(null, "two", "also bound"));
+    sess.cancel_scope.cancelActiveOnly(io);
+    try std.testing.expect(!try sess.steerIfActive(42, "stopping", "keep in draft"));
+    try std.testing.expectEqual(3, sess.steer_queue.items.len);
     sess.finishSteerWindow(42);
     try std.testing.expectEqual(1, sess.steer_queue.items.len);
     try std.testing.expectEqualStrings("independent", sess.steer_queue.items[0].text);

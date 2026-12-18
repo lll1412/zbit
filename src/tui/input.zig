@@ -1994,11 +1994,10 @@ fn handleKeyPressInner(
             return;
         }
         if (key.matches('s', .{}) and !key.mods.ctrl and !key.mods.alt and state.is_running) {
-            if (state.queue.items.items.len > 0 and cannotSteerImage(state, state.queue.items.items[@min(state.queue.viewport.selected, state.queue.items.items.len - 1)].text)) return;
-            if (state.queue.popSelected()) |item| {
-                defer l0.free(item.text);
-                try rpc.sendSteerRpc(l0, client, state, item.text);
-            }
+            const items = state.queue.items.items;
+            if (items.len == 0) return;
+            const text = items[@min(state.queue.viewport.selected, items.len - 1)].text;
+            if (submitSteer(l0, client, state, text)) l0.free(state.queue.popSelected().?.text);
             return;
         }
         if (key.matches(vaxis.Key.enter, .{})) {
@@ -2332,9 +2331,8 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
             }
             state.commitSlashArgPreviews();
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
-        } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
-            if (state.provider_setup != .configured) return;
-            // Custom slash command submits expanded prompt; sendPromptRpc / steer records history.
+        } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) |submitted| {
+            if (!submitted) return;
         } else if (unrecognizedCommand(state.focus_layout, text)) |bad_name| {
             // Typo guard: never silently send `/typo` to the model. Second Enter on the same text sends it.
             const h = std.hash.Wyhash.hash(0x2f, text);
@@ -3057,6 +3055,19 @@ fn cannotSteerImage(state: *TuiAppState, text: []const u8) bool {
     return true;
 }
 
+fn submitSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) bool {
+    if (state.turn_interrupt_requested or state.switching_session) {
+        state.setNotice(state.language().text("Turn stopping, instruction not sent", "正在停止，本次追加未发送"));
+        return false;
+    }
+    if (cannotSteerImage(state, text)) return false;
+    rpc.sendSteerRpc(l0, client, state, text) catch {
+        state.setNotice(state.language().text("Failed to send instruction", "追加指令发送失败"));
+        return false;
+    };
+    return true;
+}
+
 fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !bool {
     if (state.requireProvider()) return false;
     if (state.req_attachment != null and !state.attachment_preview) {
@@ -3071,22 +3082,23 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
     } else if (state.is_running) {
         const mode = state.submit_mode_override orelse state.queue.default_mode;
-        if (mode == .steer) {
-            if (cannotSteerImage(state, text)) return false;
-            try rpc.sendSteerRpc(l0, client, state, text);
-        } else {
-            try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
-            state.setFeedback(.transient, if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");
-        }
+        if (mode == .steer) return submitSteer(l0, client, state, text);
+        try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+        state.setFeedback(.transient, if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");
     } else {
-        try sendPromptRpc(l0, client, text, state);
+        sendPromptRpc(l0, client, text, state) catch |err| {
+            if (err != error.PromptWriteFailed) return err;
+            state.setNotice(state.language().text("Message not sent", "消息发送失败，已保留草稿"));
+            return false;
+        };
     }
     return true;
 }
 
-fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !bool {
+// null means this was not a custom command. A failed submission keeps the draft.
+fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !?bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len < 2 or trimmed[0] != '/') return false;
+    if (trimmed.len < 2 or trimmed[0] != '/') return null;
     const body = trimmed[1..];
     var split_idx: usize = body.len;
     for (body, 0..) |c, i| {
@@ -3097,11 +3109,10 @@ fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, st
     }
     const name = body[0..split_idx];
     const args = std.mem.trim(u8, body[split_idx..], " \t");
-    const cc = state.findCustomCommand(name) orelse return false;
+    const cc = state.findCustomCommand(name) orelse return null;
     const expanded = try expandCustomCommandTemplate(l0, cc.template, args);
     defer l0.free(expanded);
-    _ = try submitOrQueuePrompt(l0, client, state, expanded);
-    return true;
+    return try submitOrQueuePrompt(l0, client, state, expanded);
 }
 
 fn maybeTriggerOlderMessagesLoad(l0: std.mem.Allocator, client_opt: ?*serve.Client, state: *TuiAppState) void {
@@ -3573,7 +3584,7 @@ pub fn executeSlashCommand(
             };
             // /new interrupts the current turn. A busy reply must not
             // promote an unresolved instruction to a fresh turn.
-            if (state.pending_steers.items.items.len != 0) state.queue_auto_paused = true;
+            if (state.pending_steers.items.items.len != 0) state.steer_draft_pending = true;
             state.setNotice("starting new session...");
         },
         .resume_cmd => {

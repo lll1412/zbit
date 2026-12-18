@@ -361,13 +361,25 @@ pub fn resumeQueue(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     if (state.queue_auto_paused or state.is_running or state.switching_session) return;
     if (state.queue.popNextSendableForEpoch(l0, state.session_epoch)) |queued| {
         defer l0.free(queued.text);
-        try sendPromptRpc(l0, client, queued.text, state);
+        sendPromptRpc(l0, client, queued.text, state) catch |err| {
+            if (err != error.PromptWriteFailed) return err;
+            try state.appendReturnedDraft(l0, queued.text);
+            try pauseAfterFailure(l0, state, true);
+            state.setNotice(state.language().text("Send failed, draft restored", "发送失败，已恢复草稿"));
+        };
     }
 }
 
 pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
     try flushStreamPacer(l0, state);
     try state.md.flushPending(l0);
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"prompt\":");
+    try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.req_turn_send = client.request("turn/send", w.written()) catch return error.PromptWriteFailed;
+
     try state.md.appendUserMessage(l0, prompt);
     if (state.timeline_prefs.scroll_on_submit) {
         state.auto_scroll = true;
@@ -376,12 +388,6 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.beginMetrics();
     state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
 
-    var w: std.Io.Writer.Allocating = .init(l0);
-    defer w.deinit();
-    try w.writer.writeAll("{\"prompt\":");
-    try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
-    try w.writer.writeByte('}');
-    state.req_turn_send = try client.request("turn/send", w.written());
     state.clearRetry(l0);
     try state.setPendingTurnPrompt(l0, prompt);
     try state.pushHistory(l0, prompt);
@@ -424,7 +430,9 @@ fn requestSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
 // Finalize the answer as soon as done arrives. Only submitting the next
 // prompt depends on the last injection result.
 fn continueAfterDone(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
-    if (state.is_running or state.switching_session or state.req_turn_inject != null) return;
+    if (state.switching_session or state.req_turn_inject != null) return;
+    if (state.steer_draft_pending) try state.restoreSteerDraft(l0);
+    if (state.is_running) return;
     if (state.queue_auto_paused) return restorePausedQueue(l0, state);
     try state.requeueSteers(l0);
     if (state.focus_layout and state.queue.focused) {
@@ -437,14 +445,11 @@ fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
     state.req_turn_inject = null;
     if (state.pending_steers.items.items.len == 0) return;
     if (accepted == null) {
-        // RPC errors are not a refusal by a sealed turn. Do not retry them.
-        try pauseAfterFailure(l0, state, true);
-    } else if (!state.is_running) {
-        // Only an explicit refusal can be resubmitted. An indeterminate
-        // outcome stays available for manual inspection.
-        if (accepted == true) l0.free(state.pending_steers.popSelected().?.text);
-        if (accepted != false) state.queue_auto_paused = true;
-        try continueAfterDone(l0, client, state);
+        // A rejected RPC affects only this batch, not ordinary follow-ups.
+        state.steer_draft_pending = true;
+    } else if (accepted == true and !state.is_running) {
+        l0.free(state.pending_steers.popSelected().?.text);
+        state.steer_draft_pending = true;
     } else if (accepted == true) {
         const item = state.pending_steers.popSelected().?;
         defer l0.free(item.text);
@@ -457,9 +462,16 @@ fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
             state.auto_scroll = true;
             state.scroll_anchor = null;
         }
-        if (!state.turn_interrupt_requested and state.pending_steers.items.items.len > 0)
-            try requestSteer(l0, client, state);
+        if (!state.turn_interrupt_requested and !state.steer_draft_pending and state.pending_steers.items.items.len > 0) {
+            requestSteer(l0, client, state) catch {
+                // The next instruction has already left the composer. Let
+                // the event loop process EOF and keep the unsent batch.
+                state.steer_draft_pending = true;
+                state.setNotice(state.language().text("Failed to send instruction", "追加指令发送失败"));
+            };
+        }
     }
+    try continueAfterDone(l0, client, state);
     state.immediate_render_needed = true;
 }
 

@@ -1962,7 +1962,7 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .alt_enter, .ch_s => {
-                    if (!running or (s.attach and !s.aprev)) return one(s, .none);
+                    if (s.phase != .running or (s.attach and !s.aprev)) return one(s, .none);
                     s.queue -= 1;
                     s.qact = .follow;
                     s.hist = true;
@@ -1975,7 +1975,7 @@ fn mainKey(s0: State, e: Event) Out {
                         return one(s, .none);
                     }
                     if (s.qact == .steer) {
-                        if (!running or (s.attach and !s.aprev)) return one(s, .none);
+                        if (s.phase != .running or (s.attach and !s.aprev)) return one(s, .none);
                         s.queue -= 1;
                         s.qact = .follow;
                         s.hist = true;
@@ -2183,7 +2183,7 @@ fn mainKey(s0: State, e: Event) Out {
             },
             .up, .down, .tab => return one(s, .none),
             .ch_s => {
-                if (running) {
+                if (s.phase == .running) {
                     s.queue -= 1;
                     s.hist = true;
                     return one(s, .turn_inject);
@@ -2407,6 +2407,7 @@ fn submitMode(s0: State, steer_override: bool) Out {
     if (s.attach and !s.aprev) return one(s, .none); // "Importing image, try again shortly"
     if (isRunning(s)) {
         if (steer_override) {
+            if (s.phase == .interrupting) return one(s, .none);
             var o = Out.empty();
             var t = s;
             t.composer = .empty;

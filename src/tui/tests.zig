@@ -734,7 +734,11 @@ test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message displ
     var null_buf: [64]u8 = undefined;
     var null_w: std.Io.Writer = .fixed(&null_buf);
     defer vx.deinit(gpa, &null_w);
-    var client = serve.Client.connectFd(gpa, io, -1);
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    var client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer client.deinit();
 
     // 1. Insert Chinese text + fullwidth comma + typo character, then backspace full UTF-8 codepoint
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '你', .text = "你" });
@@ -757,7 +761,7 @@ test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message displ
     try std.testing.expectEqualStrings("你好说世界 完成，", state.composer.items);
 
     // 2. Sending prompt records .user_message in timeline BEFORE AI text_delta
-    sendPromptRpc(gpa, &client, "你好，测试", &state) catch {};
+    try sendPromptRpc(gpa, &client, "你好，测试", &state);
     try std.testing.expect(state.md.lines.items.len >= 2);
     try std.testing.expectEqual(LineKind.user_message, state.md.lines.items[0].kind);
     try std.testing.expectEqualStrings("> 你好，测试", state.md.lines.items[0].text);

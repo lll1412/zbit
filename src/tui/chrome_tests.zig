@@ -5421,8 +5421,100 @@ test "steer recovery: RPC failure while editing another item restores the parked
     try press(&h, .{ .codepoint = vaxis.Key.escape });
     try press(&h, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expectEqualStrings("draft\n\nA", st.composer.items);
-    try std.testing.expect(st.pending_steers.items.items.len == 0 and st.req_turn_send == null);
-    try std.testing.expectEqualStrings("B", st.queue.items.items[0].text);
+    try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+    try std.testing.expectEqualStrings("B", st.pending_turn_prompt.?);
+    try uxEvent(&h,
+        \\{"type":"done","ok":true,"turn_id":8}
+    );
+    try std.testing.expect(!st.is_running and st.md.turn_count == 2);
+}
+
+test "steer recovery: injection error leaves later ordinary input sendable" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "ordinary.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |ack_first| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "failed");
+        if (ack_first) {
+            try busyResponse(&h, st.req_turn_inject.?);
+            try std.testing.expectEqualStrings("failed", st.composer.items);
+            st.clearComposerDraft(a);
+        }
+        try st.queue.enqueueWithEpoch(a, "ordinary", .follow_up, st.session_epoch);
+        try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7}
+        );
+        if (!ack_first) {
+            try busyResponse(&h, st.req_turn_inject.?);
+            try std.testing.expectEqualStrings("failed", st.composer.items);
+        }
+        try std.testing.expectEqualStrings("ordinary", st.pending_turn_prompt.?);
+        try std.testing.expect(!st.queue_auto_paused and st.queue.items.items.len == 0);
+    }
+}
+
+test "steer recovery: interruption leaves an attempted Alt Enter in the composer" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "interrupt.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |focus| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = focus;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try st.composer.appendSlice(a, "keep this");
+        st.cursor = st.composer.items.len;
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expect(st.turn_interrupt_requested);
+        try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+        try std.testing.expect(st.req_turn_inject == null and st.pending_steers.items.items.len == 0);
+        try std.testing.expectEqualStrings("keep this", st.composer.items);
+    }
+}
+
+test "steer recovery: failed write during delivery leaves unsent instructions in the composer" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "partial.ndjson", .{});
+    defer requests.close(std.testing.io);
+    for ([_]bool{ false, true }) |accepted| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"first","turn_id":7}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        try rpc.sendSteerRpc(a, &h.client, st, "B");
+        try rpc.sendSteerRpc(a, &h.client, st, "C");
+        h.client = serve.Client.connectFd(a, std.testing.io, -1);
+        if (!accepted) try uxEvent(&h,
+            \\{"type":"done","ok":true,"turn_id":7}
+        );
+        try steerAck(&h, accepted);
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expect(st.req_turn_inject == null and st.pending_steers.items.items.len == 0);
+        try std.testing.expectEqual(@as(usize, if (accepted) 2 else 1), st.md.turn_count);
+        try state_mod.applyDisconnect(a, st);
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+    }
 }
 
 test "steer recovery: a failed turn returns declined instructions before ordinary follow-ups" {

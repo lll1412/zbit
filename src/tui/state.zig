@@ -1753,6 +1753,7 @@ pub const TuiAppState = struct {
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
     pending_steers: RunningQueue = .{},
+    steer_draft_pending: bool = false,
     deferred_initial_prompt: ?[]u8 = null,
     session_epoch: u64 = 1,
     switching_session: bool = false,
@@ -2929,6 +2930,7 @@ pub const TuiAppState = struct {
 
     pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.req_turn_inject = null;
+        self.steer_draft_pending = false;
         self.queue_recovery_pending = false;
         self.pending_steers.clear(alloc);
     }
@@ -2937,6 +2939,7 @@ pub const TuiAppState = struct {
     /// editing the composer belongs to the selected item, so use its parked
     /// counterpart. Never put an uncertain instruction in the send queue.
     pub fn restoreSteerDraft(self: *TuiAppState, alloc: std.mem.Allocator) !void {
+        self.steer_draft_pending = false;
         const text = (try comp.drainFollowUps(&self.pending_steers, alloc)) orelse return;
         defer alloc.free(text);
         if (self.editing_queue) {
