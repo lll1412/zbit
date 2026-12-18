@@ -792,6 +792,24 @@ pub const MarkdownStreamState = struct {
         return self.current_code_line_no + 1;
     }
 
+    pub fn ownedBytes(self: *const MarkdownStreamState) usize {
+        var total: usize = self.line_buf.capacity +
+            self.lines.capacity * @sizeOf(RenderedLine) +
+            self.turn_starts.capacity * @sizeOf(usize) +
+            self.turn_metrics.capacity * @sizeOf(TurnMetrics) +
+            self.turn_ids.capacity * @sizeOf(u64) +
+            self.active_tools.capacity * @sizeOf(ActiveToolEntry) +
+            self.thinking_segments.capacity * @sizeOf(ThinkingSegment);
+        for (self.lines.items) |ln| {
+            total += ln.text.len + ln.tool_target.len + ln.display_json.len;
+        }
+        var map_it = self.active_tool_map.keyIterator();
+        while (map_it.next()) |k| {
+            total += k.*.len;
+        }
+        return total;
+    }
+
     pub fn deinit(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
         self.line_buf.deinit(alloc);
         for (self.lines.items) |ln| {

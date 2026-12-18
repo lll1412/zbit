@@ -334,29 +334,57 @@ pub fn main(init: std.process.Init) !void {
         },
         else => {},
     }
+    // Long-lived hosts pass events and histories across threads. On targets
+    // where the process allocator keeps per-thread free lists, reclaim these
+    // allocations by bucket even when the consumer releases the producer's data.
+    const is_smp = (gpa.vtable == std.heap.smp_allocator.vtable);
+    const session_heap = (cmd == .rpc or cmd == .attach or cmd == .interactive) and is_smp;
+    const alloc_kind: mem_mod.AllocatorKind = if (session_heap)
+        .safe_page
+    else if (is_smp)
+        .smp
+    else
+        .other;
+
+    var backing_counter: mem_mod.TrackingAllocator = .init(std.heap.page_allocator);
+    var heap: std.heap.SafeAllocator = undefined;
+    if (session_heap) heap = .init(backing_counter.allocator(), .{});
+    defer if (session_heap) {
+        _ = heap.deinit();
+    };
+
+    var root_counter: mem_mod.TrackingAllocator = .init(if (session_heap) heap.allocator() else gpa);
+    const root_alloc = root_counter.allocator();
+
+    var tui_counter: mem_mod.TrackingAllocator = .init(root_alloc);
+    const track_tui = (cmd == .interactive or cmd == .attach);
+
+    var telemetry: mem_mod.MemoryTelemetry = .init(
+        io,
+        alloc_kind,
+        &root_counter,
+        if (session_heap) &backing_counter else null,
+        if (track_tui) &tui_counter else null,
+    );
+    mem_mod.setActiveTelemetry(&telemetry);
+    defer mem_mod.setActiveTelemetry(null);
+
     mem_mod.initTraceFromEnv(io, init.environ_map);
-    var trace_rt: TraceRuntime = .{};
+    var trace_rt: TraceRuntime = .{ .telemetry = &telemetry };
     defer trace_rt.shutdown(io);
     if (mem_mod.isTraceEnabled()) {
         trace_rt.ensureStarted(io) catch {};
     }
 
-    // Long-lived hosts pass events and histories across threads. On targets
-    // where the process allocator keeps per-thread free lists, reclaim these
-    // allocations by bucket even when the consumer releases the producer's data.
-    const session_heap = (cmd == .rpc or cmd == .attach or cmd == .interactive) and gpa.vtable == std.heap.smp_allocator.vtable;
-    var heap: std.heap.SafeAllocator = undefined;
-    if (session_heap) heap = .init(std.heap.page_allocator, .{});
-    defer if (session_heap) {
-        _ = heap.deinit();
-    };
-    const code = dispatchCommandWithTrace(if (session_heap) heap.allocator() else gpa, io, init.environ_map, cmd, &trace_rt) catch |err| switch (err) {
+    const code = dispatchCommandWithTrace(root_alloc, io, init.environ_map, cmd, &trace_rt) catch |err| switch (err) {
         error.InvalidWorkspaceRoot => {
             var ebuf: [256]u8 = undefined;
             var stderr = std.Io.File.stderr().writer(io, &ebuf);
             stderr.interface.writeAll("zbit: invalid workspace root (directory does not exist or cannot be canonicalized)\n") catch {};
             stderr.interface.flush() catch {};
             trace_rt.shutdown(io);
+            mem_mod.setActiveTelemetry(null);
+            if (session_heap) _ = heap.deinit();
             std.process.exit(serve_mod.ExitCode.cli_error);
         },
         error.PluginLockTimeout => {
@@ -365,12 +393,16 @@ pub fn main(init: std.process.Init) !void {
             stderr.interface.writeAll("zbit: plugin state is locked by another operation; retry shortly\n") catch {};
             stderr.interface.flush() catch {};
             trace_rt.shutdown(io);
+            mem_mod.setActiveTelemetry(null);
+            if (session_heap) _ = heap.deinit();
             std.process.exit(serve_mod.ExitCode.runtime_error);
         },
         else => return err,
     };
     if (code != serve_mod.ExitCode.ok) {
         trace_rt.shutdown(io);
+        mem_mod.setActiveTelemetry(null);
+        if (session_heap) _ = heap.deinit();
         std.process.exit(code);
     }
 }
@@ -1025,12 +1057,13 @@ const TraceRuntime = struct {
     finished: bool = false,
     stop_flag: std.atomic.Value(bool) = .init(false),
     group: std.Io.Group = .init,
+    telemetry: ?*mem_mod.MemoryTelemetry = null,
 
     fn ensureStarted(self: *TraceRuntime, io: std.Io) !void {
         if (self.started or self.finished or !mem_mod.isTraceEnabled()) return;
         self.stop_flag.store(false, .release);
         self.group = .init;
-        try self.group.concurrent(io, traceWriterTask, .{ io, &self.stop_flag });
+        try self.group.concurrent(io, traceWriterTask, .{ io, &self.stop_flag, self.telemetry });
         self.started = true;
     }
 
@@ -1038,7 +1071,7 @@ const TraceRuntime = struct {
         if (self.finished) return;
         self.finished = true;
         if (mem_mod.isTraceEnabled()) {
-            mem_mod.emitTraceMemorySample(io);
+            emitTraceSampleWithTelemetry(io, self.telemetry, .shutdown);
             var exit_buf: [160]u8 = undefined;
             if (std.fmt.bufPrint(&exit_buf, "{{\"type\":\"process_exit\",\"ts_ms\":{d},\"dropped_events\":{d}}}", .{
                 mem_mod.traceNowMs(io),
@@ -1056,6 +1089,14 @@ const TraceRuntime = struct {
         mem_mod.deinitTrace(io);
     }
 };
+
+fn emitTraceSampleWithTelemetry(io: std.Io, telemetry: ?*mem_mod.MemoryTelemetry, phase: mem_mod.SamplePhase) void {
+    if (telemetry) |tel| {
+        tel.emitMemorySample(io, phase, null);
+    } else {
+        mem_mod.emitTraceMemorySample(io);
+    }
+}
 
 fn drainTraceBatchToDisk(io: std.Io) usize {
     const batch_cap: usize = 8;
@@ -1077,21 +1118,45 @@ fn drainTraceBatchToDisk(io: std.Io) usize {
     return count;
 }
 
-fn traceWriterTask(io: std.Io, stop_flag: *std.atomic.Value(bool)) void {
-    const sample_interval_ns: i96 = 2 * std.time.ns_per_s;
-    mem_mod.emitTraceMemorySample(io);
+fn traceWriterTask(
+    io: std.Io,
+    stop_flag: *std.atomic.Value(bool),
+    telemetry: ?*mem_mod.MemoryTelemetry,
+) void {
+    traceWriterLoop(io, stop_flag, telemetry, 2 * std.time.ns_per_s);
+}
+
+fn writeDirectTelemetrySample(io: std.Io, telemetry: ?*mem_mod.MemoryTelemetry, phase: mem_mod.SamplePhase) void {
+    if (telemetry) |tel| {
+        var buf: [mem_mod.TRACE_SLOT_BYTES]u8 = undefined;
+        if (tel.formatSampleLine(io, &buf, phase, null)) |line| {
+            mem_mod.writeTraceBatchToFile(io, &.{line});
+        }
+    } else {
+        mem_mod.emitTraceMemorySample(io);
+    }
+}
+
+fn traceWriterLoop(
+    io: std.Io,
+    stop_flag: *std.atomic.Value(bool),
+    telemetry: ?*mem_mod.MemoryTelemetry,
+    sample_interval_ns: i96,
+) void {
+    writeDirectTelemetrySample(io, telemetry, .startup);
     var last_sample_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
     while (true) {
+        if (!stop_flag.load(.acquire)) {
+            const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            if (now_ns - last_sample_ns >= sample_interval_ns) {
+                writeDirectTelemetrySample(io, telemetry, .periodic);
+                last_sample_ns = now_ns;
+            }
+        }
         if (drainTraceBatchToDisk(io) > 0) continue;
         if (stop_flag.load(.acquire)) {
             _ = mem_mod.flushTrace(io);
             return;
-        }
-        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
-        if (now_ns - last_sample_ns >= sample_interval_ns) {
-            mem_mod.emitTraceMemorySample(io);
-            last_sample_ns = now_ns;
-            continue;
         }
         mem_mod.resetTraceWake();
         if (mem_mod.traceQueueLen(io) > 0 or stop_flag.load(.acquire)) continue;
@@ -1215,9 +1280,16 @@ fn dispatchCommandWithTrace(
         .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.prompt),
         .ext => |e| return execExtCmd(gpa, io, env_map, e.action, e.target, e.cwd, e.json_mode),
         .attach => |socket| {
-            var client = try serve_mod.Client.connectUds(gpa, io, socket);
+            const tui_alloc: std.mem.Allocator = if (trace_rt_opt) |rt|
+                if (rt.telemetry) |tel|
+                    if (tel.tui_counter) |tc| tc.allocator() else gpa
+                else
+                    gpa
+            else
+                gpa;
+            var client = try serve_mod.Client.connectUds(tui_alloc, io, socket);
             defer client.deinit();
-            _ = try tui_mod.run(gpa, io, env_map, &client);
+            _ = try tui_mod.run(tui_alloc, io, env_map, &client);
             return serve_mod.ExitCode.ok;
         },
         .rpc => |r| {
@@ -1512,11 +1584,15 @@ fn execHeadlessRunWithTrace(
 
     const auto_approve = opts.dangerously_bypass or opts.permission_mode == .full_access;
 
-    const allocs = mem_mod.Allocators.init(gpa);
+    const allocs = if (trace_rt_opt) |rt|
+        if (rt.telemetry) |tel| mem_mod.Allocators.initWithTelemetry(gpa, tel) else mem_mod.Allocators.init(gpa)
+    else
+        mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
     var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(opts.tools_profile), false);
     defer reg.deinit();
+    if (allocs.telemetry) |tel| reg.attachTelemetry(tel);
 
     if (!opts.dump_system_prompt and ext.config.effectiveEndpoint().len == 0) {
         std.Io.File.stderr().writeStreamingAll(io, provider_setup_hint) catch {};
@@ -3217,11 +3293,15 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
 fn execDaemonRpcWithTrace(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, cwd: []const u8, profile: ToolsProfile, trace_rt_opt: ?*TraceRuntime) !void {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    const allocs = mem_mod.Allocators.init(gpa);
+    const allocs = if (trace_rt_opt) |rt|
+        if (rt.telemetry) |tel| mem_mod.Allocators.initWithTelemetry(gpa, tel) else mem_mod.Allocators.init(gpa)
+    else
+        mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
     var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(profile), true);
     defer reg.deinit();
+    if (allocs.telemetry) |tel| reg.attachTelemetry(tel);
     maybeEnableAutoTrace(gpa, io, env_map, trace_rt_opt, ext.config.trace_auto_enabled, false);
 
     const gdir = try resolveConfigDir(gpa, env_map);
@@ -3254,6 +3334,11 @@ fn execDaemonRpcWithTrace(gpa: std.mem.Allocator, io: std.Io, env_map: *std.proc
 }
 
 fn embeddedServerEntry(io: std.Io, gpa: std.mem.Allocator, session: *agent_mod.Session, server_fd: std.posix.fd_t) void {
+    defer {
+        if (session.pushCommand(.close)) |_| {} else |_| {
+            session.requestStopForTeardown();
+        }
+    }
     serve_mod.runEmbeddedServer(io, gpa, session, server_fd, .admin) catch {};
 }
 
@@ -3279,11 +3364,15 @@ fn execInteractiveTuiWithTrace(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, opts.cwd);
     defer gpa.free(canon_cwd);
-    const allocs = mem_mod.Allocators.init(gpa);
+    const allocs = if (trace_rt_opt) |rt|
+        if (rt.telemetry) |tel| mem_mod.Allocators.initWithTelemetry(gpa, tel) else mem_mod.Allocators.init(gpa)
+    else
+        mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
     var reg = try tools_mod.Registry.initProfile(gpa, toToolProfile(opts.tools_profile), true);
     defer reg.deinit();
+    if (allocs.telemetry) |tel| reg.attachTelemetry(tel);
     maybeEnableAutoTrace(gpa, io, env_map, trace_rt_opt, ext.config.trace_auto_enabled, false);
 
     const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
@@ -3336,8 +3425,16 @@ fn execInteractiveTuiWithTrace(
     ), &ext, &reg);
     defer session.deinit();
 
+    const tui_alloc: std.mem.Allocator = if (trace_rt_opt) |rt|
+        if (rt.telemetry) |tel|
+            if (tel.tui_counter) |tc| tc.allocator() else gpa
+        else
+            gpa
+    else
+        gpa;
     const pair = try net_mod.UnixSocketPair.create();
-    var client = serve_mod.Client.connectFd(gpa, io, pair.client_fd);
+    var client = serve_mod.Client.connectFd(tui_alloc, io, pair.client_fd);
+    var client_closed = false;
     var group: std.Io.Group = .init;
     var server_started = false;
     errdefer {
@@ -3345,16 +3442,21 @@ fn execInteractiveTuiWithTrace(
             const sf: std.Io.File = .{ .handle = pair.server_fd, .flags = .{ .nonblocking = false } };
             sf.close(io);
         }
-        client.deinit();
-        session.pushCommand(.close) catch {};
-        group.await(io) catch {};
+        if (!client_closed) {
+            client.deinit();
+            client_closed = true;
+        }
+        if (session.pushCommand(.close)) |_| {} else |_| {
+            session.requestStopForTeardown();
+        }
+        group.cancel(io);
     }
     try group.concurrent(io, sessionRunEntry, .{session});
     try group.concurrent(io, embeddedServerEntry, .{ io, gpa, session, pair.server_fd });
     server_started = true;
 
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
-    var exit_summary = try tui_mod.runWithOptions(gpa, io, env_map, &client, .{
+    var exit_summary = try tui_mod.runWithOptions(tui_alloc, io, env_map, &client, .{
         .no_color = opts.no_color,
         .initial_prompt = initial,
         .initial_theme = @tagName(ext.config.tui_theme),
@@ -3367,6 +3469,7 @@ fn execInteractiveTuiWithTrace(
         .startup_notice = startup_notice_opt,
     });
     client.deinit();
+    client_closed = true;
     try group.await(io);
 
     // Populate authoritative persisted session state before `session.deinit()` runs.
@@ -7569,4 +7672,76 @@ test "native plugin pass 5: reject multi-stream tar.gz, exclusive 0700 tmpdir cr
     try std.testing.expectEqualStrings(tmp_abs, run_dash.plugin.cwd);
     try std.testing.expectEqual(@as(usize, 1), run_dash.plugin.run_args.len);
     try std.testing.expectEqualStrings("--flag", run_dash.plugin.run_args[0]);
+}
+
+test "sustained trace traffic does not starve periodic memory sampling and SafeAllocator backing counter reconciles" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var backing_counter = mem_mod.TrackingAllocator.init(std.heap.page_allocator);
+    var safe_heap = std.heap.SafeAllocator.init(backing_counter.allocator(), .{});
+    defer _ = safe_heap.deinit();
+    var root_counter = mem_mod.TrackingAllocator.init(safe_heap.allocator());
+
+    var tel = mem_mod.MemoryTelemetry.init(io, .safe_page, &root_counter, &backing_counter, null);
+
+    // Allocate via SafeAllocator and verify backing >= live
+    const payload = try root_counter.allocator().alloc(u8, 64 * 1024);
+    defer root_counter.allocator().free(payload);
+    const view = tel.captureSnapshot(mem_mod.traceNowMs(io));
+    try std.testing.expectEqual(mem_mod.AllocatorKind.safe_page, view.allocator_kind);
+    try std.testing.expect(view.zig_live_bytes.? >= 64 * 1024);
+    try std.testing.expect(view.zig_backing_bytes.? >= view.zig_live_bytes.?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const trace_path = try std.fs.path.join(gpa, &.{ tmp_abs, "periodic-starve.jsonl" });
+    defer gpa.free(trace_path);
+
+    try std.testing.expect(mem_mod.initTraceFile(io, trace_path, .fromMode(0o600)));
+    defer mem_mod.deinitTrace(io);
+
+    var stop_flag: std.atomic.Value(bool) = .init(false);
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, traceWriterLoop, .{ io, &stop_flag, &tel, @as(i96, 25 * std.time.ns_per_ms) });
+
+    // Continuously push flood events without sleeping to saturate the 256-slot trace queue
+    const start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    var seq: usize = 0;
+    while (std.Io.Timestamp.now(io, .awake).nanoseconds - start_ns < 90 * std.time.ns_per_ms) {
+        var burst: usize = 0;
+        while (burst < 320) : (burst += 1) {
+            var line_buf: [64]u8 = undefined;
+            const line = std.fmt.bufPrint(&line_buf, "{{\"type\":\"flood\",\"i\":{d}}}", .{seq}) catch unreachable;
+            mem_mod.tryEmitTraceJsonLine(io, .critical, line);
+            seq += 1;
+        }
+    }
+
+    stop_flag.store(true, .release);
+    mem_mod.wakeTraceWriter(io);
+    grp.await(io) catch {};
+    try std.testing.expect(mem_mod.traceDroppedCount() > 0);
+    mem_mod.deinitTrace(io);
+
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(32 * 1024 * 1024));
+    defer gpa.free(got);
+
+    var startup_count: usize = 0;
+    var periodic_count: usize = 0;
+    var it = std.mem.splitScalar(u8, got, '\n');
+    while (it.next()) |ln| {
+        if (ln.len == 0) continue;
+        if (std.mem.indexOf(u8, ln, "\"type\":\"memory_sample\"") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, ln, "\"v\":2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ln, "\"allocator\":\"safe_page\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ln, "\"zig_backing_bytes\":") != null);
+            if (std.mem.indexOf(u8, ln, "\"phase\":\"startup\"") != null) startup_count += 1;
+            if (std.mem.indexOf(u8, ln, "\"phase\":\"periodic\"") != null) periodic_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), startup_count);
+    try std.testing.expect(periodic_count >= 2);
 }

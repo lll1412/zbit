@@ -331,6 +331,12 @@ pub const ChildTranscriptView = struct {
         self.pending_stream_events = .empty;
     }
 
+    pub fn pendingStreamBytes(self: *const ChildTranscriptView) usize {
+        var total: usize = self.pending_stream_events.capacity * @sizeOf([]u8);
+        for (self.pending_stream_events.items) |ev| total += ev.len;
+        return total;
+    }
+
     pub fn recordPendingStreamEvent(self: *ChildTranscriptView, alloc: std.mem.Allocator, raw_json: []const u8) !void {
         if (self.pending_stream_events.items.len >= 512) return;
         const copy = try alloc.dupe(u8, raw_json);
@@ -682,6 +688,15 @@ pub const VisualRowCache = struct {
         self.active_thinking = .{};
     }
 
+    pub fn arenaCapacityBytes(self: *const VisualRowCache) usize {
+        var total: usize = 0;
+        if (self.arena) |ar| total += ar.queryCapacity();
+        if (self.prefix_arena) |par| total += par.queryCapacity();
+        if (self.stable_arena) |sar| total += sar.queryCapacity();
+        if (self.tail_arena) |tar| total += tar.queryCapacity();
+        return total;
+    }
+
     pub fn resetForNewSession(self: *VisualRowCache) void {
         const limit: usize = 256 * 1024;
         if (self.arena) |*ar| _ = ar.reset(.{ .retain_with_limit = limit });
@@ -935,6 +950,10 @@ pub const StreamPacer = struct {
         if (chunk.len == 0) return;
         compactIfNeeded(&self.text_buf, &self.text_head);
         try self.text_buf.appendSlice(alloc, chunk);
+    }
+
+    pub fn pendingBufferBytes(self: *const StreamPacer) usize {
+        return self.think_buf.capacity + self.text_buf.capacity;
     }
 
     // At 60 Hz reveal two graphemes per frame for short deltas and spread a
@@ -2024,6 +2043,22 @@ pub const TuiAppState = struct {
         self.md.deinit(alloc);
         self.clearDraftMemory(alloc);
         self.composer.deinit(alloc);
+    }
+
+    pub const TuiMemoryStats = struct {
+        row_cache_capacity_bytes: usize = 0,
+        frame_arena_capacity_bytes: usize = 0,
+        markdown_owned_bytes: usize = 0,
+        pending_stream_bytes: usize = 0,
+    };
+
+    pub fn memoryStats(self: *const TuiAppState) TuiMemoryStats {
+        return .{
+            .row_cache_capacity_bytes = self.row_cache.arenaCapacityBytes() + self.child_view.row_cache.arenaCapacityBytes(),
+            .frame_arena_capacity_bytes = if (self.frame_arena) |fa| fa.queryCapacity() else 0,
+            .markdown_owned_bytes = self.md.ownedBytes() + self.child_view.md.ownedBytes(),
+            .pending_stream_bytes = self.child_view.pendingStreamBytes() + self.pacer.pendingBufferBytes(),
+        };
     }
 
     pub fn clearJobs(self: *TuiAppState, alloc: std.mem.Allocator) void {
