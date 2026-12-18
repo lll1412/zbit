@@ -399,6 +399,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.is_running = true;
     state.awaiting_turn_start = true;
     state.targeted_steer = false;
+    state.deferred_turn_stop = false;
     state.active_turn_epoch = state.session_epoch;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
@@ -818,13 +819,18 @@ pub fn sendTurnInterruptScopedRpc(
     if (scope == .current_turn) {
         // During compaction or another client's turn, wait for our own
         // turn_started instead of stopping whatever happens to be active.
-        if (state.awaiting_turn_start) return;
+        if (state.awaiting_turn_start) {
+            // A whole-tree stop may already have been sent for this prompt.
+            if (!state.turn_interrupt_requested) state.deferred_turn_stop = true;
+            return;
+        }
         if (state.md.currentMetrics()) |m| {
             if (m.server_turn) |tid| try w.writer.print(",\"turn_id\":{d}", .{tid});
         }
     }
     try w.writer.writeByte('}');
     _ = try client.request("turn/interrupt", w.written());
+    state.deferred_turn_stop = false;
 }
 
 /// `session_id_opt` is borrowed_in_cb to serialize the optional target ID.
@@ -1338,6 +1344,7 @@ pub fn restorePausedQueue(l0: std.mem.Allocator, state: *TuiAppState) !void {
 fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: bool) !void {
     if (!state.is_running) {
         state.awaiting_turn_start = false;
+        state.deferred_turn_stop = false;
         state.turn_interrupt_requested = false;
         state.preceding_turn = null;
         state.req_turn_inject = null;
@@ -3339,7 +3346,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (state.awaiting_turn_start) {
                         state.awaiting_turn_start = false;
                         state.preceding_turn = null;
-                        if (state.turn_interrupt_requested) {
+                        if (state.turn_interrupt_requested and state.deferred_turn_stop) {
+                            state.deferred_turn_stop = false;
                             // Older servers ignore turn_id. By the time they receive
                             // a deferred stop, a different turn may be running.
                             const targeted = jsonBool(p, "targeted_interrupt") == true and (jsonU64(p, "turn_id") orelse 0) != 0;
@@ -3783,6 +3791,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 }
                 state.decode_start_ms = null;
                 state.turn_interrupt_requested = false;
+                state.deferred_turn_stop = false;
                 state.immediate_render_needed = true;
                 state.is_running = false;
                 state.active_turn_epoch = null;

@@ -5723,7 +5723,8 @@ test "steer recovery: earlier attached turns cannot claim a pending prompt or it
         );
         try std.testing.expect(st.pending_approval == null);
         try std.testing.expect(st.is_running and st.awaiting_turn_start and st.req_turn_inject == null);
-        try std.testing.expectEqual(1, st.pending_steers.items.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!stop)), st.pending_steers.items.items.len);
+        try std.testing.expectEqualStrings(if (stop) "more" else "", st.composer.items);
         const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"targeted_interrupt\":true,\"targeted_steer\":true,\"prompt\":\"local\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
         defer a.free(start);
         try event(&h, start);
@@ -5777,6 +5778,81 @@ test "steer recovery: an old server never receives a delayed instruction on star
         try std.testing.expectEqual(@as(usize, @intFromBool(after_ack)), std.mem.count(u8, wire, "turn/inject"));
         try std.testing.expect(std.mem.indexOf(u8, wire, "keep") == null);
         try std.testing.expectEqualStrings("keep", st.composer.items);
+    }
+}
+
+test "steer recovery: a stop before start restores mixed input in order and sends the requested scope once" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |targeted| {
+        for ([_]bool{ false, true }) |whole| {
+            const requests = try tmp.dir.createFile(std.testing.io, "stop.ndjson", .{});
+            defer requests.close(std.testing.io);
+            var h = try Harness.init(a, std.testing.io, 84, 36);
+            defer h.deinit();
+            h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+            const st = &h.state;
+            st.focus_layout = true;
+            try rpc.sendPromptRpc(a, &h.client, "queued", st);
+            try st.composer.append(a, 'A');
+            st.cursor = 1;
+            try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+            try st.composer.append(a, 'B');
+            st.cursor = 1;
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expectEqual(1, st.pending_steers.items.items.len);
+            try std.testing.expectEqual(1, st.queue.items.items.len);
+            if (whole) try press(&h, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }) else try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try std.testing.expect(st.turn_interrupt_requested and st.queue_auto_paused);
+            if (targeted) {
+                try uxEvent(&h,
+                    \\{"type":"turn_started","turn_id":3,"targeted_interrupt":true,"prompt":"queued"}
+                );
+            } else {
+                try uxEvent(&h,
+                    \\{"type":"turn_started","turn_id":3,"prompt":"queued"}
+                );
+            }
+            try std.testing.expectEqual(whole or targeted, st.turn_interrupt_requested);
+            try std.testing.expectEqual(whole or targeted, st.queue_auto_paused);
+            try uxEvent(&h,
+                \\{"type":"done","turn_id":3,"ok":false,"err_msg":"interrupted"}
+            );
+            try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
+            try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+            const wire = try tmp.dir.readFileAlloc(std.testing.io, "stop.ndjson", a, .limited(8192));
+            defer a.free(wire);
+            try std.testing.expectEqual(@as(usize, @intFromBool(whole or targeted)), std.mem.count(u8, wire, "turn/interrupt"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(whole)), std.mem.count(u8, wire, "whole_tree"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(!whole and targeted)), std.mem.count(u8, wire, "current_turn"));
+            try std.testing.expectEqual(0, std.mem.count(u8, wire, "turn/inject"));
+        }
+    }
+}
+
+test "steer recovery: a queued draft follows only unconfirmed instructions after stop" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |accepted| {
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        const sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(std.testing.io);
+        h.client = serve.Client.connectFd(a, std.testing.io, sink.handle);
+        const st = &h.state;
+        try uxEvent(&h,
+            \\{"type":"turn_started","prompt":"active","turn_id":7,"targeted_steer":true}
+        );
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        try rpc.sendSteerRpc(a, &h.client, st, "B");
+        try st.queue.enqueueWithEpoch(a, "C", .follow_up, st.session_epoch);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try steerAck(&h, accepted);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":7,"ok":true}
+        );
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expect(st.req_turn_inject == null and st.req_turn_send == null);
     }
 }
 

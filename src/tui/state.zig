@@ -1767,6 +1767,7 @@ pub const TuiAppState = struct {
     switching_session: bool = false,
     active_turn_epoch: ?u64 = null,
     turn_interrupt_requested: bool = false,
+    deferred_turn_stop: bool = false,
     queue_auto_paused: bool = false,
     queue_recovery_pending: bool = false,
     auto_scroll: bool = true,
@@ -2991,6 +2992,7 @@ pub const TuiAppState = struct {
     pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.req_turn_inject = null;
         self.awaiting_turn_start = false;
+        self.deferred_turn_stop = false;
         self.preceding_turn = null;
         self.steer_draft_pending = false;
         self.queue_recovery_pending = false;

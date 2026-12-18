@@ -822,7 +822,10 @@ fn handleKeyPressInner(
             return;
         }
         if (state.is_running) {
-            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {};
+            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {
+                state.setNotice(state.language().text("Stop request failed", "停止请求发送失败"));
+                return;
+            };
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.ctrl_c_armed = false;
@@ -3050,17 +3053,22 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
 
 /// A10: Esc 中断后，把仍在队列里的 follow_up 条目取回输入框（草稿在前，空行连接）。
 fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    // In-flight steers can still be acknowledged. Keep the stopped
+    // follow-ups behind them as draft-only text until that reply or done.
+    // A later queue entry is independent of this stopped batch.
+    if (state.req_turn_inject != null and state.pending_steers.items.items.len > 0) {
+        const pending = &state.pending_steers;
+        try pending.items.ensureUnusedCapacity(l0, 1);
+        const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
+        state.steer_draft_pending = true;
+        pending.items.appendAssumeCapacity(.{ .text = joined, .session_epoch = state.session_epoch });
+        pending.viewport.total_items = pending.items.items.len;
+        return;
+    }
+    try state.restoreSteerDraft(l0);
     const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
     defer l0.free(joined);
-    state.command_origin.deinit(l0);
-    state.completed_action = null;
-    try comp.appendDraftBlock(&state.composer, l0, joined);
-    state.cursor = state.composer.items.len;
-    state.history_idx = null;
-    state.unknown_slash_confirm_hash = 0;
-    state.slash_popup_dismissed = false;
-    state.slash_arg_dismissed = false;
-    state.at_popup_dismissed = false;
+    try state.appendReturnedDraft(l0, joined);
     state.setNotice("interrupted · queued follow-ups returned to composer");
 }
 
