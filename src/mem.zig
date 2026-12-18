@@ -3,6 +3,7 @@
 //! 内存：L0 进程级，L1 段表使用 L0 且段地址永不移动；L2/L3 堆固定 Arena + retain_with_limit；L4 固定数组零分配。
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 // ════════════════ § 1 公共 API ════════════════
 
@@ -612,7 +613,69 @@ pub fn flushTrace(io: std.Io) usize {
     return total;
 }
 
+/// 读取当前进程常驻集大小（RSS，单位 kB；失败或不支持平台返回 `null`）。
+pub fn readSelfRssKb(io: std.Io) ?u64 {
+    if (comptime builtin.os.tag == .linux) {
+        const f = std.Io.Dir.openFileAbsolute(io, "/proc/self/status", .{}) catch return null;
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const rc = std.os.linux.read(f.handle, buf[total..].ptr, buf.len - total);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) break;
+                    total += n;
+                },
+                .INTR => continue,
+                else => return null,
+            }
+        }
+        return parseLinuxStatusVmRssKb(buf[0..total]);
+    } else if (comptime builtin.os.tag == .macos) {
+        var info: std.c.mach_task_basic_info = std.mem.zeroes(std.c.mach_task_basic_info);
+        var count: std.c.mach_msg_type_number_t = std.c.MACH.TASK.BASIC.INFO_COUNT;
+        const kr = std.c.task_info(
+            std.c.mach_task_self(),
+            std.c.MACH.TASK.BASIC.INFO,
+            @ptrCast(&info),
+            &count,
+        );
+        if (kr != 0 or info.resident_size == 0) return null;
+        return @intCast(info.resident_size / 1024);
+    } else {
+        return null;
+    }
+}
+
+/// 采样当前进程 RSS 并以 `.ui` 优先级非阻塞写入 L1 追踪队列。
+pub fn emitTraceMemorySample(io: std.Io) void {
+    if (!isTraceEnabled()) return;
+    const rss_kb = readSelfRssKb(io) orelse return;
+    var buf: [128]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{{\"type\":\"memory_sample\",\"ts_ms\":{d},\"rss_kb\":{d}}}", .{
+        traceNowMs(io),
+        rss_kb,
+    }) catch return;
+    tryEmitTraceJsonLine(io, .ui, line);
+}
+
 // ════════════════ § 2 内部辅助与测试 ════════════════
+
+fn parseLinuxStatusVmRssKb(buf: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, buf, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "VmRSS:")) continue;
+        var rest = std.mem.trim(u8, line["VmRSS:".len..], " \t\r");
+        const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+        rest = rest[0..end];
+        if (rest.len == 0) return null;
+        const val = std.fmt.parseInt(u64, rest, 10) catch return null;
+        return if (val > 0) val else null;
+    }
+    return null;
+}
 
 test "SegmentStore keeps immutable addresses across appends and fills iovecs" {
     const gpa = std.testing.allocator;
@@ -767,4 +830,41 @@ test "L1 trace bounded RAM queue drops overflow counts cleanly and flushes overs
     defer std.testing.allocator.free(got);
     try std.testing.expect(std.mem.indexOf(u8, got, "{\"seq\":0}\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "{\"type\":\"tail\"}\n") != null);
+}
+
+test "parseLinuxStatusVmRssKb parses valid /proc/self/status and rejects malformed lines" {
+    const sample =
+        "Name:\tzbit\n" ++
+        "VmPeak:\t  123456 kB\n" ++
+        "VmRSS:\t   45678 kB\n" ++
+        "VmData:\t   10240 kB\n";
+    try std.testing.expectEqual(@as(?u64, 45678), parseLinuxStatusVmRssKb(sample));
+    try std.testing.expectEqual(@as(?u64, null), parseLinuxStatusVmRssKb("Name:\tzbit\nVmPeak:\t100 kB\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseLinuxStatusVmRssKb("VmRSS:\t   abc kB\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseLinuxStatusVmRssKb("VmRSS:\t   0 kB\n"));
+}
+
+test "readSelfRssKb and emitTraceMemorySample record resident memory on supported hosts" {
+    const io = std.testing.io;
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        const rss = readSelfRssKb(io) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(rss > 0);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const trace_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "rss-trace.jsonl" });
+    defer std.testing.allocator.free(trace_path);
+
+    try std.testing.expect(initTraceFile(io, trace_path, .fromMode(0o600)));
+    emitTraceMemorySample(io);
+    deinitTrace(io);
+
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(got);
+        try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"memory_sample\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, got, "\"rss_kb\":") != null);
+    }
 }
