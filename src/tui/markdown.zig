@@ -687,6 +687,7 @@ pub const TurnMetrics = struct {
     model_len: u8 = 0,
     tool_count: u32 = 0,
     // Offsets from the prompt survive prepending an older transcript page.
+    reply_end: ?usize = null,
     last_tool: ?usize = null,
     last_thought: ?usize = null,
     tracked: bool = false,
@@ -1048,7 +1049,9 @@ pub const MarkdownStreamState = struct {
         }
         try self.feedRaw(alloc, chunk);
         if (std.mem.trim(u8, chunk, " \t\r\n").len != 0) {
-            if (self.currentMetrics()) |m| m.action = .replying;
+            if (self.currentMetrics()) |m| {
+                if (m.outcome == null) m.action = .replying;
+            }
         }
         self.content_generation +%= 1;
     }
@@ -1086,6 +1089,7 @@ pub const MarkdownStreamState = struct {
         if (self.currentMetrics()) |m| {
             if (m.started_ms != null and m.outcome == null) {
                 m.outcome = outcome;
+                if (outcome == .completed) m.reply_end = self.lines.items.len -| self.last_turn_start_li;
                 if (m.elapsed_ms == null) m.elapsed_ms = @intCast(@max(0, now - m.started_ms.?));
                 m.live_rate = 0;
                 changed = true;
@@ -1372,7 +1376,10 @@ pub const MarkdownStreamState = struct {
     /// Transfers line ownership out of `older` atomically after pre-allocating capacity.
     pub fn prependFrom(self: *MarkdownStreamState, alloc: std.mem.Allocator, older: *MarkdownStreamState) !void {
         try older.flushPending(alloc);
-        if (older.lines.items.len == 0) return;
+        if (older.lines.items.len == 0) {
+            if (self.leading_summary == null) self.leading_summary = older.leading_summary;
+            return;
+        }
 
         if (self.lines.items.len > 0) {
             _ = try older.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
@@ -1447,6 +1454,9 @@ pub const MarkdownStreamState = struct {
 
         // A page containing only tool messages can separate the answer from
         // its prompt. Keep one unmatched summary until we cross that boundary.
+        if (self.leading_summary) |*summary| {
+            if (summary.reply_end) |*end| end.* += old_line_count;
+        }
         if (old_tid_count > 0) {
             const idx = old_tid_count - 1;
             const m = &self.turn_metrics.items[idx];
@@ -1469,6 +1479,7 @@ pub const MarkdownStreamState = struct {
                     m.elapsed_ms = summary.elapsed_ms;
                     m.receipt_rate = summary.receipt_rate;
                     m.outcome = summary.outcome;
+                    m.reply_end = if (summary.reply_end) |n| n -| start else null;
                     m.action = .replying;
                 }
             }

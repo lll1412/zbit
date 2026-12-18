@@ -2522,9 +2522,22 @@ pub fn buildApprovalPreviewJsonWithCwd(
     tool_name: []const u8,
     args_json: []const u8,
 ) !?[]u8 {
+    return buildApprovalPreviewForPlan(io, alloc, cwd, tool_name, args_json, null);
+}
+
+/// Like buildApprovalPreviewJsonWithCwd, with the canonical directory already
+/// bound to the execution plan. All inputs borrowed_in_cb, result owned_transfer.
+pub fn buildApprovalPreviewForPlan(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd: ?[]const u8,
+    tool_name: []const u8,
+    args_json: []const u8,
+    bash_cwd: ?[]const u8,
+) !?[]u8 {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
-    const out = (try buildApprovalPreviewScratch(io, arena.allocator(), cwd, tool_name, args_json)) orelse return null;
+    const out = (try buildApprovalPreviewScratch(io, arena.allocator(), cwd, tool_name, args_json, bash_cwd)) orelse return null;
     return try alloc.dupe(u8, out);
 }
 
@@ -2801,7 +2814,7 @@ fn buildDiffDisplayJsonImpl(alloc: std.mem.Allocator, path: []const u8, old: ?[]
 }
 
 /// `alloc` is a scratch arena (L2/L3 style); nothing is freed individually.
-fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, cwd: ?[]const u8, tool_name: []const u8, args_json: []const u8) !?[]u8 {
+fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, cwd: ?[]const u8, tool_name: []const u8, args_json: []const u8, bash_cwd: ?[]const u8) !?[]u8 {
     if (std.mem.eql(u8, tool_name, "bash")) {
         const req = try parseBashSandboxRequest(alloc, args_json);
         defer freeBashSandboxRequest(alloc, req);
@@ -2834,6 +2847,10 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, cwd: ?[]con
         if (req.has_cwd) {
             try w.writer.writeAll(",\"cwd\":");
             try std.json.Stringify.encodeJsonString(req.cwd, .{}, &w.writer);
+            if (bash_cwd) |resolved| {
+                try w.writer.writeAll(",\"resolved_cwd\":");
+                try std.json.Stringify.encodeJsonString(resolved, .{}, &w.writer);
+            }
         }
         if (req.sandbox_unrestricted) try w.writer.writeAll(",\"sandbox_unrestricted\":true");
         if (req.extra_write_roots.len > 0) {
@@ -11175,6 +11192,11 @@ test "approval preview is computed in memory without writing; bash shows full co
     defer gpa.free(cj);
     try std.testing.expectEqualStrings("{\"kind\":\"command\",\"text\":\"rm -rf build && make \\\"all\\\"\\necho done\"}", cj);
 
+    const resolved = (try buildApprovalPreviewForPlan(io, gpa, null, "bash",
+        \\{"cwd":".","command":"printf demo","resolved_cwd":"/ignored"}
+    , "/work/demo] folder")).?;
+    defer gpa.free(resolved);
+    try std.testing.expect(std.mem.indexOf(u8, resolved, "\"resolved_cwd\":\"/work/demo] folder\"") != null);
     const ej_root = (try buildApprovalPreviewJson(io, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/\"]}")).?;
     defer gpa.free(ej_root);
     const ej_tmp = (try buildApprovalPreviewJson(io, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}")).?;

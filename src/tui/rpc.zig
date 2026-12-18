@@ -1618,13 +1618,16 @@ fn feedTranscriptMessagesIntoMarkdown(
             if (content.len > 0) {
                 try md.feedText(l0, content);
                 try md.flushPending(l0);
-                if (md.currentMetrics()) |m| {
-                    const same_turn = msg_turn_id == null or msg_turn_id.? == md.turn_ids.items[md.turn_ids.items.len - 1];
-                    if (same_turn and readReplySummary(m, mobj)) m.outcome = .completed;
-                } else if (msg_turn_id) |id| {
-                    var summary: md_mod.TurnMetrics = .{ .server_turn = id, .outcome = .completed };
-                    if (readReplySummary(&summary, mobj)) md.leading_summary = summary;
+            }
+            if (md.currentMetrics()) |m| {
+                const same_turn = msg_turn_id == null or msg_turn_id.? == md.turn_ids.items[md.turn_ids.items.len - 1];
+                if (same_turn and readReplySummary(m, mobj)) {
+                    m.outcome = .completed;
+                    m.reply_end = md.lines.items.len -| md.last_turn_start_li;
                 }
+            } else if (msg_turn_id) |id| {
+                var summary: md_mod.TurnMetrics = .{ .server_turn = id, .outcome = .completed, .reply_end = md.lines.items.len };
+                if (readReplySummary(&summary, mobj)) md.leading_summary = summary;
             }
         } else if (std.mem.eql(u8, role, "tool")) {
             const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";

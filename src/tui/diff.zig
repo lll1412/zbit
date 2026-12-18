@@ -61,6 +61,7 @@ pub const Diff = struct {
 pub const Command = struct {
     text: []const u8,
     cwd: []const u8 = "",
+    resolved_cwd: []const u8 = "",
     roots: []const []const u8 = &.{},
     unrestricted: bool = false,
     truncated: bool = false,
@@ -164,6 +165,7 @@ fn parseCommand(arena: std.mem.Allocator, obj: std.json.ObjectMap, raw: []const 
     var prefix: std.Io.Writer.Allocating = .init(arena);
     if (jsonStr(obj.get("cwd"))) |cwd| {
         cmd.cwd = try cleanLine(arena, cwd);
+        if (jsonStr(obj.get("resolved_cwd"))) |resolved| cmd.resolved_cwd = try cleanLine(arena, resolved);
         try prefix.writer.print("[cwd: {s}]\n", .{cwd});
     }
     if (cmd.unrestricted) {

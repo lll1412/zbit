@@ -1506,7 +1506,7 @@ fn startWorkbenchBlock(
     const previous = lastKind(rows.items, fallback) orelse return;
     const needs_gap = switch (previous) {
         .blank => false,
-        .user_message, .user_padding => true,
+        .user_message, .user_padding, .turn_meta => true,
         // Related one-line actions stay adjacent. Only a visible detail
         // (including the last diff row) ends an expanded action block.
         .thinking_line, .tool_output, .diff_row, .subagent_detail => next == .answer or roomy,
@@ -1532,9 +1532,16 @@ fn progressFolded(state: *const TuiAppState, key: u64) bool {
     return state.foldOverride(key) orelse !state.effectiveDefaultExpanded(.collapsed);
 }
 
-fn appendReceipt(ca: std.mem.Allocator, md: *const md_mod.MarkdownStreamState, turn: usize, rows: *std.ArrayList(VisualRow)) !void {
-    const m = md.metricsFor(turn) orelse return;
-    if (m.outcome != .completed or m.elapsed_ms == null or m.model_len == 0 or m.action != .replying) return;
+// A local command can append status text without opening a new user turn.
+// Bind the receipt to the completed response, including after pagination.
+fn receiptLine(md: *const md_mod.MarkdownStreamState, t: TurnSlice) ?usize {
+    const m = md.metricsFor(t.turn_num) orelse return null;
+    if (m.outcome != .completed or m.elapsed_ms == null or m.model_len == 0) return null;
+    if (m.action != .replying and m.receipt_rate == null) return null;
+    return if (m.reply_end) |offset| @min(t.start_li + offset, t.end_li) else t.end_li;
+}
+
+fn appendReceipt(ca: std.mem.Allocator, turn: usize, rows: *std.ArrayList(VisualRow)) !void {
     try rows.append(ca, .{ .vkind = .blank, .turn_num = turn });
     try rows.append(ca, .{ .vkind = .turn_meta, .turn_num = turn });
 }
@@ -1584,10 +1591,12 @@ fn appendTurnRows(
     }
 
     const progress = progressKey(state, md, t);
+    const receipt_li = if (progress != null) receiptLine(md, t) else null;
     var li: usize = range.start_li;
     var active_code_line_no: u32 = 0;
     var active_code_gutter_w: u8 = if (state.codeLineNumbers()) 2 else 0;
     while (li < range.stop_li) {
+        if (receipt_li == li) try appendReceipt(ca, t.turn_num, visual_rows);
         const ln = &lines_slice[li];
 
         // OpenCode-aligned activity placement & grouping: separate | grouped | hidden
@@ -1924,7 +1933,7 @@ fn appendTurnRows(
         // Group B: contiguous .table_row block -> aligned Unicode table with full inline Markdown
         if (ln.kind == .table_row) {
             var run_end = li + 1;
-            while (run_end < t.end_li and lines_slice[run_end].kind == .table_row) : (run_end += 1) {}
+            while (run_end < t.end_li and run_end != receipt_li and lines_slice[run_end].kind == .table_row) : (run_end += 1) {}
             const tbl_sid = lineStableId(&lines_slice[li], li);
             const live = run_end == lines_slice.len and t.turn_num == total_turns;
             const tbl_rows = try formatAlignedTableVisualsCached(l0, ca, state.io_opt, ws_abs, lines_slice[li..run_end], body_text_w, &state.path_exists_cache, .{
@@ -2200,8 +2209,8 @@ fn appendTurnRows(
             }
         }
     }
-    if (emit_changed_files and range.stop_li == t.end_li and progress != null)
-        try appendReceipt(ca, md, t.turn_num, visual_rows);
+    if (emit_changed_files and range.stop_li == t.end_li and receipt_li == t.end_li)
+        try appendReceipt(ca, t.turn_num, visual_rows);
     if (emit_changed_files and range.stop_li == t.end_li and state.timeline_prefs.changed_files and t.turn_num > 0 and t.end_li > t.user_end_li) {
         try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[t.user_end_li..t.end_li], t.turn_num, visual_rows);
     }
@@ -2753,7 +2762,8 @@ pub fn rebuildVisualRowCacheFor(
             row_cache.active_thinking.tail_open = !folded_think;
         }
 
-        if (progress != null) try appendReceipt(ca, md, last_t.turn_num, &footer_list);
+        if (progress != null and receiptLine(md, last_t) == last_t.end_li)
+            try appendReceipt(ca, last_t.turn_num, &footer_list);
         // Current turn changed-files footer stays AFTER live tail_rows (P1-03)
         if (state.timeline_prefs.changed_files and last_t.turn_num > 0 and last_t.end_li > last_t.user_end_li) {
             try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[last_t.user_end_li..last_t.end_li], last_t.turn_num, &footer_list);

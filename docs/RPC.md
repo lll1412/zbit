@@ -44,6 +44,8 @@ Supply `root_session_id` and `root_generation` to guard writes, including retrie
 
 Tool transcript entries can carry `call_id`, `duration_ms` and `display` with structured diffs. Older logs, oversized displays and sensitive previews can omit display data. Use the text result as a fallback.
 
+For a shell command with an explicit working directory, the approval preview can include both the requested `cwd` and the execution plan’s `resolved_cwd`. Use these fields to show where the command will run. The argument summary can be truncated.
+
 Successful root turns can include `turn_summary` on the final `done` event and the corresponding assistant transcript entry. Its `model` identifies the model used for the reply. The `elapsed_ms` field includes tool execution and waiting. The `tok_per_sec` field counts output tokens over combined decode time. Zero means the sample was too short or unreliable. Older sessions can omit the entire summary.
 
 ## Switch sessions

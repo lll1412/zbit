@@ -3926,6 +3926,25 @@ test "short approval cards retain scope, command and denial with an explicit ful
     try std.testing.expect(try h.screenHas("f/Esc 返回"));
 }
 
+test "command preview uses the planned directory even with delimiters and a cut summary" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.md.appendUserMessage(a, "test");
+    try uxEvent(&h,
+        \\{"type":"approval_required","approval_id":9,"tool_name":"bash",
+        \\ "args_summary":"[cwd: . -> /work/demo] folder] printf lon",
+        \\ "preview":{"kind":"command","cwd":".","resolved_cwd":"/work/demo] folder","text":"printf long-command"}}
+    );
+    for (0..2) |i| {
+        if (i == 1) try press(&h, .{ .codepoint = 'f' });
+        try h.render();
+        try std.testing.expect(try h.screenHas(". → /work/demo] folder"));
+        try std.testing.expect(try h.screenHas("printf long-command"));
+    }
+}
+
 test "one or two preview rows still show the shell command" {
     const a = std.testing.allocator;
     for ([_]u16{ 12, 13 }) |height| {
@@ -3937,7 +3956,7 @@ test "one or two preview rows still show the shell command" {
         try uxEvent(&h,
             \\{"type":"approval_required","approval_id":9,"tool_name":"bash",
             \\ "preview":{"kind":"command","cwd":"/test","extra_write_roots":["/more"],
-            \\ "text":"printf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
+            \\ "text":"\n  \n\tprintf very-long-argument-that-wraps-to-a-second-row-of-the-preview-when-narrow"}}
         );
         try h.render();
         try std.testing.expect(try h.screenHas("printf"));
@@ -4795,6 +4814,16 @@ test "an interrupt request racing a successful server reply preserves its text a
     try std.testing.expect(try h.screenHas("final reply"));
     try std.testing.expect(try h.screenHas("saved · 1.4s · 31 tok/s"));
     try std.testing.expect(!try h.screenHas("已停止"));
+    const status = try std.json.parseFromSlice(std.json.Value, a, "{\"enabled\":false}", .{});
+    defer status.deinit();
+    try rpc.handleMcpStatusResponse(a, &h.state, status.value.object);
+    try h.render();
+    const receipt_row = (try locate(&h, "saved · 1.4s · 31 tok/s")).row;
+    try std.testing.expectEqual((try locate(&h, "final reply")).row + 2, receipt_row);
+    try std.testing.expect(receipt_row < (try locate(&h, "[mcp] disabled")).row);
+    try h.state.md.appendUserMessage(a, "another prompt");
+    try h.render();
+    try std.testing.expect((try locate(&h, "saved · 1.4s · 31 tok/s")).row < (try locate(&h, "[mcp] disabled")).row);
 }
 
 test "parallel calls sharing an ID bind results to the right target" {
@@ -4954,6 +4983,24 @@ test "interrupt drains usage and distinct calls sharing an ID without replaying 
     try std.testing.expectEqual(10, h.state.session_total_completion_tokens);
     try h.render();
     try std.testing.expect(try h.screenHas("■ 已停止"));
+}
+
+test "an empty final assistant entry still restores the confirmed receipt" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const page = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"user","turn_id":7,"content":"past prompt"},
+        \\ {"role":"assistant","turn_id":7,"content":"","turn_summary":{"model":"saved","elapsed_ms":1400,"tok_per_sec":0}},
+        \\ {"role":"system","turn_id":7,"content":"later notice"}]}
+    , .{});
+    defer page.deinit();
+    try rpc.hydrateTranscriptMessages(a, &h.state, page.value.object);
+    try h.render();
+    try std.testing.expect(try h.screenHas("✓ 回复完成"));
+    try std.testing.expect((try locate(&h, "saved · 1.4s")).row < (try locate(&h, "later notice")).row);
+    try std.testing.expect(!try h.screenHas("0 tok/s"));
 }
 
 test "paging in a prompt restores the reply footer on screen" {

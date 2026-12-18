@@ -7494,18 +7494,16 @@ fn stageWalHydrationFromRecordsWithBlobs(
                         tc_owned = try l0.dupe(u8, tc_json);
                     }
                 }
-                if (content.len == 0 and tc_owned.len == 0) {
-                    if (tc_owned.len > 0) l0.free(tc_owned);
-                    continue;
-                }
+                // Even an empty stop can carry the confirmed receipt for the turn.
+                const summary = try restoreReplySummary(l0, obj.get("turn_summary"), recs[ridx..]);
+                errdefer if (summary.len != 0) l0.free(summary);
+                if (content.len == 0 and tc_owned.len == 0 and summary.len == 0) continue;
                 const role_d = try l0.dupe(u8, "assistant");
                 errdefer l0.free(role_d);
                 const content_d = try l0.dupe(u8, content);
                 errdefer l0.free(content_d);
 
                 const tc_tokens = estimateTokens(tc_owned);
-                const summary = try restoreReplySummary(l0, obj.get("turn_summary"), recs[ridx..]);
-                errdefer if (summary.len != 0) l0.free(summary);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
                     .step_idx = rec.step_idx,
@@ -10775,6 +10773,7 @@ fn awaitInteractiveApproval(
     args_json: []const u8,
     is_escalation: bool,
     reason: []const u8,
+    bash_cwd: ?[]const u8,
 ) !ApprovalWaitOutcome {
     const l0 = self.allocs.l0;
     if (!is_escalation) {
@@ -10816,7 +10815,7 @@ fn awaitInteractiveApproval(
     self.interact_mutex.unlock(self.io);
 
     // In-memory preview (diff / full command); never writes the file. Failures just omit the preview.
-    const preview_json: []const u8 = (tools.buildApprovalPreviewJsonWithCwd(self.io, l2, self.toolBaseCwd(), tool_name, args_json) catch null) orelse "";
+    const preview_json: []const u8 = (tools.buildApprovalPreviewForPlan(self.io, l2, self.toolBaseCwd(), tool_name, args_json, bash_cwd) catch null) orelse "";
     try emitEvent(self, .{ .approval_required = .{
         .approval_id = aid,
         .tool_name = tool_name,
@@ -12675,6 +12674,7 @@ fn executeToolBatchWithCancel(
                             effective_args,
                             dec.outcome == .escalate,
                             dec.reason,
+                            dec.cwd_canon,
                         );
                         if (!wait_res.allowed) {
                             const denied_msg = if (wait_res.note.len > 0)
@@ -12727,6 +12727,7 @@ fn executeToolBatchWithCancel(
                     effective_args,
                     verdict.outcome == .escalate,
                     verdict.reason,
+                    null,
                 );
                 if (!wait_res.allowed) {
                     const denied_msg = if (wait_res.note.len > 0)
@@ -13377,7 +13378,7 @@ fn resolveGuardrailGate(
     reason: []const u8,
 ) !bool {
     if (isInteractiveMode(self)) {
-        const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason);
+        const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason, null);
         if (wait_res.allowed) return true;
         if (wait_res.note.len > 0) {
             try appendUserSteerNote(self, l2, wait_res.note);
@@ -28649,7 +28650,7 @@ test "D-1: pending approval snapshot tracks real args_sha256, redacts secrets in
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const res = try awaitInteractiveApproval(sess, arena.allocator(), "write", args, true, "secret sk-test-secret-987654321");
+    const res = try awaitInteractiveApproval(sess, arena.allocator(), "write", args, true, "secret sk-test-secret-987654321", null);
     try g.await(io);
     try std.testing.expect(ok);
     try std.testing.expect(res.allowed);

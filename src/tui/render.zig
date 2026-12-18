@@ -4782,28 +4782,33 @@ fn appendCommandField(
     }
 }
 
-// The summary can additionally identify the resolved directory for a relative
-// cwd. Copy that display value into the layout arena, never retain the request.
+// Use the exact directory from the execution plan. Legacy previews only
+// carry it in a bounded summary, so require the complete matching suffix.
 fn approvalDirectory(arena: std.mem.Allocator, cmd: diff_mod.Command, summary: []const u8) ![]const u8 {
     const cwd = cmd.cwd;
+    if (cmd.resolved_cwd.len != 0) {
+        if (std.mem.eql(u8, cwd, cmd.resolved_cwd)) return cwd;
+        return arena.print("{s} → {s}", .{ cwd, cmd.resolved_cwd });
+    }
     const prefix = "[cwd: ";
     if (!std.mem.startsWith(u8, summary, prefix)) return cwd;
     const value = summary[prefix.len..];
     if (!std.mem.startsWith(u8, value, cwd) or !std.mem.startsWith(u8, value[cwd.len..], " -> ")) return cwd;
     const rest = value[cwd.len + " -> ".len ..];
-    // A resolved directory can itself contain "] ". Prefer the exact boundary
-    // with the next known field or the command, even for paths containing it.
     const command = std.mem.trim(u8, cmd.text, " \t\r\n");
-    const end = if (cmd.unrestricted)
-        std.mem.indexOf(u8, rest, "] [sandbox_unrestricted] ")
-    else if (cmd.roots.len != 0)
-        std.mem.indexOf(u8, rest, "] [extra_write_roots: ")
-    else if (std.mem.endsWith(u8, rest, command) and std.mem.endsWith(u8, rest[0 .. rest.len - command.len], "] "))
-        rest.len - command.len - 2
-    else
-        std.mem.indexOf(u8, rest, "] ");
-    const path = try theme.sanitizeTerminalText(arena, rest[0 .. end orelse rest.len]);
-    return arena.print("{s} → {s}{s}", .{ cwd, path, if (end == null) "…" else "" });
+    // A UTF-8 cut at 220 bytes can drop up to three more bytes.
+    if (!cmd.truncated and summary.len < 217 and std.mem.endsWith(u8, rest, command)) {
+        const suffix = if (cmd.unrestricted) "] [sandbox_unrestricted] " else if (cmd.roots.len != 0)
+            try arena.print("] [extra_write_roots: {s}] ", .{try std.mem.join(arena, ", ", cmd.roots)})
+        else
+            "] ";
+        const before = rest[0 .. rest.len - command.len];
+        if (std.mem.endsWith(u8, before, suffix)) {
+            const path = try theme.sanitizeTerminalText(arena, before[0 .. before.len - suffix.len]);
+            return arena.print("{s} → {s}", .{ cwd, path });
+        }
+    }
+    return arena.print("{s} → …", .{cwd});
 }
 
 fn commandRows(
@@ -4846,7 +4851,10 @@ fn commandRows(
         }, width);
     }
     const start = rows.items.len;
-    try appendCommandField(arena, &rows, .{ .label = lang.text("Command", "执行命令"), .text = cmd.text, .kind = .command }, width);
+    // Don't spend the only visible command row on blank lines or indentation.
+    // Fullscreen preserves the original multiline command.
+    const shown = if (max_rows == 0) cmd.text else std.mem.trimStart(u8, cmd.text, " \t\r\n");
+    try appendCommandField(arena, &rows, .{ .label = lang.text("Command", "执行命令"), .text = shown, .kind = .command }, width);
     if (cmd.truncated) try rows.append(arena, .{ .kind = .notice, .text = lang.text("… Command preview truncated", "… 命令预览已截断") });
     if (max_rows == 0 or rows.items.len <= max_rows) return rows.items;
     // Keep the command in view even when the directory list fills the panel.
