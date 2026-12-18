@@ -685,6 +685,8 @@ pub const TurnMetrics = struct {
     action: Action = .processing,
     // The local optimistic turn number may differ after a branch change.
     server_turn: ?u64 = null,
+    // Ordered event identity survives a steer. Tool call IDs can be reused.
+    last_accounted_seq: ?u64 = null,
     outcome: ?TurnOutcome = null,
     elapsed_ms: ?u64 = null,
     model: [128]u8 = @splat(0),
@@ -1339,6 +1341,9 @@ pub const MarkdownStreamState = struct {
             if (self.currentMetrics()) |m| {
                 if (m.outcome == .interrupted) {
                     matched_idx = self.interruptedTool(call_id, name);
+                    if (matched_idx) |i| {
+                        if (!self.lines.items[i].cancelled) matched_idx = null;
+                    }
                     if (matched_idx == null) m.tool_count +|= 1;
                 }
             }

@@ -4504,9 +4504,10 @@ pub fn renderApprovalPanel(
     const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
-    // At one or two rows the command can consume the entire inline preview.
-    // Move the omitted access warning into the title, ahead of the actions.
-    const scope_in_title = command_only and block != null and block.?.rows > 0 and block.?.body.cmd[0].kind == .command;
+    // Whenever we crop access details, keep the scope visible independently
+    // of how many rows the directory, command and truncation hint consume.
+    const scope_in_title = command_only and block != null and block.?.rows > 0 and
+        (block.?.body.cmd[0].kind == .command or block.?.body.cmd[block.?.rows - 1].kind == .notice);
     const title = if (scope_in_title and std.mem.eql(u8, ap.reasonSlice(), fallback_reason))
         lang.text(" ! Unsandboxed · OS sandbox unavailable", " ! 沙箱外执行 · 系统沙箱不可用")
     else if (scope_in_title and (command.?.unrestricted or std.mem.eql(u8, ap.reasonSlice(), unrestricted_reason)))
@@ -4829,18 +4830,18 @@ fn commandRows(
             .kind = .permission,
         }, width);
     }
-    if (cmd.cwd.len > 0) {
-        try appendCommandField(arena, &rows, .{
-            .label = lang.text("Directory", "工作目录"),
-            .text = try approvalDirectory(arena, cmd, ap.argsSummary()),
-            .kind = .directory,
-        }, width);
-    }
     for (cmd.roots, 0..) |root, i| {
         try appendCommandField(arena, &rows, .{
             .label = if (i == 0) lang.text("Write to", "额外写入") else "",
             .text = root,
             .kind = .permission,
+        }, width);
+    }
+    if (cmd.cwd.len > 0) {
+        try appendCommandField(arena, &rows, .{
+            .label = lang.text("Directory", "工作目录"),
+            .text = try approvalDirectory(arena, cmd, ap.argsSummary()),
+            .kind = .directory,
         }, width);
     }
     const start = rows.items.len;

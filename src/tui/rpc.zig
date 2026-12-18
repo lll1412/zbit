@@ -3000,19 +3000,17 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             // A replayed finish or a late event from a previous session must
             // never change a sealed reply or finish the following prompt.
             const is_finish = std.mem.eql(u8, ev_type, "done");
-            const is_stream_ev = std.mem.eql(u8, ev_type, "text_delta") or std.mem.eql(u8, ev_type, "reasoning_delta") or
-                std.mem.eql(u8, ev_type, "tool_start") or std.mem.eql(u8, ev_type, "tool_end") or
-                std.mem.eql(u8, ev_type, "attempt_discarded") or std.mem.eql(u8, ev_type, "turn_stats");
+            const is_tool_end = std.mem.eql(u8, ev_type, "tool_end");
+            const is_accounting = is_tool_end or std.mem.eql(u8, ev_type, "tool_start") or std.mem.eql(u8, ev_type, "turn_stats");
+            const is_stream_ev = is_accounting or std.mem.eql(u8, ev_type, "text_delta") or
+                std.mem.eql(u8, ev_type, "reasoning_delta") or std.mem.eql(u8, ev_type, "attempt_discarded");
             if (!is_child_ev and (is_finish or is_stream_ev)) {
                 if (state.md.currentMetrics()) |m| {
                     if (m.hasProgress()) {
-                        // Ctrl+C seals the display immediately. Its matching
-                        // acknowledgement still owns queue and input cleanup.
-                        // The server may have committed a write before we even
-                        // consumed its start. A tool result is authoritative up
-                        // to done, even if no running header reached the screen.
+                        // Stop painting text immediately, but drain the server's
+                        // tool and usage ledger through the matching done.
                         const interrupt_ack = state.is_running and state.turn_interrupt_requested and (is_finish or
-                            (m.outcome == .interrupted and std.mem.eql(u8, ev_type, "tool_end")));
+                            (m.outcome == .interrupted and is_accounting));
                         // A pending per-call boundary still accepts tools and
                         // the actual done event, even on the very same frame.
                         if ((m.outcome != null and !interrupt_ack) or state.pacer.finish == .completed) return;
@@ -3021,8 +3019,13 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (jsonU64(p, "turn_id")) |tid| {
                             if (m.server_turn != null and m.server_turn.? != tid) return;
                         }
-                        if (interrupt_ack and !is_finish) {
-                            if (ev_gen != null and ev_gen.? != state.branch_generation) return;
+                        if (interrupt_ack and is_accounting and ev_gen != null and ev_gen.? != state.branch_generation) return;
+                        const seq = jsonU64(p, "seq");
+                        if (is_accounting and seq != null) {
+                            if (m.last_accounted_seq != null and seq.? <= m.last_accounted_seq.?) return;
+                            m.last_accounted_seq = seq;
+                        } else if (interrupt_ack and is_tool_end) {
+                            // Legacy, unsequenced transports can replay an end.
                             const id = jsonStr(p, "call_id") orelse "";
                             if (id.len != 0) {
                                 if (state.md.interruptedTool(id, jsonStr(p, "name") orelse "tool")) |idx| {
@@ -3245,6 +3248,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     try flushStreamPacer(l0, state);
                     state.immediate_render_needed = true;
                     try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                    if (state.turn_interrupt_requested) {
+                        // Keep the new header for its result, including a reused
+                        // call ID, without flashing a running state after Esc.
+                        try state.md.finalizeIncompleteTurn(l0, .interrupted);
+                        return;
+                    }
                     // A fast command can finish in the same event batch. Paint its
                     // actual action first, without sleeping or delaying the tool.
                     if (state.focus_layout) state.break_event_batch = true;

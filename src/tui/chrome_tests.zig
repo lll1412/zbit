@@ -3959,6 +3959,26 @@ test "one or two preview rows still show the shell command" {
     }
 }
 
+test "short shell approvals put extra write roots ahead of the working directory" {
+    const a = std.testing.allocator;
+    for ([_]u16{ 14, 15, 16, 17, 18 }) |height| {
+        var h = try Harness.init(a, std.testing.io, 80, height);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        uxSetLang(&h, false);
+        try h.state.md.appendUserMessage(a, "test");
+        try uxEvent(&h,
+            \\{"type":"approval_required","approval_id":12,"tool_name":"bash","is_escalation":true,
+            \\ "reason":"bash requested extra_write_roots: [/one, /two]",
+            \\ "preview":{"kind":"command","cwd":"/test","extra_write_roots":["/one","/two"],"text":"printf demo"}}
+        );
+        try h.render();
+        try std.testing.expect(try h.screenHas("额外写入"));
+        try std.testing.expect(try h.screenHas("/one"));
+        try std.testing.expect(try h.screenHas("printf demo"));
+    }
+}
+
 test "approval messages show risks, custom reasons and fallback details without internal labels" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 84, 26);
@@ -4839,6 +4859,49 @@ test "interrupt before a queued start still records the matching write exactly o
         \\{"type":"tool_end","name":"write","call_id":"w2","display":{"kind":"diff","path":"ignored"}}
     );
     try std.testing.expectEqual(after, h.state.path_generation);
+}
+
+test "interrupt drains usage and distinct calls sharing an ID without replaying effects" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 80, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"first","turn_id":7}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_start","seq":1,"name":"write","call_id":"w","args_summary":"one"}
+    );
+    try uxEvent(&h,
+        \\{"type":"tool_end","seq":2,"name":"write","call_id":"w","display":{"kind":"diff","path":"one"}}
+    );
+    h.state.turn_interrupt_requested = true;
+    try h.state.md.finalizeIncompleteTurn(a, .interrupted);
+    const before = h.state.path_generation;
+    const usage =
+        \\{"type":"turn_stats","seq":3,"prompt_tokens":100,"cached_tokens":80,"completion_tokens":10}
+    ;
+    try uxEvent(&h, usage);
+    try uxEvent(&h, usage);
+    try uxEvent(&h,
+        \\{"type":"tool_start","seq":4,"name":"write","call_id":"w","args_summary":"two"}
+    );
+    try std.testing.expect(h.state.md.currentMetrics().?.outcome == .interrupted and h.state.md.active_tool_count == 0);
+    const result =
+        \\{"type":"tool_end","seq":5,"name":"write","call_id":"w","display":{"kind":"diff","path":"two"}}
+    ;
+    try uxEvent(&h, result);
+    try uxEvent(&h, result);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"err_msg":"interrupted"}
+    );
+    try std.testing.expect(h.state.path_generation > before and h.state.chrome.modified_files.items.len == 2);
+    try std.testing.expectEqual(2, h.state.md.currentMetrics().?.tool_count);
+    try std.testing.expectEqual(100, h.state.session_total_prompt_tokens);
+    try std.testing.expectEqual(80, h.state.session_total_cached_tokens);
+    try std.testing.expectEqual(10, h.state.session_total_completion_tokens);
+    try h.render();
+    try std.testing.expect(try h.screenHas("■ 已停止"));
 }
 
 test "paging in a prompt restores the reply footer on screen" {

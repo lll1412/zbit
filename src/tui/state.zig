@@ -3663,6 +3663,7 @@ pub const TuiAppState = struct {
                 const prev = self.md.turn_metrics.items[self.md.turn_metrics.items.len - 2];
                 if (prev.outcome == null and prev.started_ms != null) {
                     m.server_turn = prev.server_turn;
+                    m.last_accounted_seq = prev.last_accounted_seq;
                     m.started_ms = prev.started_ms;
                 }
             }
