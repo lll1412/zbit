@@ -69,11 +69,11 @@ export function listCredentials(dir: string) {
 const read = new Set([
   "session/snapshot", "session/subscribe", "session/catch_up", "session/unsubscribe",
   "session/messages", "session/children", "session/context_stats", "session/turns",
-  "queue/list", "jobs/list", "jobs/tail", "session/export",
+  "queue/list", "queue/receipt", "jobs/list", "jobs/tail", "session/export",
 ]);
 const control = new Set([
   "turn/send", "turn/inject", "turn/interrupt", "question/respond", "session/compact",
-  "session/rewind", "queue/edit", "queue/remove", "jobs/kill", "attachment/import",
+  "session/rewind", "queue/edit", "queue/remove", "queue/hold", "queue/resume", "jobs/kill", "attachment/import",
   "session/rename", "session/archive", "model/select",
 ]);
 const workspace = new Set([

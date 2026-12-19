@@ -1755,6 +1755,9 @@ pub const TuiAppState = struct {
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
+    pending_turn_prompt_sha256: ?[32]u8 = null,
+    pending_follow_up_inject: ?[]u8 = null,
+    local_queued_prompts: std.ArrayList(LocalQueuedPrompt) = .empty,
     pending_steers: RunningQueue = .{},
     awaiting_turn_start: bool = false,
     targeted_steer: bool = false,
@@ -1769,6 +1772,7 @@ pub const TuiAppState = struct {
     turn_interrupt_requested: bool = false,
     deferred_turn_stop: bool = false,
     queue_auto_paused: bool = false,
+    queue_peer_held: bool = false,
     queue_recovery_pending: bool = false,
     auto_scroll: bool = true,
     scroll_anchor: ?ScrollAnchor = null,
@@ -2049,9 +2053,29 @@ pub const TuiAppState = struct {
     req_outcome_reconcile: ?u64 = null,
     req_turn_send: ?u64 = null,
     req_turn_inject: ?u64 = null,
+    durable_queue: bool = false,
+    queue_version: u64 = 0,
+    queue_turn_id: u64 = 0,
+    pending_send_req_id: u64 = 0,
+    req_queue_list: ?u64 = null,
+    req_queue_change: ?u64 = null,
+    req_queue_receipt: ?u64 = null,
+    queue_hold: u64 = 0,
+    queue_cancel_id: u64 = 0,
+    queue_cancel_digest: ?[32]u8 = null,
+    queue_opening: bool = false,
+    queue_promoting: bool = false,
+    queue_from_snapshot: bool = false,
+    queue_resume_digest: ?[32]u8 = null,
+    inject_follow_up: bool = false,
     req_session_children: ?u64 = null,
     req_child_interrupt: ?u64 = null,
     req_session_subscribe: ?u64 = null,
+
+    pub const LocalQueuedPrompt = struct {
+        sha256: [32]u8,
+        text: []u8,
+    };
 
     // Paste markers and accepted references belong to the text, not to the editor.
     pub const Draft = struct {
@@ -2118,6 +2142,8 @@ pub const TuiAppState = struct {
         }
         self.clearPendingSteers(alloc);
         self.pending_steers.deinit(alloc);
+        self.clearLocalQueuedPrompts(alloc);
+        self.local_queued_prompts.deinit(alloc);
         if (self.deferred_initial_prompt) |p| {
             alloc.free(p);
             self.deferred_initial_prompt = null;
@@ -2932,11 +2958,15 @@ pub const TuiAppState = struct {
         self.stash.deinit(alloc);
         self.command_origin.deinit(alloc);
         self.queue_draft.deinit(alloc);
-        if (self.removed_queue) |removed| alloc.free(removed.text);
+        if (self.removed_queue) |removed| removed.deinit(alloc);
         self.removed_queue = null;
         self.editing_queue = false;
         self.queue_action = .follow_up;
+        self.queue_cancel_id = 0;
+        self.queue_cancel_digest = null;
         self.queue_waiting = false;
+        self.queue_from_snapshot = false;
+        self.queue_resume_digest = null;
     }
 
     pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -2968,11 +2998,91 @@ pub const TuiAppState = struct {
         self.pending_turn_prompt = try alloc.dupe(u8, prompt);
     }
 
+    fn hashQueueItem(h: *std.crypto.hash.sha2.Sha256, item: *const comp.QueueItem) void {
+        const mode_byte: [1]u8 = .{@backingInt(item.mode)};
+        h.update(&std.mem.toBytes(item.server_id));
+        h.update(&mode_byte);
+        h.update(&std.mem.toBytes(@as(u64, item.text.len)));
+        h.update(item.text);
+    }
+
+    pub fn queueItemDigest(item: *const comp.QueueItem) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        hashQueueItem(&h, item);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn queueItemsDigest(queue: *const comp.RunningQueue) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        const count_bytes = std.mem.toBytes(@as(u64, queue.items.items.len));
+        h.update(&count_bytes);
+        for (queue.items.items) |*item| hashQueueItem(&h, item);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
     pub fn clearPendingTurnPrompt(self: *TuiAppState, alloc: std.mem.Allocator) void {
         if (self.pending_turn_prompt) |old| {
             alloc.free(old);
             self.pending_turn_prompt = null;
         }
+    }
+
+    pub fn clearPendingFollowUpInject(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_follow_up_inject) |old| {
+            alloc.free(old);
+            self.pending_follow_up_inject = null;
+        }
+    }
+
+    pub fn clearLocalQueuedPrompts(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.local_queued_prompts.items) |entry| alloc.free(entry.text);
+        self.local_queued_prompts.clearRetainingCapacity();
+    }
+
+    pub fn rememberLocalQueuedPrompt(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+        if (text.len == 0) return;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        for (self.local_queued_prompts.items) |entry| {
+            if (std.mem.eql(u8, &entry.sha256, &digest)) return;
+        }
+        const owned = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned);
+        try self.local_queued_prompts.ensureUnusedCapacity(alloc, 1);
+        if (self.local_queued_prompts.items.len >= 64) {
+            const evicted = self.local_queued_prompts.orderedRemove(0);
+            alloc.free(evicted.text);
+        }
+        self.local_queued_prompts.appendAssumeCapacity(.{ .sha256 = digest, .text = owned });
+    }
+
+    pub fn sha256HexMatchesDigest(digest: [32]u8, hex: []const u8) bool {
+        if (hex.len != 64) return false;
+        const expected_hex = std.fmt.bytesToHex(digest, .lower);
+        return std.mem.eql(u8, hex, &expected_hex);
+    }
+
+    pub fn sha256HexMatchesText(text: []const u8, hex: []const u8) bool {
+        if (hex.len != 64) return false;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        return sha256HexMatchesDigest(digest, hex);
+    }
+
+    pub fn peekLocalQueuedPrompt(self: *const TuiAppState, sha_hex_opt: ?[]const u8) ?[]const u8 {
+        const sha = sha_hex_opt orelse return null;
+        if (sha.len != 64) return null;
+        var idx = self.local_queued_prompts.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const entry = self.local_queued_prompts.items[idx];
+            if (sha256HexMatchesDigest(entry.sha256, sha)) return entry.text;
+        }
+        return null;
     }
 
     /// Only a clean finish and explicit refusal permit automatic delivery.
@@ -2991,6 +3101,11 @@ pub const TuiAppState = struct {
 
     pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.req_turn_inject = null;
+        self.inject_follow_up = false;
+        self.pending_send_req_id = 0;
+        self.req_queue_receipt = null;
+        self.pending_turn_prompt_sha256 = null;
+        self.clearPendingFollowUpInject(alloc);
         self.awaiting_turn_start = false;
         self.deferred_turn_stop = false;
         self.preceding_turn = null;
@@ -3006,14 +3121,16 @@ pub const TuiAppState = struct {
         self.steer_draft_pending = false;
         const text = (try comp.drainFollowUps(&self.pending_steers, alloc)) orelse return;
         defer alloc.free(text);
+        try self.appendReturnedDraft(alloc, text);
+    }
+
+    pub fn appendReturnedDraft(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
         if (self.editing_queue) {
             try comp.appendDraftBlock(&self.queue_draft.text, alloc, text);
             self.queue_draft.cursor = self.queue_draft.text.items.len;
             self.queue_draft.completed_action = null;
-        } else try self.appendReturnedDraft(alloc, text);
-    }
-
-    pub fn appendReturnedDraft(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+            return;
+        }
         self.command_origin.deinit(alloc);
         self.completed_action = null;
         try comp.appendDraftBlock(&self.composer, alloc, text);
@@ -4829,6 +4946,15 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.active_turn_epoch = null;
     state.req_turn_send = null;
     state.req_turn_inject = null;
+    state.req_queue_change = null;
+    state.req_queue_list = null;
+    state.req_queue_receipt = null;
+    state.queue_opening = false;
+    state.queue_promoting = false;
+    state.queue_from_snapshot = false;
+    state.queue_hold = 0;
+    if (state.durable_queue) state.queue_waiting = false;
+    state.queue_resume_digest = null;
     state.switching_model = false;
     state.req_model_select = null;
     state.ext_reload_queued = false;
@@ -4837,6 +4963,13 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.clearPendingTurnPrompt(l0);
     // An interrupted transport cannot confirm the last injection. Retain
     // the input for manual inspection, without automatically resending it.
+    if (state.pending_follow_up_inject) |fu| {
+        state.pending_follow_up_inject = null;
+        defer l0.free(fu);
+        state.queue_auto_paused = true;
+        try state.appendReturnedDraft(l0, fu);
+    }
+    state.inject_follow_up = false;
     if (state.pending_steers.items.items.len > 0) {
         state.queue_auto_paused = true;
         try state.restoreSteerDraft(l0);

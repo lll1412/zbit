@@ -9,11 +9,24 @@ export interface Transcript {
   session_id: string; branch_generation: number; before_cursor?: string | null;
   messages: {role: string; content: string; display?: unknown; duration_ms?: number; call_id?: string}[];
 }
+export type QueueMethod = "turn/send" | "turn/inject" | "turn/interrupt" | "queue/edit" | "queue/remove" | "queue/hold" | "queue/resume";
+export type QueueMode = "steer" | "follow_up";
+export interface QueueView {
+  items: {id: number; text: string; mode: QueueMode; client_op_id: string}[];
+  version: number;
+  paused: boolean;
+  held_version: number;
+  interrupted_turn_id: number;
+}
+export type QueueReceipt = {state: "unknown"} | {
+  state: "queued" | "applied" | "removed" | "rejected" | "committed";
+  item_id: number; turn_id: number; branch_generation: number;
+};
 export interface Snapshot extends Transcript {
   snapshot_at_seq: number; running: boolean; active_turn_id: number;
   live_events: EventParams[]; live_truncated: boolean;
   pending_questions: EventParams[]; pending_approvals: {approval_id: number; session_id?: string}[];
-  queue: {items: {id: number; text: string; mode: "steer" | "follow_up"; client_op_id: string}[]};
+  queue: QueueView;
 }
 export type Opened = Snapshot & { handle: string; role: Role };
 type Params = Record<string, unknown>;
@@ -89,6 +102,38 @@ export class ZbitClient {
 
   send(prompt: string, operationId: string = crypto.randomUUID()) {
     return this.write<{accepted: boolean}>("turn/send", {prompt}, operationId);
+  }
+
+  /** Query an ambiguous write before retrying. Unknown is not proof of non-delivery. */
+  receipt(method: QueueMethod, operationId: string) {
+    return this.call<QueueReceipt>("queue/receipt", {method, operation_id: operationId});
+  }
+
+  queue() { return this.call<QueueView>("queue/list"); }
+
+  inject(text: string, mode: QueueMode, expectedTurn?: number, operationId?: string) {
+    return this.write<{accepted: boolean; mode: QueueMode}>("turn/inject",
+      expectedTurn === undefined ? {text, mode} : {text, mode, expected_turn: expectedTurn}, operationId);
+  }
+
+  editQueue(id: number, version: number, change: {text?: string; mode?: QueueMode}, operationId?: string) {
+    return this.write<QueueView>("queue/edit", {...change, id, expected_version: version}, operationId);
+  }
+
+  removeQueued(id: number, version: number, operationId?: string) {
+    return this.write<QueueView>("queue/remove", {id, expected_version: version}, operationId);
+  }
+
+  holdQueue(version: number, expectedTurn: number, operationId?: string) {
+    return this.write<QueueView>("queue/hold", {expected_version: version, expected_turn: expectedTurn}, operationId);
+  }
+
+  releaseQueue(version: number, heldVersion: number, operationId?: string) {
+    return this.write<QueueView>("queue/resume", {expected_version: version, expected_hold: heldVersion}, operationId);
+  }
+
+  resumeQueue(version: number, operationId?: string) {
+    return this.write<QueueView>("queue/resume", {expected_version: version}, operationId);
   }
 
   /** Recover an event range within a single worker. Bound it to the

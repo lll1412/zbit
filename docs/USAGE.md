@@ -43,6 +43,12 @@ If Zbit has no record of your last visit or the session was deleted, it opens th
 
 Use `/rewind` to preview what you can restore. Check the file list before confirming. A rewind can’t undo external effects such as a Git push.
 
+## Manage queued messages
+
+During a reply, Enter follows your configured input mode. Alt+Enter uses the other mode. Press Ctrl+Q to review the queue, ↑ or ↓ to select, Enter to edit, and Delete then Enter to remove. Press S to steer the current turn. Reviewing holds the next follow-up until you leave the queue.
+
+After a stop, failure or crash, reopen the same session. Pending messages stay separate from the draft. If the queue is paused, press Ctrl+Q to review it. Press F to convert a stale steer into a follow-up and R to resume. Check uncertain tool effects before using `/reconcile`. Interrupted turns never restart automatically. Unsubmitted drafts and `--no-save` sessions have no restart guarantee.
+
 ## Ask from a script
 
 Once you’ve connected a model, pass a prompt on the command line or pipe one in.

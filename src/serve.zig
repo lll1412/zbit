@@ -1073,7 +1073,7 @@ pub const SubscriptionHub = struct {
             self.live_events.clearRetainingCapacity();
             self.live_truncated = false;
         }
-        if (sid.len == 0 and self.live_turn != 0 and !self.live_truncated) {
+        if (sid.len == 0 and self.live_turn != 0 and ev.payload != .queue_changed and !self.live_truncated) {
             if (self.live_events.items.len + params.len + 1 > 4 * 1024 * 1024) {
                 self.live_truncated = true;
             } else {
@@ -1160,7 +1160,18 @@ pub const RpcDispatcher = struct {
         if (!targetMatches(self.session, method, params_obj))
             return rpcErr(l0, id, RpcErrorCode.stale_branch_gen, "stale session or branch");
         const client_op_id = getStringParam(params_obj, "client_op_id") orelse "";
-        if (client_op_id.len > 0) {
+        const durable = switch (method) {
+            .turn_send, .turn_inject, .queue_edit, .queue_remove, .queue_hold, .queue_resume, .turn_interrupt => true,
+            else => false,
+        };
+        if (durable) {
+            if (params_obj) |params| {
+                if (params.contains("client_op_id") and (client_op_id.len == 0 or client_op_id.len > 256)) return rpcErr(l0, id, RpcErrorCode.invalid_params, "invalid operation ID");
+                inline for (.{ "expected_version", "expected_turn", "expected_hold" }) |key| {
+                    if (params.contains(key) and getU64Param(params_obj, key) == null) return rpcErr(l0, id, RpcErrorCode.invalid_params, "invalid queue guard");
+                }
+            }
+        } else if (client_op_id.len > 0) {
             const prior = self.hub.lookupClientOp(l0, client_op_id) catch |err| switch (err) {
                 error.OperationExpired => return rpcErr(l0, id, RpcErrorCode.operation_expired, "operation already processed, response expired"),
                 error.OperationLimit => return rpcErr(l0, id, RpcErrorCode.operation_expired, "session operation limit reached, start a new session"),
@@ -1204,7 +1215,7 @@ pub const RpcDispatcher = struct {
                 defer l0.free(clean);
                 break :blk rpcOk(l0, id, clean);
             },
-            .queue_list, .queue_edit, .queue_remove => dispatchQueue(self, ctx, method),
+            .queue_list, .queue_edit, .queue_remove, .queue_hold, .queue_resume, .queue_receipt => dispatchQueue(self, ctx, method),
             .session_subscribe => dispatchSessionSubscribe(self, ctx),
             .session_catch_up => dispatchSessionCatchUp(self, ctx),
             .session_new => dispatchSessionNew(self, ctx),
@@ -1665,6 +1676,9 @@ const RpcMethod = enum {
     queue_list,
     queue_edit,
     queue_remove,
+    queue_hold,
+    queue_resume,
+    queue_receipt,
 
     initialize,
     session_subscribe,
@@ -1720,6 +1734,9 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "queue/list", .queue_list },
     .{ "queue/edit", .queue_edit },
     .{ "queue/remove", .queue_remove },
+    .{ "queue/hold", .queue_hold },
+    .{ "queue/resume", .queue_resume },
+    .{ "queue/receipt", .queue_receipt },
 
     .{ "session/subscribe", .session_subscribe },
     .{ "session/catch_up", .session_catch_up },
@@ -1808,8 +1825,8 @@ fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     }
     const snap = self.hub.currentSeq();
     const res = try ctx.l0.print(
-        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{},\"session_snapshot\":true,\"queue\":true,\"jobs_tail\":true,\"target_guard\":true}}}}",
-        .{ @tagName(self.role), snap, self.session.getBranchGeneration(), self.hub.isTreeStreamEnabled() },
+        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{},\"session_snapshot\":true,\"queue\":true,\"durable_queue\":{},\"jobs_tail\":true,\"target_guard\":true}}}}",
+        .{ @tagName(self.role), snap, self.session.getBranchGeneration(), self.hub.isTreeStreamEnabled(), self.session.wal != null },
     );
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -1839,7 +1856,11 @@ fn dispatchSnapshot(self: *RpcDispatcher, ctx: RpcCallCtx, register: bool) !RpcD
             try extra.writer.writeAll(q.*);
         }
         try extra.writer.writeByte(']');
-        if (!register) {
+        if (register) {
+            const queue = try self.session.queueJson(ctx.l0);
+            defer ctx.l0.free(queue);
+            try extra.writer.print(",\"queue\":{s}", .{queue});
+        } else {
             const history = try self.session.snapshotHistory(ctx.l0, hub.live_turn, hub.core_seq);
             defer ctx.l0.free(history);
             const queue = try self.session.queueJson(ctx.l0);
@@ -2228,10 +2249,29 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     }
     const explicit_path = getStringParam(ctx.params, "path") orelse "";
     const sid = getStringParam(ctx.params, "session_id") orelse "";
+    const exact_id = getBoolParam(ctx.params, "exact_id") orelse false;
     var owned_target: ?[]u8 = null;
     defer if (owned_target) |p| ctx.l0.free(p);
 
-    const target_path: []const u8 = if (explicit_path.len > 0)
+    const target_path: []const u8 = if (exact_id) blk: {
+        if (explicit_path.len > 0 or sid.len == 0 or sid.len > 128) {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid session_id");
+        }
+        for (sid) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_';
+            if (!ok) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid session_id");
+        }
+        const sdir = try resolveSessionDirAlloc(self.session, ctx.l0);
+        defer if (sdir.owned) |d| ctx.l0.free(d);
+        const direct_p = try ctx.l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir.dir, "/"), sid });
+        const direct_exists = if (std.Io.Dir.cwd().access(self.session.io, direct_p, .{})) |_| true else |_| false;
+        if (!direct_exists) {
+            ctx.l0.free(direct_p);
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "session not found");
+        }
+        owned_target = direct_p;
+        break :blk direct_p;
+    } else if (explicit_path.len > 0)
         explicit_path
     else blk: {
         if (sid.len == 0 or std.mem.indexOfScalar(u8, sid, '/') != null or std.mem.indexOf(u8, sid, "..") != null) {
@@ -2294,12 +2334,21 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         break :blk resolved;
     };
 
-    const res = self.session.switchToWalAndExportTranscriptJson(target_path, ctx.l0) catch |err| switch (err) {
-        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
-        error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_locked, "session is locked by another process"),
-        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
+    const before_epoch = self.session.sessionEpoch();
+    const res = self.session.switchToWalAndExportTranscriptJson(target_path, ctx.l0) catch |err| {
+        if (self.session.sessionEpoch() != before_epoch) {
+            self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
+            self.session.pauseRecoveredQueue();
+            self.session.armRecoveredQueue();
+        }
+        return switch (err) {
+            error.SessionBusy => rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+            error.SessionLocked => rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_locked, "session is locked by another process"),
+            else => rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
+        };
     };
     self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
+    self.session.armRecoveredQueue();
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -2318,7 +2367,7 @@ fn targetMatches(session: *agent.Session, method: RpcMethod, params: ?std.json.O
                 return generationMatches(entry.session, obj);
             }
         },
-        .turn_send, .turn_inject, .session_rewind, .session_compact, .session_fork, .session_new, .queue_edit, .queue_remove, .jobs_kill => {
+        .turn_send, .turn_inject, .session_rewind, .session_compact, .session_fork, .session_new, .queue_edit, .queue_remove, .queue_hold, .queue_resume, .queue_receipt, .jobs_kill => {
             if (obj.contains("session_id") and !std.mem.eql(u8, getStringParam(params, "session_id") orelse return false, session.sessionId())) return false;
         },
         else => return true,
@@ -2333,73 +2382,87 @@ fn generationMatches(session: *agent.Session, obj: std.json.ObjectMap) bool {
     return true;
 }
 
+fn queueError(ctx: RpcCallCtx, err: anyerror) !RpcDispatchResult {
+    const code: i32 = switch (err) {
+        error.OperationLimit, error.WalFull => RpcErrorCode.operation_expired,
+        error.QueueChanged => RpcErrorCode.stale_branch_gen,
+        error.QueueFull, error.QueuePaused, error.NoActiveTurn => RpcErrorCode.session_busy,
+        error.OutcomeUnknown => RpcErrorCode.outcome_unknown,
+        error.OperationConflict, error.NoProvider, error.MissingQueueItem => RpcErrorCode.invalid_params,
+        else => -32603,
+    };
+    return rpcErr(ctx.l0, ctx.id, code, @errorName(err));
+}
+
 fn dispatchQueue(self: *RpcDispatcher, ctx: RpcCallCtx, method: RpcMethod) !RpcDispatchResult {
+    if (method == .queue_receipt) {
+        const op = getStringParam(ctx.params, "operation_id") orelse "";
+        if (op.len == 0 or op.len > 256) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid operation ID");
+        const data = try self.session.queueReceipt(ctx.l0, op);
+        defer ctx.l0.free(data);
+        return rpcOk(ctx.l0, ctx.id, data);
+    }
     if (method != .queue_list) {
         if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "read-only queue");
-        const id = getU64Param(ctx.params, "id") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing queue id");
-        const replacement = if (method == .queue_edit) getStringParam(ctx.params, "text") orelse "" else null;
-        if (replacement) |text| if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing text");
-        const edited = self.session.editQueue(id, replacement) catch |err| switch (err) {
-            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
-            else => return err,
-        };
-        if (!edited) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "message no longer queued");
+        var m = agent.QueueMutation{ .kind = switch (method) {
+            .queue_edit => .edit,
+            .queue_remove => .remove,
+            .queue_hold => .hold,
+            .queue_resume => .resume_queue,
+            else => unreachable,
+        }, .op = ctx.client_op_id, .expected_version = getU64Param(ctx.params, "expected_version"), .expected_turn = getU64Param(ctx.params, "expected_turn") };
+        if (method == .queue_resume) m.expected_hold = getU64Param(ctx.params, "expected_hold");
+        if (method == .queue_edit or method == .queue_remove) m.id = getU64Param(ctx.params, "id") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing queue id");
+        if (method == .queue_edit) {
+            const params = ctx.params.?;
+            if (params.contains("text")) m.text = getStringParam(ctx.params, "text") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid text");
+            if (params.contains("mode")) m.mode = std.meta.stringToEnum(agent.InjectMode, getStringParam(ctx.params, "mode") orelse "") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
+            if (m.text == null and m.mode == null) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing text or mode");
+        }
+        _ = self.session.changeQueue(m) catch |err| return queueError(ctx, err);
     }
     const data = try self.session.queueJson(ctx.l0);
     defer ctx.l0.free(data);
-    if (method != .queue_list) try self.hub.recordClientOp(ctx.client_op_id, data);
     return rpcOk(ctx.l0, ctx.id, data);
 }
 
 fn dispatchTurnSend(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    if (!self.role.canMutate()) {
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/send");
-    }
+    if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "read-only session");
     const prompt = getStringParam(ctx.params, "prompt") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing prompt");
-    if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty prompt");
-    if (!self.session.hasProviderEndpoint()) {
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "No provider configured. Set base_url with provider/set before sending a turn.");
-    }
-    const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_op";
-    try self.session.pushCommand(.{ .send_turn = .{ .client_op_id = op, .prompt = prompt } });
-    const res = "{\"accepted\":true}";
-    try self.hub.recordClientOp(ctx.client_op_id, res);
-    return rpcOk(ctx.l0, ctx.id, res);
+    _ = self.session.changeQueue(.{ .kind = .send, .text = prompt, .op = ctx.client_op_id, .expected_turn = getU64Param(ctx.params, "expected_turn"), .expected_version = getU64Param(ctx.params, "expected_version") }) catch |err| return queueError(ctx, err);
+    return rpcOk(ctx.l0, ctx.id, "{\"accepted\":true}");
 }
 
 fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    if (!self.role.canMutate()) {
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/inject");
-    }
-    const text = getStringParam(ctx.params, "text") orelse "";
-    const mode_str = getStringParam(ctx.params, "mode") orelse "follow_up";
-    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
-    const mode = std.meta.stringToEnum(agent.InjectMode, mode_str) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
-    const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
+    if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "read-only session");
+    const text_opt = getStringParam(ctx.params, "text");
+    const mode = std.meta.stringToEnum(agent.InjectMode, getStringParam(ctx.params, "mode") orelse "follow_up") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid mode");
     const if_active = getBoolParam(ctx.params, "if_active");
     if (ctx.params != null and ctx.params.?.contains("if_active") and if_active == null)
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active must be boolean");
     const guarded = if_active orelse false;
-    const expected = getU64Param(ctx.params, "turn_id");
-    if (guarded and ctx.params.?.contains("turn_id") and (expected orelse 0) == 0)
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_id");
-    if (guarded and mode != .steer) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active requires steer");
-    const accepted = if (guarded)
-        self.session.steerIfActive(expected, op, text) catch |err| switch (err) {
-            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
-            else => return err,
-        }
-    else blk: {
-        self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } }) catch |err| switch (err) {
-            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
-            else => return err,
-        };
-        break :blk true;
-    };
-    const res = try ctx.l0.print("{{\"accepted\":{},\"mode\":\"{s}\"}}", .{ accepted, @tagName(mode) });
-    defer ctx.l0.free(res);
-    try self.hub.recordClientOp(ctx.client_op_id, res);
-    return rpcOk(ctx.l0, ctx.id, res);
+    const expected_turn_param = getU64Param(ctx.params, "expected_turn");
+    const turn_id_param = getU64Param(ctx.params, "turn_id");
+    if (guarded) {
+        if (ctx.params != null and ctx.params.?.contains("turn_id") and (turn_id_param orelse 0) == 0)
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_id");
+        if (mode != .steer) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active requires steer");
+        if (turn_id_param != null and expected_turn_param != null and turn_id_param.? != expected_turn_param.?)
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "conflicting turn_id and expected_turn");
+    }
+    const text = text_opt orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, if (guarded) "empty text" else "missing text");
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0)
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
+    const outcome = self.session.applyQueueMutation(.{
+        .kind = .inject,
+        .text = text,
+        .op = ctx.client_op_id,
+        .mode = mode,
+        .expected_turn = if (guarded) (turn_id_param orelse expected_turn_param) else expected_turn_param,
+        .expected_version = getU64Param(ctx.params, "expected_version"),
+        .if_active = guarded,
+    }) catch |err| return queueError(ctx, err);
+    return rpcOk(ctx.l0, ctx.id, if (mode == .steer) (if (outcome.accepted) "{\"accepted\":true,\"mode\":\"steer\"}" else "{\"accepted\":false,\"mode\":\"steer\"}") else "{\"accepted\":true,\"mode\":\"follow_up\"}");
 }
 
 const InteractionTargetLease = struct {
@@ -2455,7 +2518,7 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         if (tid == 0 or scope != .current_turn or
             (target_sid.len != 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())))
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "turn_id requires current_turn on the root session");
-        const interrupted = self.session.interruptMatchingTurn(tid);
+        const interrupted = self.session.interruptRootTurnScoped(tid, getU64Param(ctx.params, "expected_version"), ctx.client_op_id) catch |err| return queueError(ctx, err);
         const res = try ctx.l0.print("{{\"interrupted\":{},\"scope\":\"current_turn\"}}", .{interrupted});
         defer ctx.l0.free(res);
         return rpcOk(ctx.l0, ctx.id, res);
@@ -2493,10 +2556,22 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
             .not_found => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
         }
     }
-    if (scope == .whole_tree) {
-        self.hub.markAsyncCompactCancelled();
+    const expected_turn = getU64Param(ctx.params, "expected_turn");
+    const expected_version = getU64Param(ctx.params, "expected_version");
+    const fresh = self.session.changeQueue(.{ .kind = .interrupt, .scope = scope, .op = ctx.client_op_id, .expected_turn = expected_turn, .expected_version = expected_version }) catch |err| switch (err) {
+        error.QueueChanged, error.OperationConflict, error.OperationLimit, error.QueueFull, error.QueuePaused, error.NoActiveTurn, error.OutcomeUnknown, error.NoProvider, error.MissingQueueItem => return queueError(ctx, err),
+        else => {
+            if (self.session.checkInterruptGuards(ctx.client_op_id, expected_turn, expected_version)) {
+                if (scope == .whole_tree) self.hub.markAsyncCompactCancelled();
+                self.session.interruptScoped(scope) catch {};
+            }
+            return queueError(ctx, err);
+        },
+    };
+    if (fresh) {
+        if (scope == .whole_tree) self.hub.markAsyncCompactCancelled();
+        try self.session.interruptScoped(scope);
     }
-    try self.session.interruptScoped(scope);
     const res = try ctx.l0.print("{{\"interrupted\":true,\"scope\":\"{s}\"}}", .{@tagName(scope)});
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -3069,6 +3144,7 @@ fn dispatchOutcomeReconcile(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         error.AmbiguousReconciliation => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "ambiguous call_id matches multiple operations; specify host_op_id"),
         error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_locked, "session is locked by another process"),
+        error.WalFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.operation_expired, @errorName(err)),
         error.WalCorrupt => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.wal_corrupt, "corrupt WAL during reconciliation"),
         else => return err,
     };
@@ -3188,7 +3264,7 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot rewind session");
     }
-    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
+    if (self.session.isTurnActive() or self.session.pendingUserCount() != 0 or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     if (getU64Param(ctx.params, "restore_seq")) |rseq| {
@@ -3449,7 +3525,14 @@ fn trySpawnAsyncRpc(
     const obj = parsed.value.object;
     const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else return false else return false;
 
-    order_injection.* = std.mem.eql(u8, method_str, "turn/inject");
+    order_injection.* = std.mem.eql(u8, method_str, "turn/inject") or
+        std.mem.eql(u8, method_str, "turn/send") or
+        std.mem.eql(u8, method_str, "queue/resume") or
+        std.mem.eql(u8, method_str, "queue/edit") or
+        std.mem.eql(u8, method_str, "queue/remove") or
+        std.mem.eql(u8, method_str, "queue/hold") or
+        std.mem.eql(u8, method_str, "session/resume") or
+        std.mem.eql(u8, method_str, "session/new");
     const is_models_refresh = std.mem.eql(u8, method_str, "models/refresh");
     const is_session_compact = std.mem.eql(u8, method_str, "session/compact");
     if (!is_models_refresh and !is_session_compact) return false;
@@ -3819,8 +3902,20 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
     }
 
     switch (ev.payload) {
+        .queue_changed => |qc| {
+            try w.writer.print(",\"paused\":{},\"running\":{}", .{ qc.paused, qc.running });
+        },
+        .steer_applied => |sa| {
+            try w.writer.print(",\"turn_id\":{d},\"id\":{d},\"client_op_id\":", .{ sa.turn_id, sa.id });
+            try std.json.Stringify.encodeJsonString(sa.client_op_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"text\":");
+            try std.json.Stringify.encodeJsonString(sa.text, .{}, &w.writer);
+        },
         .turn_started => |st| {
-            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"client_op_id\":", .{st.turn_id});
+            var prompt_sha: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(st.prompt, &prompt_sha, .{});
+            const prompt_hex = std.fmt.bytesToHex(prompt_sha, .lower);
+            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"prompt_sha256\":\"{s}\",\"client_op_id\":", .{ st.turn_id, prompt_hex[0..] });
             try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
             try w.writer.writeAll(",\"prompt\":");
             try std.json.Stringify.encodeJsonString(st.prompt, .{}, &w.writer);
@@ -3937,6 +4032,13 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
                 try std.json.Stringify.encodeJsonString(d.client_op_id, .{}, &w.writer);
             }
             if (d.summary_json.len > 0) try w.writer.print(",\"turn_summary\":{s}", .{d.summary_json});
+            if (d.prompt.len > 0) {
+                var prompt_sha: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(d.prompt, &prompt_sha, .{});
+                const prompt_hex = std.fmt.bytesToHex(prompt_sha, .lower);
+                try w.writer.print(",\"prompt_sha256\":\"{s}\",\"prompt\":", .{prompt_hex[0..]});
+                try std.json.Stringify.encodeJsonString(d.prompt, .{}, &w.writer);
+            }
             if (d.err_msg.len > 0) {
                 try w.writer.writeAll(",\"err_msg\":");
                 try std.json.Stringify.encodeJsonString(d.err_msg, .{}, &w.writer);
@@ -4113,7 +4215,356 @@ test "guarded steering cannot enqueue behind a sealed or different turn" {
         const res = try ctrl.dispatchLine(a, req);
         defer a.free(res.response_json);
         try std.testing.expect(std.mem.indexOf(u8, res.response_json, if (i == 2) "\"accepted\":true" else "\"accepted\":false") != null);
-        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), session.steer_queue.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), session.pendingUserCount());
+        try std.testing.expectEqual(@as(usize, 0), session.steer_queue.items.len);
+    }
+
+    // Finding #1 & #2: if_active=true shares ID space, 4 MiB budget, FIFO order, and durable receipts with normal queue ops.
+    session.active_turn_id = 7;
+    session.turn_active_for_steer = true;
+    const g1 = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_guard\",\"mode\":\"steer\",\"if_active\":true,\"turn_id\":7,\"text\":\"first-steer\"}}");
+    defer a.free(g1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, g1.response_json, "\"accepted\":true") != null);
+
+    const f1 = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_fu\",\"mode\":\"follow_up\",\"text\":\"second-fu\"}}");
+    defer a.free(f1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, f1.response_json, "\"accepted\":true") != null);
+
+    // Reusing op_guard on non-if_active path must conflict (-32602).
+    const conflict = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_guard\",\"mode\":\"follow_up\",\"text\":\"first-steer\"}}");
+    defer a.free(conflict.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, conflict.response_json, "-32602") != null);
+
+    // queue/list has unique sequential IDs (2 and 3, after test item 1) and queue/remove targets exact ID.
+    const listed = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"queue/list\",\"params\":{}}");
+    defer a.free(listed.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, listed.response_json, "\"id\":2,\"mode\":\"steer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.response_json, "\"id\":3,\"mode\":\"follow_up\"") != null);
+
+    const rm = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/remove\",\"params\":{\"id\":2}}");
+    defer a.free(rm.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rm.response_json, "first-steer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rm.response_json, "second-fu") != null);
+
+    const rc = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_guard\"}}");
+    defer a.free(rc.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc.response_json, "\"state\":\"removed\"") != null);
+
+    // Declined if_active=true with client_op_id records rejected receipt; turn/interrupt with turn_id records receipt too.
+    const declined = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_declined\",\"mode\":\"steer\",\"if_active\":true,\"turn_id\":99,\"text\":\"stale\"}}");
+    defer a.free(declined.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, declined.response_json, "\"accepted\":false") != null);
+    const rc_dec = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_declined\"}}");
+    defer a.free(rc_dec.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc_dec.response_json, "\"state\":\"rejected\"") != null);
+
+    const intr_miss = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"turn/interrupt\",\"params\":{\"scope\":\"current_turn\",\"turn_id\":99,\"client_op_id\":\"op_intr_miss\"}}");
+    defer a.free(intr_miss.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, intr_miss.response_json, "\"interrupted\":false") != null);
+    const rc_intr = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_intr_miss\"}}");
+    defer a.free(rc_intr.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc_intr.response_json, "\"state\":\"rejected\"") != null);
+
+    // Finding #14: expected_turn=0 when idle is rejected with -32010.
+    session.active_turn_id = 0;
+    session.turn_active_for_steer = false;
+    const zero_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"turn/inject\",\"params\":{\"mode\":\"follow_up\",\"expected_turn\":0,\"text\":\"idle\"}}");
+    defer a.free(zero_turn.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, zero_turn.response_json, "-32010") != null);
+
+    // Finding #13 (r2): whitespace-only if_active=true returns -32602 without recording a rejected receipt, so op-ws stays reusable.
+    const ws_inject = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"turn/inject\",\"params\":{\"mode\":\"steer\",\"if_active\":true,\"client_op_id\":\"op-ws\",\"text\":\"   \"}}");
+    defer a.free(ws_inject.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ws_inject.response_json, "-32602") != null);
+    const reuse_ws = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"turn/inject\",\"params\":{\"mode\":\"steer\",\"if_active\":true,\"client_op_id\":\"op-ws\",\"text\":\"valid now\"}}");
+    defer a.free(reuse_ws.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_ws.response_json, "\"accepted\":false") != null);
+}
+
+test "turn/interrupt cancels active turn on empty queue even when WAL is full or poisoned" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var allocs = mem_mod.Allocators.init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    const wal_path = try std.fs.path.join(a, &.{ dir, "intr_empty_poison.wal" });
+    defer a.free(wal_path);
+    var ext = try agent.ExtManager.load(a, io, dir, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(a, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .wal_path = wal_path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(a, io, 16);
+    defer hub.deinit();
+    var ctrl = RpcDispatcher{ .session = session, .hub = &hub, .role = .controller };
+
+    // Anonymous interrupt on empty queue + full/poisoned WAL cancels active turn and succeeds.
+    session.wal.?.poisoned = true;
+    session.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 20;
+    session.active_turn_id = 11;
+    const tok_anon = session.cancel_scope.beginEpoch(io, 0);
+    const res_anon = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\",\"params\":{}}");
+    defer a.free(res_anon.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res_anon.response_json, "\"interrupted\":true") != null);
+    try std.testing.expect(tok_anon.isCancelled());
+    session.cancel_scope.clearActiveEpoch(io, tok_anon.epoch);
+
+    // Named interrupt on poisoned/full WAL STILL cancels active turn and returns error, with receipt left unknown.
+    const tok_named = session.cancel_scope.beginEpoch(io, 0);
+    defer session.cancel_scope.clearActiveEpoch(io, tok_named.epoch);
+    const res_named = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params\":{\"client_op_id\":\"stop_empty_poison\"}}");
+    defer a.free(res_named.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res_named.response_json, "\"error\":") != null);
+    try std.testing.expect(tok_named.isCancelled());
+    const rc = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"stop_empty_poison\"}}");
+    defer a.free(rc.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc.response_json, "\"state\":\"unknown\"") != null);
+
+    // Finding #3 (r5): OOM on req_data with mismatched expected_turn/expected_version must NOT cancel active turn!
+    {
+        session.wal.?.poisoned = false;
+        session.wal.?.offset = 0;
+        const tok_guard = session.cancel_scope.beginEpoch(io, 0);
+        defer session.cancel_scope.clearActiveEpoch(io, tok_guard.epoch);
+        var fail_turn = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        allocs.l0 = fail_turn.allocator();
+        const res_bad_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"expected_turn\":99,\"client_op_id\":\"op_bad_turn_oom\"}}");
+        allocs.l0 = a;
+        defer a.free(res_bad_turn.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res_bad_turn.response_json, "\"error\":") != null);
+        try std.testing.expect(!tok_guard.isCancelled());
+
+        var fail_ver = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        allocs.l0 = fail_ver.allocator();
+        const res_bad_ver = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/interrupt\",\"params\":{\"expected_version\":999,\"client_op_id\":\"op_bad_ver_oom\"}}");
+        allocs.l0 = a;
+        defer a.free(res_bad_ver.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res_bad_ver.response_json, "\"error\":") != null);
+        try std.testing.expect(!tok_guard.isCancelled());
+    }
+
+    // Finding #12 (r4) & #7 (r5): serializeEventNotification emits prompt_sha256 of raw prompt on .turn_started and .done.
+    const raw_prompt = "check sk-1234567890abcdef1234567890";
+    var expected_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw_prompt, &expected_sha, .{});
+    const expected_hex = std.fmt.bytesToHex(expected_sha, .lower);
+    const ev_json = try serializeEventNotification(a, .{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{ .turn_started = .{ .turn_id = 12, .client_op_id = "op_raw", .prompt = raw_prompt } },
+    });
+    defer a.free(ev_json);
+    try std.testing.expect(std.mem.indexOf(u8, ev_json, expected_hex[0..]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev_json, raw_prompt) == null);
+
+    const done_json = try serializeEventNotification(a, .{
+        .seq = 2,
+        .branch_generation = 0,
+        .payload = .{ .done = .{ .turn_id = 12, .ok = false, .client_op_id = "op_raw", .prompt = raw_prompt, .err_msg = "WalFull" } },
+    });
+    defer a.free(done_json);
+    try std.testing.expect(std.mem.indexOf(u8, done_json, expected_hex[0..]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_json, raw_prompt) == null);
+
+    // Finding #1 (r7) & #3 (r6): session/resume OOM during transcript export leaves X untouched,
+    // never increments session_epoch, and never runs unpaused runnable follow-up B on Y.
+    {
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try a.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer a.free(endpoint);
+
+        const sse_b =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ran_b\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+            "data: [DONE]\n\n";
+        const MockHit = struct {
+            io: std.Io,
+            srv: *std.Io.net.Server,
+            body: []const u8,
+            hits: std.atomic.Value(usize) = .init(0),
+            fn run(ctx: *@This()) void {
+                const stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                _ = ctx.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(ctx.io, &rbuf);
+                while (r.interface.takeDelimiter('\n')) |line_opt| {
+                    const line = line_opt orelse break;
+                    if (std.mem.trimEnd(u8, line, "\r").len == 0) break;
+                } else |_| {}
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(ctx.io, &wbuf);
+                w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ ctx.body.len, ctx.body }) catch return;
+                w.interface.flush() catch {};
+            }
+        };
+        var mock_hit: MockHit = .{ .io = io, .srv = &server, .body = sse_b };
+
+        const wal_res_a = try std.fs.path.join(a, &.{ dir, "resume_src_a.wal" });
+        defer a.free(wal_res_a);
+        const wal_res_b = try std.fs.path.join(a, &.{ dir, "resume_target_b.wal" });
+        defer a.free(wal_res_b);
+        {
+            const sb = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_b, .endpoint_url = endpoint }, &ext, &reg);
+            defer sb.deinit();
+            // Unpaused, runnable follow-up B + non-empty history so transcript export allocates during resume.
+            _ = try sb.changeQueue(.{ .kind = .send, .text = "runnable item B", .op = "op_res_b" });
+            try sb.appendUserMessage("hello history for export");
+        }
+        const sr = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_a, .endpoint_url = endpoint }, &ext, &reg);
+        defer sr.deinit();
+        const RunWrap = struct {
+            fn go(sess: *agent.Session) void {
+                sess.run() catch {};
+            }
+        };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, RunWrap.go, .{sr});
+        errdefer {
+            sr.pushCommand(.close) catch {};
+            group.await(io) catch {};
+        }
+
+        var hub_r = SubscriptionHub.init(a, io, 16);
+        defer hub_r.deinit();
+        var ctrl_r = RpcDispatcher{ .session = sr, .hub = &hub_r, .role = .controller };
+
+        const before_epoch = sr.sessionEpoch();
+
+        // Exhaustively inject OOM into exportTranscriptJsonFromParts via switchToWalAndExportTranscriptJson:
+        // every OOM leaves X untouched (`sessionEpoch == before_epoch`) and never starts Y's runnable B!
+        var fail_idx: usize = 0;
+        var saw_export_oom = false;
+        var switched_in_sweep = false;
+        while (fail_idx < 16) : (fail_idx += 1) {
+            var fail_exp = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            const r = sr.switchToWalAndExportTranscriptJson(wal_res_b, fail_exp.allocator());
+            if (r) |buf| {
+                fail_exp.allocator().free(buf);
+                switched_in_sweep = true;
+                break;
+            } else |_| {
+                saw_export_oom = true;
+                try std.testing.expectEqual(before_epoch, sr.sessionEpoch());
+                try std.testing.expectEqual(@as(usize, 0), sr.pendingUserCount());
+                try std.testing.expectEqual(@as(usize, 0), mock_hit.hits.load(.acquire));
+            }
+        }
+        try std.testing.expect(saw_export_oom);
+
+        // Now spawn MockHit and ensure Y's runnable B runs cleanly!
+        try group.concurrent(io, MockHit.run, .{&mock_hit});
+        if (switched_in_sweep) {
+            sr.armRecoveredQueue();
+        } else {
+            const resume_req = try std.json.Stringify.valueAlloc(a, .{
+                .jsonrpc = "2.0",
+                .id = 6,
+                .method = "session/resume",
+                .params = .{ .path = wal_res_b },
+            }, .{});
+            defer a.free(resume_req);
+            const ok_res = try ctrl_r.dispatchLine(a, resume_req);
+            defer a.free(ok_res.response_json);
+            try std.testing.expect(std.mem.indexOf(u8, ok_res.response_json, "\"resumed\":true") != null);
+        }
+        try std.testing.expect(sr.sessionEpoch() != before_epoch);
+        while (mock_hit.hits.load(.acquire) == 0 or sr.pendingUserCount() != 0) {
+            std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(2) }, io) catch {};
+        }
+        try sr.pushCommand(.close);
+        try group.await(io);
+        try std.testing.expectEqual(@as(usize, 1), mock_hit.hits.load(.acquire));
+    }
+
+    // Finding #2 (r7): outcome/reconcile enforces WAL headroom with queued item B, leaving room to reconcile & manage B.
+    {
+        const wal_rec = try std.fs.path.join(a, &.{ dir, "reconcile_headroom.wal" });
+        defer a.free(wal_rec);
+        const op_unk: [32]u8 = @splat('a');
+        {
+            var ww = try store.WalWriter.openExclusive(io, wal_rec);
+            defer ww.deinit(io);
+            _ = try ww.appendBatchFsync(io, a, &.{
+                .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"A\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"call_u1\\\",\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":\\\"{}\\\"}}]\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_u1", .host_op_id = op_unk, .payload_json = "{\"tool\":\"bash\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"interrupted\"}" },
+            });
+        }
+        const srec = try agent.Session.create(&allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+        defer srec.deinit();
+        try srec.switchToWal(wal_rec);
+        _ = try srec.changeQueue(.{ .kind = .send, .text = "queued B", .op = "op_rec_b" });
+        var hub_u = SubscriptionHub.init(a, io, 16);
+        defer hub_u.deinit();
+        var ctrl_u = RpcDispatcher{ .session = srec, .hub = &hub_u, .role = .controller };
+
+        srec.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 96 * 1024;
+        var big_note: [40 * 1024]u8 = @splat('n');
+        const big_req = try std.json.Stringify.valueAlloc(a, .{
+            .jsonrpc = "2.0",
+            .id = 8,
+            .method = "outcome/reconcile",
+            .params = .{ .call_id = "call_u1", .note = &big_note },
+        }, .{});
+        defer a.free(big_req);
+        const big_res = try ctrl_u.dispatchLine(a, big_req);
+        defer a.free(big_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, big_res.response_json, "-32012") != null);
+
+        // Short note still reconciles and B can still be removed.
+        const short_res = try ctrl_u.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"outcome/reconcile\",\"params\":{\"call_id\":\"call_u1\",\"note\":\"ok\"}}");
+        defer a.free(short_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, short_res.response_json, "\"reconciled\":true") != null);
+        const rm_b = try ctrl_u.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"queue/remove\",\"params\":{\"id\":1}}");
+        defer a.free(rm_b.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rm_b.response_json, "\"error\":") == null);
+        try std.testing.expectEqual(@as(usize, 0), srec.pendingUserCount());
+    }
+
+    // Finding #13 (r7): session/resume with exact_id=true rejects fuzzy matches & opens receipt-only WAL.
+    {
+        const sdir = try std.fs.path.join(a, &.{ dir, "exact_sessions" });
+        defer a.free(sdir);
+        try std.Io.Dir.cwd().createDirPath(io, sdir);
+        const wal_rej = try std.fs.path.join(a, &.{ sdir, "ses_rej_exact_1.wal" });
+        defer a.free(wal_rej);
+        {
+            var ww = try store.WalWriter.openExclusive(io, wal_rej);
+            defer ww.deinit(io);
+            _ = try ww.appendBatchFsync(io, a, &.{.{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .queue_change,
+                .payload_json = "{\"kind\":\"inject\",\"op\":\"op_exact_rej\",\"mode\":\"steer\",\"text\":\"stale\",\"if_active\":true,\"accepted\":false}",
+            }});
+        }
+        const wal_cur = try std.fs.path.join(a, &.{ sdir, "ses_cur.wal" });
+        defer a.free(wal_cur);
+        const sex = try agent.Session.create(&allocs, io, .{ .wal_path = wal_cur, .sessions_dir = sdir, .endpoint_url = "mock" }, &ext, &reg);
+        defer sex.deinit();
+        var hub_x = SubscriptionHub.init(a, io, 16);
+        defer hub_x.deinit();
+        var ctrl_x = RpcDispatcher{ .session = sex, .hub = &hub_x, .role = .controller };
+
+        // Fuzzy suffix must fail with exact_id=true.
+        const r_fuzzy = try ctrl_x.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/resume\",\"params\":{\"session_id\":\"exact_1\",\"exact_id\":true}}");
+        defer a.free(r_fuzzy.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_fuzzy.response_json, "\"session not found\"") != null);
+
+        // Exact ID opens the receipt-only WAL even though listSessionsInDir excludes it.
+        const r_ok = try ctrl_x.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"session_id\":\"ses_rej_exact_1\",\"exact_id\":true}}");
+        defer a.free(r_ok.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_ok.response_json, "\"resumed\":true") != null);
+        const r_rc = try ctrl_x.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_exact_rej\"}}");
+        defer a.free(r_rc.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_rc.response_json, "\"state\":\"rejected\"") != null);
     }
 }
 
@@ -4346,7 +4797,10 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
     try std.testing.expectEqual(store.WalHealth.healthy, try wal_reader.auditHealth(io, gpa));
     const records = try wal_reader.replayRange(io, gpa, 1, 32);
     defer store.WalReader.freeReplay(gpa, records);
-    try std.testing.expectEqual(@as(usize, 5), records.len);
+    try std.testing.expectEqual(@as(usize, 6), records.len);
+    try std.testing.expectEqual(store.WalRecordKind.queue_change, records[0].kind);
+    try std.testing.expectEqual(store.WalRecordKind.turn_accepted, records[1].kind);
+    try std.testing.expectEqualStrings("queue:1", records[1].call_id);
 }
 
 const RpcProviderMock = struct {
@@ -4848,6 +5302,7 @@ test "RPC question/respond cancelled flag, config/get unknown_calls, and outcome
         defer w.deinit(io);
         _ = try w.appendBatchFsync(io, gpa, &.{
             .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"edit file\"}" },
+            .{ .seq = 0, .kind = .queue_change, .turn_id = 0, .payload_json = "{\"kind\":\"inject\",\"text\":\"later\"}" },
             .{ .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .call_id = "call_pend_1", .payload_json = "{}" },
         });
     }
@@ -4858,7 +5313,7 @@ test "RPC question/respond cancelled flag, config/get unknown_calls, and outcome
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const session = try agent.Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    const session = try agent.Session.create(&allocs, io, .{ .sessions_dir = sdir, .endpoint_url = "mock" }, &ext, &reg);
     defer session.deinit();
 
     var hub = SubscriptionHub.init(gpa, io, 8);
@@ -4891,10 +5346,19 @@ test "RPC question/respond cancelled flag, config/get unknown_calls, and outcome
     defer gpa.free(cg.response_json);
     try std.testing.expect(std.mem.indexOf(u8, cg.response_json, "\"unknown_calls\":[\"call_pend_1\"]") != null);
 
+    const resume_request =
+        \\{"jsonrpc":"2.0","id":5,"method":"queue/resume","params":{"expected_version":1,"client_op_id":"resume"}}
+    ;
+    const blocked = try admin.dispatchLine(gpa, resume_request);
+    defer gpa.free(blocked.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, blocked.response_json, "-32005") != null);
     const rec = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"outcome/reconcile\",\"params\":{\"call_id\":\"call_pend_1\",\"note\":\"checked\"}}");
     defer gpa.free(rec.response_json);
     try std.testing.expect(std.mem.indexOf(u8, rec.response_json, "\"reconciled\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, rec.response_json, "\"remaining_unknown_calls\":[]") != null);
+    const resumed = try admin.dispatchLine(gpa, resume_request);
+    defer gpa.free(resumed.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, resumed.response_json, "\"paused\":false") != null);
 }
 
 test "P1 session/context_stats, config/explain, and approval_resolved / cache_regression event serialization" {
@@ -5893,7 +6357,7 @@ test "Session integrity: session switch cannot carry accepted input to another s
         \\{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}
     );
     defer gpa.free(second.response_json);
-    try std.testing.expectEqual(@as(usize, 1), session.commands.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.pendingUserCount());
     try std.testing.expectEqualStrings(path, session.active_wal_path);
     try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"error\"") != null);
 }

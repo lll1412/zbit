@@ -3401,7 +3401,7 @@ test "A5 large paste becomes an atomic marker expanded on submit" {
     try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
 }
 
-test "A10 Alt+Enter while running queues with the non-default mode; Esc returns follow-ups" {
+test "A10 Alt+Enter while running queues with the non-default mode; Esc preserves follow-ups" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var state = TuiAppState.init(false);
@@ -3432,11 +3432,12 @@ test "A10 Alt+Enter while running queues with the non-default mode; Esc returns 
     try std.testing.expectEqual(comp.QueueItemMode.follow_up, state.queue.items.items[0].mode);
     try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
     // Empty composer + Alt+Enter while running is still a newline (unchanged).
-    // Esc: interrupt and give the queued follow_up back (draft kept first).
+    // Esc keeps the paused follow-up separate from the draft.
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'd', .text = "d" });
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.escape });
-    try std.testing.expectEqualStrings("d\n\na", state.composer.items);
-    try std.testing.expectEqual(@as(usize, 0), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("d", state.composer.items);
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("a", state.queue.items.items[0].text);
 }
 
 test "A6 Ctrl+G requests the external editor" {
@@ -7098,7 +7099,7 @@ const Conf = struct {
         } else r.composer = .text;
         // queue & subagents
         r.queue = @intCast(@min(s.queue.items.items.len, 2));
-        r.qwait = focus and !s.is_running and r.queue > 0 and s.queue_waiting;
+        r.qwait = !s.is_running and r.queue > 0 and s.queue_waiting;
         if (s.editing_queue) {
             r.qf = .edit;
             r.draft_saved = s.queue_draft.text.items.len > 0;
@@ -7806,9 +7807,7 @@ test "conformance: seeded random walks" {
     try confCheckRep(&rep, "walk");
 }
 
-// ═ failed turn returns queued follow-ups to the composer (e2e finding: they were stuck and invisible) ═
-
-test "a failed turn returns queued follow-ups to the composer instead of stranding them" {
+test "a failed turn preserves FIFO order in the paused queue" {
     const gpa = std.testing.allocator;
     var h = try TestRenderHarness.init(gpa, std.testing.io, 80, 24);
     defer h.deinit();
@@ -7817,13 +7816,14 @@ test "a failed turn returns queued follow-ups to the composer instead of strandi
     try h.state.queue.enqueue(gpa, "second follow-up", null);
     try rpc.handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"HttpBodyReadFailed\"}}");
     try std.testing.expect(!h.state.is_running);
-    try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, h.state.composer.items, "first follow-up") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h.state.composer.items, "second follow-up") != null);
-    try std.testing.expectEqual(h.state.composer.items.len, h.state.cursor);
+    try std.testing.expect(h.state.queue_auto_paused);
+    try std.testing.expectEqual(@as(usize, 2), h.state.queue.items.items.len);
+    try std.testing.expectEqualStrings("first follow-up", h.state.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("second follow-up", h.state.queue.items.items[1].text);
+    try std.testing.expectEqualStrings("", h.state.composer.items);
 }
 
-test "returned follow-ups survive closing a focus settings panel opened from a partial palette query" {
+test "paused follow-ups survive closing a focus settings panel opened from a partial palette query" {
     const gpa = std.testing.allocator;
     var c = try Conf.init(gpa, std.testing.io);
     defer c.deinit();
@@ -7842,9 +7842,10 @@ test "returned follow-ups survive closing a focus settings panel opened from a p
         try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-fail", &cur, e, seq_fail[0 .. i + 1]));
     }
     try std.testing.expectEqual(fsm.Base.main, c.project().base);
-    try std.testing.expectEqualStrings("9", c.st().composer.items);
+    try std.testing.expectEqualStrings("9", c.st().queue.items.items[0].text);
+    try std.testing.expectEqualStrings("/s", c.st().composer.items);
 
-    // 2. Ctrl+C interrupt (`restoreQueuedFollowUps`) while settings panel opened from `/s` is active.
+    // 2. Ctrl+C interrupt while settings panel opened from `/s` is active.
     try c.reset(root);
     cur = root;
     const seq_int = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .ctrl_c, .esc };
@@ -7852,7 +7853,8 @@ test "returned follow-ups survive closing a focus settings panel opened from a p
         try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-ctrlc", &cur, e, seq_int[0 .. i + 1]));
     }
     try std.testing.expectEqual(fsm.Base.main, c.project().base);
-    try std.testing.expectEqualStrings("9", c.st().composer.items);
+    try std.testing.expectEqualStrings("9", c.st().queue.items.items[0].text);
+    try std.testing.expectEqualStrings("/s", c.st().composer.items);
     try rep.finish("origin-preserve");
 }
 

@@ -66,6 +66,12 @@ EXTERNAL_SKIP_EVENTS = {
     "sse_approval_resolved": "multi-client external peer approval resolution cannot be injected into standalone TUI",
 }
 TRANSIENT_SUBMIT_STATES = ("ap_submit", "q_submit", "setup_saving")
+_QUEUED_RE = re.compile(r"\b(\d+)\s+queued\b")
+
+
+def _queued_count(text: str) -> int:
+    m = _QUEUED_RE.search(text)
+    return int(m.group(1)) if m else 0
 
 
 class Skip(Exception):
@@ -456,6 +462,11 @@ class Driver:
         ev = self.events[event_id]
         kind = ev["kind"]
         if kind in ("key", "composite"):
+            # A dropped stream fails its internal retries fast. The next
+            # explicit resume has a working provider again.
+            if event_id == "ch_r" and self.mock.fail_status == 400:
+                self.p.wait_for(lambda s: "R resume" in s.full_text(), timeout=5.0, desc="queue paused after failed retries")
+                self.mock.fail_status = 0
             if self.hold_attachment and event_id == "ctrl_v":
                 self.hold_file.write_text("1")
             if target_state == "setup_checking" and event_id == "enter":
@@ -479,6 +490,14 @@ class Driver:
                 self.p.write(f"\x1b[B\r\x15http://127.0.0.1:{self.mock.port}/v1\rdemo-key\r".encode())
                 self.settle(0.14, 0.025)
                 return
+            before_text = self.text()
+            prev_queued = _queued_count(before_text)
+            streaming_fn = scr.RECOGNIZERS.get((self.layout, "streaming"))
+            qlist_fn = scr.RECOGNIZERS.get((self.layout, "queue_list"))
+            qedit_fn = scr.RECOGNIZERS.get((self.layout, "queue_edit"))
+            before_streaming = bool(streaming_fn(before_text, self.cols, self.rows)) if streaming_fn else False
+            before_qlist = bool(qlist_fn(before_text, self.cols, self.rows)) if qlist_fn else False
+            before_qedit = bool(qedit_fn(before_text, self.cols, self.rows)) if qedit_fn else False
             wiz = cur_wiz if event_id in ("space", "ch_x", "ch_slash") else None
             if wiz == "setup_address":
                 self._custom_url_set = True
@@ -501,6 +520,34 @@ class Driver:
                     self.p.wait_for(lambda s: "Turn 0" in s.full_text(), timeout=2.0, desc="rewind turns loaded")
                 except AssertionError:
                     pass
+            if self.mock.ctl_open > 0 and event_id in ("enter", "alt_enter"):
+                cur = self.text()
+                if ("queued while running" in cur or "queued as follow-up" in cur) and _queued_count(cur) <= prev_queued:
+                    try:
+                        self.p.wait_for(
+                            lambda s: _queued_count(s.full_text()) > prev_queued,
+                            timeout=2.0,
+                            desc="durable queue item reflected",
+                        )
+                    except AssertionError:
+                        pass
+                    self.settle(0.04, 0.015)
+            if (
+                self.mock.ctl_open > 0
+                and prev_queued > 0
+                and not before_qlist
+                and not before_qedit
+                and (event_id == "ctrl_q" or (event_id == "up" and before_streaming))
+            ):
+                if qlist_fn and not qlist_fn(self.text(), self.cols, self.rows):
+                    try:
+                        self.p.wait_for(
+                            lambda s: bool(qlist_fn(s.full_text(), self.cols, self.rows)),
+                            timeout=2.0,
+                            desc="durable queue hold opened",
+                        )
+                    except AssertionError:
+                        pass
         elif kind == "paste":
             wiz = self._active_wizard_input()
             if wiz == "setup_address":
@@ -643,6 +690,14 @@ class Driver:
                 m.push("done")
             elif event_id == "sse_done_err":
                 m.push("drop")
+                try:
+                    self.p.wait_for(
+                        lambda s: m.ctl_open == 0 and "Esc Stop" not in s.full_text() and "Esc 停止" not in s.full_text(),
+                        timeout=5.0,
+                        desc="turn failed after dropped stream",
+                    )
+                except AssertionError:
+                    pass
             self.settle(0.18, 0.025)
             return
         raise Skip(f"{event_id} cannot be driven from outside the process")

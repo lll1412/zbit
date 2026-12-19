@@ -71,7 +71,9 @@ class WebRpc(unittest.TestCase):
         self.mock.push("done")
         self.wait("done")
         page = r.call("session/catch_up", sub_id=sub["sub_id"])
-        self.assertEqual(page["events"][0]["payload"]["params"]["text"], "late")
+        changes = [e["payload"]["params"] for e in page["events"]]
+        self.assertIn("queue_changed", [e["type"] for e in changes])
+        self.assertEqual([e["text"] for e in changes if e["type"] == "text_delta"], ["late"])
         self.assertTrue(all(e["seq"] > snap["snapshot_at_seq"] for e in page["events"]))
         r.call("session/unsubscribe", sub_id=sub["sub_id"])
         r.call("session/catch_up", sub_id=sub["sub_id"], expected_error=-32602)
@@ -117,6 +119,9 @@ class WebRpc(unittest.TestCase):
         r.call("session/rewind", turn_idx=2**42, expected_error=-32602)
         r.call("turn/send", text="wrong field", expected_error=-32602)
         r.call("turn/inject", text="hello", mode="typo", expected_error=-32602)
+        r.call("turn/inject", text="   ", mode="steer", if_active=True, client_op_id="op-ws", expected_error=-32602)
+        self.assertFalse(r.call("turn/inject", text="valid after ws", mode="steer", if_active=True, client_op_id="op-ws")["accepted"])
+        r.call("turn/inject", text="idle", mode="follow_up", expected_turn=0, expected_error=-32010)
         self.assertFalse(self.mock.chat_requests)
         self.assertEqual(r.call("session/messages")["messages"], [])
 
@@ -139,7 +144,7 @@ class WebRpc(unittest.TestCase):
         self.rpc.call("models/refresh", root_session_id="stale", expected_error=-32010)
         self.rpc.call("models/refresh", root_generation=42, expected_error=-32010)
 
-    def test_eof_while_waiting_discards_queued_turns(self):
+    def test_eof_while_waiting_does_not_start_queued_turns(self):
         self.send("question")
         self.wait("question_required")
         self.rpc.call("turn/inject", text="question again")
@@ -147,6 +152,137 @@ class WebRpc(unittest.TestCase):
         self.assertEqual(self.rpc.process.wait(timeout=3), 0)
         self.assertEqual(self.mock.chat_requests, ["question"])
         self.assertEqual(self.connect().call("session/list")["sessions"][0]["turns"], 1)
+
+    def restart(self, sid, *, crash=False):
+        if crash:
+            self.rpc.process.kill()
+            self.rpc.process.wait(timeout=3)
+            self.stack.__exit__(InterruptedError, InterruptedError(), None)
+        else:
+            self.stack.close()
+        self.rpc = r = self.connect()
+        r.call("session/resume", session_id=sid)
+        return r
+
+    def test_torn_first_claim_is_discoverable_and_runs_once(self):
+        # Recreate a crash between the enqueue fsync and the first turn_accepted fsync.
+        r = self.rpc
+        r.turn("new session", "original")
+        first, = r.call("session/list")["sessions"]
+        self.stack.close()
+        wal = Path(first["path"])
+        self.assertIn(Path(self.env["ZBIT_CONFIG_DIR"]).resolve(), wal.resolve().parents)
+        queued, claimed, *_ = wal.read_bytes().splitlines(keepends=True)
+        self.assertIn(b'"kind":"queue_change"', queued)
+        self.assertIn(b'"kind":"turn_accepted"', claimed)
+        wal.write_bytes(queued + claimed[:28])
+        self.mock.chat_requests.clear()
+        self.rpc = r = self.connect()
+        listed, = r.call("session/list")["sessions"]
+        self.assertEqual(listed["turns"], 0)
+        r.events.clear()
+        r.call("session/resume", session_id=first["id"])
+        self.assertEqual(r.events, [])
+        self.wait("done")
+        self.assertIn("turn_started", [e["type"] for e in r.events])
+        r = self.restart(first["id"], crash=True)
+        r.call("turn/send", prompt="new session", client_op_id="original")
+        self.assertEqual(r.call("queue/receipt", operation_id="original")["state"], "applied")
+        self.assertEqual(self.mock.chat_requests, ["new session"])
+
+    def test_crash_keeps_edits_and_receipts_without_resubmission(self):
+        r = self.rpc
+        r.turn("seed", "seed-op")
+        self.send("question")
+        self.wait("question_required")
+        snap = r.call("session/snapshot")
+        r.call("turn/inject", text="draft", client_op_id="i")
+        first = r.call("queue/list")
+        item, = first["items"]
+        edit = dict(id=item["id"], expected_version=first["version"], client_op_id="edit",
+                    text="new version", mode="steer")
+        updated = r.call("queue/edit", **edit)
+        r.call("queue/remove", id=item["id"], expected_version=first["version"], expected_error=-32010)
+        r.call("turn/inject", text="second", client_op_id="j")
+        sid = snap["session_id"]
+        r = self.restart(sid, crash=True)
+        recovered = r.call("session/snapshot")
+        self.assertFalse(recovered["pending_questions"])
+        self.assertFalse(recovered["running"])
+        queue = recovered["queue"]
+        self.assertTrue(queue["paused"])
+        self.assertEqual(queue["interrupted_turn_id"], snap["active_turn_id"])
+        self.assertEqual(queue["items"][0], updated["items"][0])
+        self.assertEqual(queue["items"][1]["text"], "second")
+        self.assertEqual(r.call("queue/edit", **edit), queue)
+        self.assertEqual(r.call("queue/receipt", operation_id="i")["state"], "queued")
+        self.assertEqual(r.call("queue/receipt", operation_id="seed-op")["state"], "applied")
+        self.assertEqual(r.call("queue/receipt", operation_id="not-known"), {"state": "unknown"})
+        r.call("turn/send", prompt="seed", client_op_id="seed-op")
+        r.call("turn/send", prompt="another", client_op_id="seed-op", expected_error=-32602)
+        r.call("turn/inject", text="draft", client_op_id="i")
+        r.call("queue/resume", expected_version=queue["version"], expected_error=-32011)
+        self.assertEqual(self.mock.chat_requests, ["seed", "question"])
+        changed = r.call("queue/edit", id=item["id"], mode="follow_up")
+        r.call("queue/resume", client_op_id="continue", expected_version=changed["version"])
+        deadline = time.monotonic() + 6
+        while sum(e["type"] == "done" for e in r.events) < 2:
+            r._read(deadline)
+        self.assertEqual(self.mock.chat_requests, ["seed", "question", "new version", "second"])
+        r = self.restart(sid, crash=True)
+        self.assertEqual(r.call("queue/receipt", operation_id="i")["state"], "applied")
+        self.assertEqual(r.call("queue/list")["items"], [])
+        r.call("queue/resume", client_op_id="continue", expected_version=changed["version"])
+        self.assertEqual(self.mock.chat_requests, ["seed", "question", "new version", "second"])
+
+    def test_interrupt_and_removal_survive_multiple_restarts(self):
+        self.send("question")
+        self.wait("question_required")
+        r = self.rpc
+        snap = r.call("session/snapshot")
+        sid = snap["session_id"]
+        r.call("turn/inject", text="later", client_op_id="later")
+        r.call("turn/interrupt", client_op_id="stop", expected_turn=snap["active_turn_id"])
+        self.wait("done")
+        r = self.restart(sid)
+        q = r.call("queue/list")
+        self.assertTrue(q["paused"])
+        item, = q["items"]
+        removal = dict(id=item["id"], client_op_id="remove", expected_version=q["version"])
+        r.call("queue/remove", **removal)
+        r = self.restart(sid)
+        self.assertFalse(r.call("queue/remove", **removal)["items"])
+        self.assertEqual(r.call("queue/receipt", operation_id="later")["state"], "removed")
+        r.call("turn/inject", text="later", client_op_id="later")
+        r.call("turn/send", prompt="question", client_op_id="second-question")
+        self.wait("question_required")
+        r.call("turn/interrupt", client_op_id="stop", expected_turn=snap["active_turn_id"])
+        self.assertTrue(r.call("session/snapshot")["running"])
+        r.call("turn/interrupt", expected_turn=snap["active_turn_id"], expected_error=-32010)
+        r.call("turn/interrupt")
+        self.wait("done")
+        self.assertEqual(self.mock.chat_requests, ["question", "question"])
+
+    def test_applied_steer_survives_crash_without_becoming_another_turn(self):
+        self.send("ctl")
+        self.mock.push("text", "in progress")
+        self.wait("text_delta")
+        r = self.rpc
+        sid = r.call("session/snapshot")["session_id"]
+        r.call("turn/inject", text="pivot", mode="steer", client_op_id="pivot")
+        self.mock.push("done")
+        self.wait("done")
+        self.assertEqual(r.call("queue/list")["items"], [])
+        r = self.restart(sid, crash=True)
+        receipt = r.call("queue/receipt", operation_id="pivot")
+        self.assertEqual(receipt["state"], "applied")
+        r.call("turn/inject", text="pivot", mode="steer", client_op_id="pivot")
+        self.assertEqual(r.call("queue/list")["items"], [])
+        self.assertEqual(len(self.mock.chat_requests), 2)
+        r.turn("after resume", "after")
+        notes = [m for m in self.mock.last_messages if m["role"] == "user" and "pivot" in m["content"]]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("<user_steer", notes[0]["content"])
 
     def test_history_and_fork(self):
         r = self.rpc

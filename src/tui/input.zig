@@ -768,6 +768,7 @@ pub fn handleKeyPress(
         state.queue_draft.exchange(state);
         state.editing_queue = false;
         if (state.queue_recovery_pending and !state.queue_auto_paused) try rpc.restorePausedQueue(l0, state);
+        rpc.requestQueue(client, state);
         return;
     }
     try handleKeyPressInner(l0, vx, tty_w, client, state, key);
@@ -829,9 +830,10 @@ fn handleKeyPressInner(
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.ctrl_c_armed = false;
-            try restoreQueuedFollowUps(l0, state);
+            try restoreUnconfirmedSteers(l0, state);
             try state_mod.flushStreamPacer(l0, state);
             state.immediate_render_needed = true;
+            state.setNotice("interrupted");
             return;
         }
         if (state.ctrl_c_armed) {
@@ -1319,14 +1321,14 @@ fn handleKeyPressInner(
         if (key.matches('r', .{}) and !state.is_running) openRewindPanel(l0, client, state);
         return;
     }
-    if (state.focus_layout and !state.panel.open) {
+    if ((state.focus_layout or (state.queue.focused and !state.isModalOpen())) and !state.panel.open) {
         if (!state.queue.focused and key.matches('d', .{ .ctrl = true })) {
             selectReview(state, 0, state.reviewLen(), false);
             return;
         }
         if (!state.editing_queue and key.matches('z', .{ .ctrl = true }) and state.removed_queue != null) {
             const item = state.removed_queue.?;
-            if (state.is_running or state.queue_waiting) {
+            if (!state.durable_queue and (state.is_running or state.queue_waiting)) {
                 const idx = @min(state.removed_index, state.queue.items.items.len);
                 try state.queue.items.insert(l0, idx, item);
                 state.queue.viewport.total_items = state.queue.items.items.len;
@@ -1337,7 +1339,7 @@ fn handleKeyPressInner(
             } else {
                 try comp.appendDraftBlock(&state.composer, l0, item.text);
                 state.cursor = state.composer.items.len;
-                l0.free(item.text);
+                item.deinit(l0);
             }
             state.removed_queue = null;
             return;
@@ -1348,12 +1350,23 @@ fn handleKeyPressInner(
             const selected = &q.items.items[idx];
             const esc = key.matches(vaxis.Key.escape, .{});
             const enter = key.matches(vaxis.Key.enter, .{});
+            if (state.req_queue_change != null) return;
             if (state.editing_queue) {
                 if (esc or enter) {
                     if (enter) {
                         const replacement = try state.expandedComposer(l0);
                         if (std.mem.trim(u8, replacement, " \t\r\n").len == 0) {
                             l0.free(replacement);
+                            return;
+                        }
+                        if (state.durable_queue) {
+                            defer l0.free(replacement);
+                            rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, null, replacement) catch |err| {
+                                if (err != error.PromptWriteFailed) return err;
+                                state.setNotice(state.language().text("Queue update failed, draft preserved", "队列更新失败，已保留草稿"));
+                                return;
+                            };
+                            try state.rememberLocalQueuedPrompt(l0, replacement);
                             return;
                         }
                         l0.free(selected.text);
@@ -1363,6 +1376,7 @@ fn handleKeyPressInner(
                     state.queue_draft.exchange(state);
                     state.editing_queue = false;
                     if (state.queue_recovery_pending and !state.queue_auto_paused) try rpc.restorePausedQueue(l0, state);
+                    rpc.requestQueue(client, state);
                     return;
                 }
                 if (key.mods.alt or key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.up or key.codepoint == vaxis.Key.down) return;
@@ -1371,41 +1385,130 @@ fn handleKeyPressInner(
             if (esc or key.matches('q', .{ .ctrl = true })) {
                 if (state.queue_action != .follow_up and esc) {
                     state.queue_action = .follow_up;
+                    state.queue_cancel_id = 0;
+                    state.queue_cancel_digest = null;
                     return;
                 }
                 q.focused = false;
                 state.queue_action = .follow_up;
+                state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 if (state.queue_waiting) try rpc.resumeQueue(l0, client, state);
                 return;
             }
             if (key.matches(vaxis.Key.tab, .{})) {
-                state.queue_action = if (state.is_running) state.queue_action.next() else if (state.queue_action == .cancel) .follow_up else .cancel;
+                const can_steer = state.is_running and !(state.durable_queue and (state.awaiting_turn_start or state.queue_turn_id == 0));
+                state.queue_action = if (can_steer) state.queue_action.next() else if (state.queue_action == .cancel) .follow_up else .cancel;
+                state.queue_cancel_id = if (state.queue_action == .cancel) selected.server_id else 0;
+                state.queue_cancel_digest = if (state.queue_action == .cancel) state_mod.TuiAppState.queueItemDigest(selected) else null;
                 return;
             }
             if (key.matches(vaxis.Key.delete, .{})) {
                 state.queue_action = .cancel;
+                state.queue_cancel_id = selected.server_id;
+                state.queue_cancel_digest = state_mod.TuiAppState.queueItemDigest(selected);
+                return;
+            }
+            if (key.matches('r', .{}) and (state.queue_auto_paused or state.queue_peer_held) and !state.is_running) {
+                if (!state.durable_queue) {
+                    state.queue_auto_paused = false;
+                    q.focused = false;
+                    try rpc.resumeQueue(l0, client, state);
+                    return;
+                }
+                for (q.items.items) |item| if (item.mode == .steer) {
+                    state.setNotice(state.language().text("Select the stale Steer and press F to queue it", "选中过期插话，按 F 改为排队"));
+                    return;
+                };
+                if (state.req_queue_list != null or state.req_queue_change != null) {
+                    state.queue_resume_digest = state_mod.TuiAppState.queueItemsDigest(q);
+                } else {
+                    state.queue_resume_digest = null;
+                    rpc.changeQueue(l0, client, state, "queue/resume", 0, null, null) catch |err| {
+                        if (err != error.PromptWriteFailed) return err;
+                        state.setNotice(state.language().text("Failed to resume queue", "恢复队列请求发送失败"));
+                        return;
+                    };
+                }
+                q.focused = false;
+                return;
+            }
+            if (state.durable_queue and key.matches('f', .{}) and selected.mode == .steer) {
+                rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "follow_up", null) catch |err| {
+                    if (err != error.PromptWriteFailed) return err;
+                    state.setNotice(state.language().text("Failed to switch item to follow-up", "改为排队失败"));
+                    return;
+                };
                 return;
             }
             if (enter and state.queue_action == .cancel) {
-                if (state.removed_queue) |removed| l0.free(removed.text);
+                if (state.durable_queue) {
+                    const digest_ok = if (state.queue_cancel_digest) |d|
+                        std.mem.eql(u8, &state_mod.TuiAppState.queueItemDigest(selected), &d)
+                    else
+                        false;
+                    if (state.queue_cancel_id == 0 or selected.server_id != state.queue_cancel_id or !digest_ok) {
+                        state.queue_action = .follow_up;
+                        state.queue_cancel_id = 0;
+                        state.queue_cancel_digest = null;
+                        return;
+                    }
+                    const cancel_id = state.queue_cancel_id;
+                    state.queue_cancel_id = 0;
+                    state.queue_cancel_digest = null;
+                    rpc.changeQueue(l0, client, state, "queue/remove", cancel_id, null, null) catch |err| {
+                        if (err != error.PromptWriteFailed) return err;
+                        state.queue_action = .follow_up;
+                        state.setNotice(state.language().text("Failed to remove queued item", "移除排队消息失败"));
+                        return;
+                    };
+                    return;
+                }
+                if (state.removed_queue) |removed| removed.deinit(l0);
                 state.removed_queue = q.popSelected();
                 state.removed_index = idx;
                 state.queue_action = .follow_up;
+                state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 if (!q.focused) state.queue_waiting = false;
                 state.setFeedback(.transient, "queued item removed");
                 return;
             }
             if (key.matches(vaxis.Key.enter, .{ .alt = true }) or key.matches('s', .{}) or (enter and state.queue_action == .steer)) {
                 if (!state.is_running) return;
+                if (state.durable_queue) {
+                    if (state.awaiting_turn_start or state.queue_turn_id == 0) {
+                        state.setNotice(state.language().text("Waiting for current turn to start", "等待当前轮次启动"));
+                        return;
+                    }
+                    if (cannotSteerImage(state, selected.text)) return;
+                    state.queue_cancel_id = 0;
+                    state.queue_cancel_digest = null;
+                    rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "steer", null) catch |err| {
+                        if (err != error.PromptWriteFailed) return err;
+                        state.setNotice(state.language().text("Failed to promote item to steer", "转为插话失败"));
+                        return;
+                    };
+                    return;
+                }
                 state.submit_mode_override = .steer;
                 defer state.submit_mode_override = null;
                 if (!try submitOrQueuePrompt(l0, client, state, selected.text)) return;
                 const sent = q.popSelected().?;
-                l0.free(sent.text);
+                sent.deinit(l0);
                 state.queue_action = .follow_up;
+                state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 return;
             }
             if (enter) {
+                if (state.durable_queue and state.queue_from_snapshot) {
+                    rpc.requestQueue(client, state);
+                    state.setNotice(state.language().text("Refreshing queue text...", "正在同步队列原文..."));
+                    return;
+                }
+                state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 try state.queue_draft.text.appendSlice(l0, selected.text);
                 state.queue_draft.cursor = selected.text.len;
                 state.queue_draft.exchange(state);
@@ -1416,6 +1519,8 @@ fn handleKeyPressInner(
             if (key.matches(vaxis.Key.up, .{})) q.viewport.moveUpWrap(Layout.queue_visible_rows);
             if (key.matches(vaxis.Key.down, .{})) q.viewport.moveDownWrap(Layout.queue_visible_rows);
             state.queue_action = .follow_up;
+            state.queue_cancel_id = 0;
+            state.queue_cancel_digest = null;
             return;
         }
     }
@@ -1799,7 +1904,7 @@ fn handleKeyPressInner(
                     .queue => {
                         state.clearComposerDraft(l0);
                         if (state.queue.items.items.len == 0) return state.setNotice(state.language().text("Send while running to queue a message", "生成时发送消息即可加入队列"));
-                        state.queue.focused = true;
+                        try rpc.focusQueue(l0, client, state);
                     },
                     .stash => {
                         state.clearComposerDraft(l0);
@@ -1992,61 +2097,10 @@ fn handleKeyPressInner(
     }
 
     // Priority 6: Running queue focus (Ctrl+Q or Up on empty composer)
-    if (state.queue.focused) {
-        if (key.matches(vaxis.Key.escape, .{})) {
-            state.queue.focused = false;
-            return;
-        }
-        if (key.matches(vaxis.Key.up, .{})) {
-            state.queue.viewport.moveUpWrap(Layout.queue_visible_rows);
-            return;
-        }
-        if (key.matches(vaxis.Key.down, .{})) {
-            state.queue.viewport.moveDownWrap(Layout.queue_visible_rows);
-            return;
-        }
-        if (key.matches(vaxis.Key.tab, .{})) {
-            if (state.queue.cycleSelectedMode()) |m| state.setFeedback(.transient, m.badge());
-            return;
-        }
-        if (key.matches('s', .{}) and !key.mods.ctrl and !key.mods.alt and state.is_running) {
-            const items = state.queue.items.items;
-            if (items.len == 0) return;
-            const text = items[@min(state.queue.viewport.selected, items.len - 1)].text;
-            if (submitSteer(l0, client, state, text)) l0.free(state.queue.popSelected().?.text);
-            return;
-        }
-        if (key.matches(vaxis.Key.enter, .{})) {
-            if (state.queue.items.items.len > 0) {
-                state.queue.viewport.total_items = state.queue.items.items.len;
-                state.queue.viewport.ensureVisible(Layout.queue_visible_rows);
-                const sel_mode = state.queue.items.items[state.queue.viewport.selected].mode;
-                if (sel_mode != .cancel and state.composer.items.len > 0) {
-                    state.setNotice("draft non-empty · clear before editing queued item");
-                    return;
-                }
-            }
-            switch (state.queue.activateSelected(l0)) {
-                .edit_in_composer => |text| {
-                    defer l0.free(text);
-                    state.clearComposerDraft(l0);
-                    try state.composer.appendSlice(l0, text);
-                    state.cursor = state.composer.items.len;
-                    state.queue.focused = false;
-                    state.setFeedback(.transient, "editing queued item");
-                },
-                .cancelled => state.setFeedback(.transient, "queued item removed"),
-                .none => {},
-            }
-            return;
-        }
-        return;
-    }
-
     if ((key.matches('q', .{ .ctrl = true }) or (key.matches(vaxis.Key.up, .{}) and state.composer.items.len == 0)) and
         state.queue.items.items.len > 0)
     {
-        state.queue.focused = true;
+        try rpc.focusQueue(l0, client, state);
         return;
     }
 
@@ -2063,7 +2117,8 @@ fn handleKeyPressInner(
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.immediate_render_needed = true;
-            try restoreQueuedFollowUps(l0, state);
+            state.setNotice("interrupted");
+            try restoreUnconfirmedSteers(l0, state);
             try state_mod.flushStreamPacer(l0, state);
             return;
         }
@@ -3051,27 +3106,10 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
     }
 }
 
-/// A10: Esc 中断后，把仍在队列里的 follow_up 条目取回输入框（草稿在前，空行连接）。
-fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
-    // In-flight steers can still be acknowledged. Keep the stopped
-    // follow-ups behind them as draft-only text until that reply or done.
-    // A later queue entry is independent of this stopped batch.
-    if (state.req_turn_inject != null and state.pending_steers.items.items.len > 0) {
-        const pending = &state.pending_steers;
-        try pending.items.ensureUnusedCapacity(l0, 1);
-        const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
-        state.steer_draft_pending = true;
-        pending.items.appendAssumeCapacity(.{ .text = joined, .session_epoch = state.session_epoch });
-        pending.viewport.total_items = pending.items.items.len;
-        return;
-    }
+fn restoreUnconfirmedSteers(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    if (state.req_turn_inject != null and state.pending_steers.items.items.len > 0) return;
     try state.restoreSteerDraft(l0);
-    const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
-    defer l0.free(joined);
-    try state.appendReturnedDraft(l0, joined);
-    state.setNotice("interrupted · queued follow-ups returned to composer");
 }
-
 fn cannotSteerImage(state: *TuiAppState, text: []const u8) bool {
     if (comp.draftImage(text, text.len) == null) return false;
     state.setNotice(state.language().text("Queue images as a follow-up instead of steering", "图片需要排队发送，无法插入进行中的回复"));
@@ -3105,12 +3143,32 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         state.setNotice("session switch in progress");
         return false;
     }
+    if (state.durable_queue and state.queue_auto_paused and state.queue.items.items.len > 0) {
+        state.setNotice(state.language().text("Queue paused · Ctrl+Q to review", "队列已暂停 · Ctrl+Q 核对"));
+        return false;
+    }
     if (!state.is_running and state.req_turn_inject != null) {
+        if (state.durable_queue) {
+            state.setNotice(state.language().text("Waiting for queue confirmation", "正在等待入队确认"));
+            return false;
+        }
         try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
     } else if (state.is_running) {
+        if (state.durable_queue and state.req_turn_inject != null) {
+            state.setNotice(state.language().text("Waiting for queue confirmation", "正在等待入队确认"));
+            return false;
+        }
         const mode = state.submit_mode_override orelse state.queue.default_mode;
         if (mode == .steer) return submitSteer(l0, client, state, text);
-        try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+        if (state.durable_queue) {
+            rpc.sendTurnInjectRpc(l0, client, state, "follow_up", text) catch |err| {
+                if (err != error.PromptWriteFailed) return err;
+                state.setNotice(state.language().text("Message not sent", "消息发送失败，已保留草稿"));
+                return false;
+            };
+        } else {
+            try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+        }
         state.setFeedback(.transient, if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");
     } else {
         sendPromptRpc(l0, client, text, state) catch |err| {
@@ -3600,6 +3658,10 @@ pub fn executeSlashCommand(
                 state.setNotice("session switch already in progress");
                 return;
             }
+            if (state.durable_queue and state.queue.items.items.len > 0) {
+                state.setNotice(state.language().text("Review pending messages first · Ctrl+Q", "请先用 Ctrl+Q 处理排队消息"));
+                return;
+            }
             if (state.is_running) {
                 rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {};
             }
@@ -3911,17 +3973,13 @@ test "Wave 2a input: P0-02 preview isolation, P0-03 busy slash, P1-08 3-state fo
         try std.testing.expectEqual(@as(?u64, null), state.req_session_resume);
     }
 
-    // P1-16: Ctrl+C while running restores queued follow-ups; Enter on queue refuses to clobber non-empty draft
+    // Ctrl+C preserves paused items and keeps any new draft separate.
     try state.queue.enqueueWithEpoch(gpa, "queued-follow-up", .follow_up, state.session_epoch);
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqualStrings("queued-follow-up", state.composer.items);
+    try std.testing.expect(state.queue_auto_paused);
+    try std.testing.expectEqualStrings("queued-follow-up", state.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("", state.composer.items);
     state.is_running = false;
-
-    try state.queue.enqueueWithEpoch(gpa, "queued-item", .follow_up, state.session_epoch);
-    state.queue.focused = true;
-    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
-    try std.testing.expectEqualStrings("queued-follow-up", state.composer.items);
-    state.queue.focused = false;
     state.queue.clear(gpa);
 
     // P2-10: Ctrl+W deletes word before cursor; P1-08: Ctrl+O preserves manual fold_overrides across 3-state cycle

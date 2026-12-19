@@ -99,7 +99,7 @@ pub const State = packed struct {
     qf: QFocus = .none,
     qact: QAct = .follow,
     queue: u2 = 0,
-    qwait: bool = false, // focus: turn ended while queue was focused; resumes on Esc/Ctrl+Q
+    qwait: bool = false, // turn ended while queue was focused; resumes on Esc/Ctrl+Q
     child: bool = false, // read-only child subagent transcript view (child_view.active)
     subag: bool = false, // at least one child subagent exists in the session tree
     ucall: bool = false, // at least one unresolved WAL tool call awaits /reconcile
@@ -388,7 +388,7 @@ fn canon(in: State) State {
             else => {},
         }
     }
-    if (s.layout != .focus or isRunning(s)) s.qwait = false;
+    if (isRunning(s)) s.qwait = false;
     switch (s.base) {
         .rewind_turns, .rewind_mode, .rewind_clear, .rewind_scope, .rewind_confirm, .pick_providers, .prov_detail, .prov_confirm, .setup_name, .agents => {},
         else => s.sel = 0,
@@ -559,21 +559,11 @@ fn stepAsync(s: State, e: Event) Out {
             n.iqueue = .none;
             if (e == .sse_done_err) {
                 if (s.phase == .running and s.hist) n.retry = true;
-                // The paused queue is handed back to the composer (unless a queued item is being edited).
-                if (s.queue > 0 and s.qf != .edit) {
-                    n.queue = 0;
-                    n.qf = .none;
-                    n.composer = .text;
-                    n.dismissed = false;
-                    n.unk = false;
-                    n.origin = false;
-                    n.orig_s1 = false;
-                }
                 return one(n, .none);
             }
             // A finished turn lets the queue resume unless it was paused by an interrupt.
             if (s.phase != .interrupting and s.queue > 0) {
-                if (s.layout == .focus and s.qf != .none) {
+                if (s.qf != .none) {
                     n.qwait = true;
                     if (n.qact == .steer) n.qact = .follow;
                     return one(n, .none);
@@ -879,14 +869,6 @@ fn ctrlC(s0: State) Out {
     if (isRunning(s)) {
         s.phase = .interrupting;
         s.cc_armed = false;
-        if (s.queue > 0) {
-            s.queue = 0;
-            s.composer = .text;
-            s.dismissed = false;
-            s.browsing = false;
-            s.origin = false;
-            s.orig_s1 = false;
-        }
         return one(s, .interrupt);
     }
     if (s.cc_armed) {
@@ -1902,8 +1884,8 @@ fn mainKey(s0: State, e: Event) Out {
     const focus = s.layout == .focus;
     const running = isRunning(s);
 
-    // focus layout, panel closed: review, undo-queue, queue list capture
-    if (focus) {
+    // Both layouts use the same queue editor.
+    if (focus or s.qf != .none) {
         if (s.qf == .none and e == .ctrl_d) {
             if (s.diff) s.base = .review;
             return one(s, .none);
@@ -1935,6 +1917,18 @@ fn mainKey(s0: State, e: Event) Out {
         }
         if (s.qf == .list) {
             switch (e) {
+                .ch_r => {
+                    if (running or s.qwait) {
+                        s.qact = .follow;
+                        return one(s, .none);
+                    }
+                    s.qf = .none;
+                    s.queue -= 1;
+                    s.phase = .running;
+                    s.hist = true;
+                    s.retry = false;
+                    return one(s, .turn_send);
+                },
                 .esc, .ctrl_q => {
                     if (s.qact != .follow and e == .esc) {
                         s.qact = .follow;
@@ -2174,38 +2168,6 @@ fn mainKey(s0: State, e: Event) Out {
         }
     }
 
-    // classic layout: the queue list is handled after the popups and child_view
-    if (!focus and s.qf != .none) {
-        switch (e) {
-            .esc => {
-                s.qf = .none;
-                return one(s, .none);
-            },
-            .up, .down, .tab => return one(s, .none),
-            .ch_s => {
-                if (s.phase == .running) {
-                    s.queue -= 1;
-                    s.hist = true;
-                    return one(s, .turn_inject);
-                }
-                return one(s, .none);
-            },
-            .enter => {
-                if (s.composer != .empty) return one(s, .none);
-                var t = s;
-                t.queue -= 1;
-                t.qf = .none;
-                t.composer = .text;
-                o.add(.{ .s = canon(t) });
-                t = s;
-                t.queue -= 1;
-                o.add(.{ .s = canon(t), .pick = true });
-                return o;
-            },
-            else => return one(s, .none),
-        }
-    }
-
     if ((e == .ctrl_q or (e == .up and s.composer == .empty)) and s.queue > 0) {
         s.qf = .list;
         return one(s, .none);
@@ -2245,12 +2207,6 @@ fn mainKey(s0: State, e: Event) Out {
     if (e == .esc) {
         if (running) {
             s.phase = .interrupting;
-            if (s.queue > 0) {
-                s.queue = 0;
-                s.composer = .text;
-                s.dismissed = false;
-                s.browsing = false;
-            }
             return one(s, .interrupt);
         }
         if (s.esc_armed) {

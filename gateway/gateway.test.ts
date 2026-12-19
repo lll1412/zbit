@@ -10,7 +10,7 @@ import { start } from "./main";
 const tmp = mkdtempSync(join(tmpdir(), "zbit-gateway-"));
 let state: string, root: string, origin: string, url: string, admin: string;
 let opts: Parameters<typeof start>[0];
-let server: ReturnType<typeof start>;
+let server: Pick<ReturnType<typeof start>, "port" | "stop">;
 const env = {...process.env};
 let requests = 0;
 let finish = () => {};
@@ -187,6 +187,7 @@ test("refresh mid-stream, tabs, RPC receipts, scoped roles, terminal, fork and r
   const other = await connect();
   const copy = await other.open(fork.session_id);
   expect(copy.messages).toEqual(complete.messages);
+  expect(await other.receipt("turn/send", "original")).toEqual({state:"unknown"});
   const isolated = await connect(credential("second", {role:"controller", workspace:"two"}));
   await expect(isolated.open(sid)).rejects.toMatchObject({code:-32602});
   expect((await isolated.open()).messages).toEqual([]);
@@ -262,3 +263,137 @@ function asyncClosed(c: ZbitClient) {
   c.onDisconnect = () => closed = true;
   return () => closed;
 }
+
+// Exercise the CLI in its own process, including teardown of in-memory
+// receipts, WS connections, Unix sockets and the RPC worker on restart.
+async function restartHost() {
+  await server.stop();
+  const child = Bun.spawn([process.execPath, "--no-env-file", resolve(import.meta.dir, "main.ts"), "serve",
+    "--port", "0", "--binary", opts.binary, "--state", state, "--workspace", "one=" + root],
+    {cwd:root, stdout:"pipe", stderr:"inherit", env:{
+      PATH:process.env.PATH, HOME:process.env.HOME, ZBIT_CONFIG_DIR:process.env.ZBIT_CONFIG_DIR,
+      ZBIT_PERMISSION_MODE:process.env.ZBIT_PERMISSION_MODE, ZBIT_ENDPOINT:process.env.ZBIT_ENDPOINT,
+    }});
+  const stop = async () => {
+    child.kill("SIGTERM");
+    await child.exited;
+  };
+  try {
+    const {value} = await child.stdout.getReader().read();
+    url = new TextDecoder().decode(value).trim();
+    expect(url).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/ws$/);
+    origin = new URL(url).origin.replace("ws:", "http:");
+    server = {port:Number(new URL(url).port), stop};
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+}
+
+test("Web queue survives a host restart and a terminal can safely resume it", async () => {
+  await restartHost();
+  const c = await connect();
+  const {session_id} = await c.open();
+  const events: EventParams[] = [];
+  c.onEvent = e => events.push(e);
+  await c.send("web-prompt", "request");
+  await until(() => events.some(e => e.type === "text_delta"));
+  const turn = (await c.refresh()).active_turn_id;
+  await c.inject("held", "follow_up", turn, "inject");
+  const initial = await c.queue();
+  const id = initial.items[0].id;
+  const edited = await c.editQueue(id, initial.version, {text:"terminal-prompt", mode:"steer"}, "edit");
+  await expect(c.removeQueued(id, initial.version, "stale")).rejects.toMatchObject({code:-32010});
+  expect(await c.receipt("turn/inject", "inject")).toMatchObject({state:"queued", item_id:id});
+  expect(await c.receipt("turn/send", "inject")).toEqual({state:"unknown"});
+  const reader = await connect(credential("reader", {workspace:"one", session:session_id, role:"observer"}));
+  await reader.open(session_id);
+  expect(await reader.receipt("turn/inject", "inject")).toEqual({state:"unknown"});
+  await expect(reader.resumeQueue(edited.version)).rejects.toMatchObject({code:-32003});
+
+  await restartHost();
+  const resumed = await connect();
+  const snapshot = await resumed.open(session_id);
+  expect(snapshot.queue.paused).toBe(true);
+  expect(snapshot.queue.items).toEqual(edited.items);
+  expect(await resumed.receipt("turn/send", "request")).toMatchObject({state:"applied", turn_id:turn});
+  await resumed.send("web-prompt", "request");
+  await resumed.inject("held", "follow_up", turn, "inject");
+  await expect(resumed.resumeQueue(snapshot.queue.version)).rejects.toMatchObject({code:-32011});
+  expect(requests).toBe(1);
+
+  const active = await resumed.call<{sessions:{socket:string}[]}>("session/active");
+  const pty = Bun.spawn(["python3", "-B", resolve(import.meta.dir, "attach_test.py"), active.sessions[0].socket, "queue"],
+    {cwd:root, stdout:"ignore", stderr:"pipe"});
+  const error = await new Response(pty.stderr).text();
+  if (await pty.exited !== 0) throw new Error(error);
+  expect((await resumed.queue()).items).toEqual([]);
+  expect(await resumed.receipt("turn/inject", "inject")).toMatchObject({state:"applied", item_id:id});
+  expect(requests).toBe(2);
+}, 25000);
+
+test("review holds a follow-up across turn completion and never releases another client's stop", async () => {
+  await restartHost();
+  const c = await connect();
+  const {session_id} = await c.open();
+  const other = await connect();
+  await other.open(session_id);
+  const events: EventParams[] = [];
+  c.onEvent = e => events.push(e);
+  const mirrored: EventParams[] = [];
+  other.onEvent = e => mirrored.push(e);
+  await c.send("web-prompt");
+  await until(() => events.some(e => e.type === "text_delta"));
+  const turn = (await c.refresh()).active_turn_id;
+  await c.inject("held", "follow_up", turn);
+  const held = await c.holdQueue((await c.queue()).version, turn, "hold");
+  expect(held.held_version).toBe(held.version);
+  await expect(other.holdQueue(held.version, turn)).rejects.toMatchObject({code:-32010});
+  await until(() => [events, mirrored].every(stream => stream.filter(e => e.type === "queue_changed").length === 2));
+  finish();
+  await until(() => events.some(e => e.type === "done"));
+  expect(await other.queue()).toEqual(held);
+  const edited = await c.editQueue(held.items[0].id, held.version, {text:"terminal-prompt"});
+  expect(requests).toBe(1);
+  await other.write("turn/interrupt");
+  const stopped = await c.queue();
+  expect(stopped.held_version).toBe(0);
+  await expect(c.releaseQueue(stopped.version, edited.held_version)).rejects.toMatchObject({code:-32010});
+  expect(requests).toBe(1);
+  await other.resumeQueue(stopped.version);
+  await until(() => events.filter(e => e.type === "done").length === 2);
+  expect(requests).toBe(2);
+}, 10000);
+
+test("exact_id session reopen recovers rejected if_active receipt after gateway restart", async () => {
+  await server.stop();
+  const host = start({...opts, limit: 2});
+  const openClient = () => ZbitClient.connect("ws://127.0.0.1:" + host.port + "/ws", admin,
+    (endpoint, protocols) => new WebSocket(endpoint, {
+      headers: {Origin: "http://127.0.0.1:" + host.port, "Sec-WebSocket-Protocol": protocols.join(", ")},
+    }));
+  let sid: string;
+  try {
+    const client = await openClient();
+    sid = (await client.open()).session_id;
+    const declined = await client.write<{accepted:boolean}>("turn/inject", {
+      mode: "steer", if_active: true, text: "stale steer",
+    }, "op_idle_rej_r7");
+    expect(declined.accepted).toBe(false);
+  } finally { await host.stop(); }
+
+  const next = start({...opts, limit: 2});
+  const openNext = () => ZbitClient.connect("ws://127.0.0.1:" + next.port + "/ws", admin,
+    (endpoint, protocols) => new WebSocket(endpoint, {
+      headers: {Origin: "http://127.0.0.1:" + next.port, "Sec-WebSocket-Protocol": protocols.join(", ")},
+    }));
+  try {
+    const client2 = await openNext();
+    const view = await client2.open(sid);
+    expect(view.session_id).toBe(sid);
+    const receipt = await client2.receipt("turn/inject", "op_idle_rej_r7");
+    expect(receipt.state).toBe("rejected");
+    const client3 = await openNext();
+    await expect(client3.open("bogus_missing_id")).rejects.toMatchObject({code: -32602, message: "Unknown session"});
+  } finally { await next.stop(); }
+}, 15000);

@@ -44,7 +44,7 @@
 | 能力 | 可用范围 | 实现及核验线索 |
 |---|---|---|
 | 工作台 | 首页居中、会话输入框全宽。设置与审批使用居中遮罩。支持中英文切换、主题、时间线和光标预览。 | [面板回归](../src/tui/chrome_tests.zig) 的 `settings overlay`、`workbench modals`、`appearance: theme` |
-| 输入与队列 | `/` 和 `@` 在原输入框搜索。支持文件排除、原子删除、粘贴、草稿和排队修改。 | [面板回归](../src/tui/chrome_tests.zig) 的 `slash and reference`、`workbench: queue`，[会话](../src/agent.zig) 的 `reference exclusions` |
+| 输入与队列 | `/` 和 `@` 在原输入框搜索。支持文件排除、原子删除、粘贴、草稿和排队修改。TUI 和 Web 网关共用[持久化队列、跨重启回执和异常恢复](RPC.md#recover-the-root-queue)。 | [面板回归](../src/tui/chrome_tests.zig) 的 `slash and reference`、`workbench: queue`，[会话](../src/agent.zig) 的 `reference exclusions` |
 | 图像 | 工作区图片和支持的剪贴板导入、预览与随消息发送。显示效果取决于终端能力，图片理解取决于所选模型。 | [会话](../src/agent.zig) 的 `image validation`，[模型](../src/llm.zig) 的 `encodeDataUriBase64`，[PTY](../test/tui_pty_e2e.py) 的 `check_focus_content` |
 | 流式展示与定位 | Markdown、代码块与差异、思考和工具折叠、滚动锚点、上下文和速度指标。 | [渲染测试](../src/tui/tests.zig) 的 `StreamPacer`、`VisualRowCache`、`ScrollAnchor`，[面板回归](../src/tui/chrome_tests.zig) 的 `focus turn footer` |
 

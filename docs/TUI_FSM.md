@@ -66,15 +66,15 @@ Enumerating the full product (> 10⁹ states) is infeasible, so each run fixes t
 
 | slice | states | what varies |
 | --- | ---: | --- |
-| `main` | 56,004 | base = main (+ `child_view`), full composer / queue / focus context, all auxiliary flags |
+| `main` | 83,991 | base = main (+ `child_view`), full composer / queue / focus context, all auxiliary flags |
 | `bases` | 79,025 | every non-overlay base (`/agents`, `/rewind`, `/reconcile`, panels, pickers, wizard) entered from main |
-| `overlays` | 17,724 | every overlay + FIFO `iqueue` (`approval` / `question` queueing & promotion) over a main base |
+| `overlays` | 26,324 | every overlay + FIFO `iqueue` (`approval` / `question` queueing & promotion) over a main base |
 
 Slices are justified by the *freeze lemma* test: while an overlay or modal base is active, no key event may touch
-composer, queue, focus or stash (it fails the build on any leak). 13.3 M transitions are evaluated per run
-(5.69 M handled, 7.62 M explicit ignores across 152,753 slice states).
+composer, queue, focus or stash (it fails the build on any leak). 16.4 M transitions are evaluated per run
+(7.18 M handled, 9.26 M explicit ignores across 189,340 slice states).
 
-1. **All states reachable**: every value of `Base` (33), `Overlay` (8), `IQueue` (3), `Phase` (4), `Composer` (8), `QFocus` (3), `QAct` (3) is reached and every event is handled (non-ignored) in at least one state.
+1. **All states reachable**: every value of `Base` (33), `Overlay` (9), `IQueue` (3), `Phase` (4), `Composer` (8), `QFocus` (3), `QAct` (3) is reached and every event is handled (non-ignored) in at least one state.
 2. **Every event is explicitly handled in every state**: `step` is total, never empty, and an *ignore* leaves the state unchanged (apart from disarming the Ctrl+C / Esc prefixes). Counts are printed by the test.
 3. **No deadlock / no trap**: every non-terminal state has a non-ignored exit, and from every state Esc, Ctrl+C and environment events alone lead back to the home state (idle editing, empty composer, root view) or quit.
 4. **Modal mutual exclusion**: only one layer reacts to a key (overlay > agents > rewind > review > setup > reconcile > panel > child_view > main); everything below it is frozen.
@@ -118,7 +118,7 @@ Observations a designer can act on:
 
 ## Findings & fixes uncovered by model-based conformance
 
-* **Failed turn stranded queued follow-ups** (`rpc.zig`): `done` with `ok=false` paused the queue and left current-epoch follow-ups invisible in an idle session; fixed to return matching-epoch queued follow-ups to the composer (matching `Esc` interrupt) and reset `unknown_slash_confirm_hash` / popup dismissal flags.
+* Failed and interrupted turns preserve queued messages separately from the composer. Both layouts use the same review controls. Closing a review releases the next follow-up only when the hold is still valid. Press R to resume after a stop.
 * **Backend disconnect froze `/model` picker** (`state.zig`): `applyDisconnect` left `switching_model = true` when a model switch was in flight at EOF, causing `handleConfigPickerKey` to drop all keys except `Esc`; fixed in `applyDisconnect` with a TDD regression test.
 * **`/diff` palette command left `/diff` in draft** (`input.zig`): selecting `diff` from the focus command palette entered diff review without clearing `/diff` from the composer; fixed via `clearComposerDraft`.
 * **Bracketed paste bypassed modal/child_view guards** (`state.zig`): `insertPastedText` wrote into the root composer during diff review, image preview, and read-only `child_view`; fixed to respect `preview`, `isModalOpen()`, and `child_view.active`.
@@ -138,7 +138,7 @@ Observations a designer can act on:
       "tasks": [ {name, keys, path} ] } } }
 ```
 
-* `from`/`to` are screen-level labels (`fsm.Label`: 52 in `focus`, 43 in `classic`), not full states; `guard` describes the witness context in which the transition was observed and `witness.path` is a shortest deterministic-first event path from a named fixture root to that context.
+* `from`/`to` are screen-level labels (`fsm.Label`: 52 in `focus`, 44 in `classic`), not full states; `guard` describes the witness context in which the transition was observed and `witness.path` is a shortest deterministic-first event path from a named fixture root to that context.
 * `nondeterministic: true` marks outcomes that depend on which menu item or cursor position is active.
 * `mode: server` events must be produced by the mock backend (`server` marker), `resize` by resizing the PTY.
 * Self-loops without an effect are not listed (only counted in `state_independent_self_loops`).

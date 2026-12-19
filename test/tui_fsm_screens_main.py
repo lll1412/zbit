@@ -228,19 +228,15 @@ class Screen:
     # queue / block focus / popups -------------------------------------------
     @property
     def queue_panel(self) -> bool:
-        """Focused queue list (`qf == list`): card replacing composer in focus, or `Q[N] (...)` strip in classic."""
-        if self.layout == "focus":
-            return (
-                bool(re.search(r"^\s*Queue · .*\d+/\d+\s*$", self.text, re.M))
-                and bool(re.search(r"› #\d", self.text))
-            ) or bool(re.search(r"^\s*Q(?:ueue)?\s+\d+/\d+\s+(?:Queue|Steer|Drop)\b", self.text, re.M))
-        return bool(re.search(r"^\s*Q\[\d+\] \(", self.text, re.M))
+        """Both layouts use the same queue list and compact strip."""
+        return (
+            bool(re.search(r"^\s*Queue · .*\d+/\d+\s*$", self.text, re.M))
+            and bool(re.search(r"› #\d", self.text))
+        ) or bool(re.search(r"^\s*Q(?:ueue)?\s+\d+/\d+\s+(?:Queue|Steer|Drop)\b", self.text, re.M))
 
     @property
     def queue_edit(self) -> bool:
-        return self.layout == "focus" and bool(
-            re.search(r"Editing queue|^\s*Q(?:ueue)?\s+\d+/\d+\s+Edit\b", self.text, re.M)
-        )
+        return bool(re.search(r"Editing queue|^\s*Q(?:ueue)?\s+\d+/\d+\s+Edit\b", self.text, re.M))
 
     @property
     def block_focus(self) -> bool:

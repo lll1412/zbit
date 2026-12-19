@@ -694,7 +694,7 @@ flowchart LR
 
 | 方向 | 方法 / 通知 |
 |---|---|
-| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|messages\|turns\|snapshot\|catch_up\|unsubscribe\|fork\|compact\|context_stats\|rewind\|close`、`turn/send`（`client_op_id`、`prompt`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|state_set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`queue/list\|edit\|remove`、`jobs/list\|tail\|kill`、`ext/list\|reload`、`mcp/status\|list`、`workspace/files\|tree\|read`、`attachment/import\|preview`、`outcome/reconcile`、`session/subscribe`（`from_seq`） |
+| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|messages\|turns\|snapshot\|catch_up\|unsubscribe\|fork\|compact\|context_stats\|rewind\|close`、`turn/send`（`client_op_id`、`prompt`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|state_set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`queue/list\|edit\|remove\|hold\|resume\|receipt`、`jobs/list\|tail\|kill`、`ext/list\|reload`、`mcp/status\|list`、`workspace/files\|tree\|read`、`attachment/import\|preview`、`outcome/reconcile`、`session/subscribe`（`from_seq`） |
 | 核心 → 前端（通知） | `event` 包含 `seq`、`branch_generation` 和事件数据。已实现 `turn_started`、`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start`、`tool_end`、`todo_updated`、`approval_required`、`approval_resolved`、`question_required`、`question_resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done`。启用会话树能力后可接收子代理事件。`ui_resource` 仍属规划。 |
 
 **原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, state, pending_approvals, pending_questions }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
@@ -703,8 +703,9 @@ flowchart LR
 
 > 注：本节包含阶段 2 审计冻结的目标 RPC 契约；在阶段 2 修复合入前，`aa01287` 基线中 `session/resume` 锁冲突仍映射为 `-32003`、提权 `allow_session` 仅抑制缓存而未拒绝、物理还原与手动 `session/compact` 仅校验 `isTurnActive()`。
 
-- `session/new` 与 `session/resume` 仅在无排队命令、无执行中命令、无活跃后台任务时切换（否则返回 `-32011` `session_busy`）。按目标契约，`session/resume` 遭遇目标 WAL `flock` 冲突时应返回 `-32008`（`session_locked`，`aa01287` 基线暂返回 `-32003`）。成功后废弃旧订阅、临时状态、操作回执及已结束任务。任务和订阅编号不复用。收到 `done` 时，对应命令已释放轮次状态锁。
-- `SubscriptionHub` 的事件回放与操作结果各有 4,096 项和 8 MiB 两个上限。任一上限触发时按插入顺序回收。旧游标无法补齐或请求携带过期的 `branch_generation` 时返回 `-32010`（`stale_branch_gen`）。客户端重新调用 `initialize`、读取会话历史，并以 `snapshot_at_seq` 重新订阅。
+- `session/new` 与 `session/resume` 仅在无排队命令、无执行中命令、无活跃后台任务时切换（否则返回 `-32011` `session_busy`）。按目标契约，`session/resume` 遭遇目标 WAL `flock` 冲突时应返回 `-32008`（`session_locked`，`aa01287` 基线暂返回 `-32003`）。成功后废弃旧订阅、临时状态、进程内回执及已结束任务。目标会话从 WAL 重建队列和持久回执。任务和订阅编号不复用。收到 `done` 时，对应命令已释放轮次状态锁。
+- 根会话用户队列由后端管理。`queue_change` 同步落盘后才确认。普通消息在 `turn_accepted` 中用队列 ID 原子出队，插话通过 `queue_steer` 同时提交内容和出队标记。回放按原顺序重建消息和回执，切换分支时保留去重保护，独立分叉清空回执。恢复规则见 [RPC](RPC.md#recover-the-root-queue)。
+- `SubscriptionHub` 的事件回放与进程内操作结果各有 4,096 项和 8 MiB 两个上限。任一上限触发时按插入顺序回收。旧游标无法补齐或请求携带过期的 `branch_generation` 时返回 `-32010`（`stale_branch_gen`）。客户端重新调用 `initialize`、读取会话历史，并以 `snapshot_at_seq` 重新订阅。
 - 操作结果回收后保留 ID 摘要，命中时拒绝重复执行。每个会话最多记录 65,536 个操作 ID。过期重试和用尽额度后的新 ID 返回 `-32012`。此时先核实执行结果，切勿换 ID 盲目重发。该机制只针对当前会话在进程内保留的操作。
 - 审批决定与它的事件序号一起记录；按目标契约，对提权（escalation）审批传入 `allow_session` 时，服务端 RPC（`approval/respond` 与 `approval/resolve`）必须返回 `-32602`（`invalid_params`）并保持待决状态（`aa01287` 基线暂放行单次并抑制缓存）。重复响应复用第一次决定，备注或事件分配失败时保持待决。普通回退和分支恢复先准备历史与段存储，再追加日志，最后提交内存状态。文件恢复仍按单个文件保证原子替换。
 - 活动状态守卫（`-32011` `session_busy`）：父轮次活跃时拒绝任何 `session/rewind`、`session/compact`、`session/new` 与 `session/resume`；按目标契约，存在任何活跃会话树工作（`hasActiveTreeWork()`：活跃作业、运行/等待中子代理、未完成派发轮次或活跃后代）时，同样以 `-32011` 拒绝物理文件还原（`restore_files=true` / `files_only=true`）与手动 `session/compact`（纯逻辑分支回退 `restore_files=false` 在父轮次空闲时允许，见 §3.9；`aa01287` 基线暂仅校验 `isTurnActive()`）。
@@ -1434,7 +1435,7 @@ zig build -Doptimize=ReleaseFast       # 生产构建
 - A7 通知：`tui.notify = auto|osc9|bell|off`，启用 CSI ?1004 焦点上报，仅在终端失焦时于回合结束/approval/question/错误时发送（auto=OSC 9+BEL）。
 - A8 `Ctrl+P` 配置面板：model/provider 行不再随 ←/→ 变化，`Enter` 打开选择器；所有修改给出明确提示（`shimmer: off`、`model → <id>`、`view: verbose`）。
 - A9 `system` 主题（默认）：OSC 11 返回前继承终端前景和背景，收到回复后根据实际背景选择明暗配色，画布继续跟随终端。
-- A10 `Alt+Enter`：运行中且 composer 非空时以非默认队列模式发送（steer↔follow_up），否则仍为换行；运行中 `Esc` 中断并把仍排队的 follow_up 放回 composer（草稿在前，空行连接）；`Ctrl+Q` 队列编辑保留。
+- A10 `Alt+Enter`：运行中且 composer 非空时以非默认队列模式发送（steer↔follow_up），否则仍为换行；运行中 `Esc` 中断后保留已确认的待发消息。用 `Ctrl+Q` 核对，`F` 将过期插话改为排队，`R` 继续。
 - A11 窄宽适配：面板页脚、弹窗、提示按宽度降级。
 
 **B 组（协议联动）**：B1 `tool_end` 增补 duration/exit/output 统计与 `display`；B2 审批面板显示 diff/完整命令预览，`t` 切换 unified/split（≥120 列默认 split），`f` 全屏预览（↑↓/PgUp/PgDn 滚动，`Esc`/`f` 退出），y/a/n/d/Enter/Esc 不变（`src/tui/diff.zig` 负责布局与词级高亮）；B3 `todo_updated` 事件 → composer 上方 pill 行 `☐ d/t · 当前项` + `⧗ N queued · Ctrl+Q`（按宽度降级）及 `Ctrl+P` 状态页 `── Plan ──`。协议字段见 §10.10。

@@ -260,7 +260,7 @@ def run_live_workflow_at_size(base_url: str, live_model: str, models: list[str],
         assert_clean_glyphs(p, "post-allow idle")
         step_times["c_tool_approval"] = round(time.monotonic() - t0, 2)
 
-        # (d) Queue a follow-up mid-stream + `Esc` interrupt back to idle (queue returns to composer).
+        # (d) Queue a follow-up mid-stream + `Esc` interrupt back to idle (queue remains paused).
         t0 = time.monotonic()
         p.write(b"/thinking high\r")
         p.drain(0.3)
@@ -281,13 +281,13 @@ def run_live_workflow_at_size(base_url: str, live_model: str, models: list[str],
         wait_turn_idle(p, timeout=20.0, desc="idle after Esc interrupt")
         after_int = p.screen.full_text()
         assert_clean_glyphs(p, "post-interrupt idle")
-        assert "1 queued" not in after_int, f"Queue pill should clear after interrupt return:\n{after_int}"
-        assert "queued_live_followup" in after_int, (
-            f"Queued follow-up must return to composer on interrupt:\n{after_int}"
-        )
-        # Clear the returned composer draft so `/rewind` can run cleanly.
-        p.write(CTRL_U)
-        p.wait_for(lambda s: "queued_live_followup" not in s.full_text(), timeout=5.0, desc="composer cleared")
+        assert "1 queued" in after_int, f"Missing paused queue:\n{after_int}"
+        p.write(b"\x11")
+        p.wait_for(lambda s: "queued_live_followup" in s.full_text(), timeout=5.0, desc="paused queue review")
+        # Remove the pending message before rewinding.
+        p.write(b"\x1b[3~\r")
+        p.wait_for(lambda s: "queued_live_followup" not in s.full_text() and "1 queued" not in s.full_text(),
+                   timeout=5.0, desc="queue cleared")
         step_times["d_queue_interrupt"] = round(time.monotonic() - t0, 2)
 
         # (e) Multi-turn `/rewind` across live turns + clean double-Ctrl+C teardown.
