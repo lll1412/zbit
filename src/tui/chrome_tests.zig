@@ -6199,7 +6199,7 @@ test "interrupt drains usage and distinct calls sharing an ID without replaying 
     try std.testing.expectEqual(80, h.state.session_total_cached_tokens);
     try std.testing.expectEqual(10, h.state.session_total_completion_tokens);
     try h.render();
-    try std.testing.expect(try h.screenHas("■ 已停止"));
+    try std.testing.expect(try h.screenHas("■ 已停止") and try h.screenHas("2 次工具调用"));
 }
 
 test "an empty final assistant entry still restores the confirmed receipt" {
@@ -6419,10 +6419,26 @@ test "a steer acknowledgement moves keyboard inspection to the shared header bel
     try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
     try h.render();
     const key = st.focus_key orelse return error.MissingStep;
+    try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try h.render();
+    try std.testing.expect(st.isModalOpen());
     try steerAck(&h, true);
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
     try h.render();
     try std.testing.expect(st.focus_key == key and !st.auto_scroll);
     try std.testing.expect(try h.screenHas("continue"));
+    // Scroll into the text above the new prompt with its header still in
+    // view. New lines may change the cache, not the chosen reading position.
+    for (0..42) |_| try st.md.feedReply(a, "answer\n");
+    try h.render();
+    st.timeline_vp.scroll_offset -|= 3;
+    try h.render();
+    const offset = st.timeline_vp.scroll_offset;
+    try st.md.feedReply(a, "more\n");
+    try h.render();
+    try std.testing.expectEqual(offset, st.timeline_vp.scroll_offset);
+    try std.testing.expect(st.focus_key == key);
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try h.render();
     try std.testing.expect(st.foldOverride(key) == false and st.focus_key == key);
@@ -6463,6 +6479,43 @@ test "a retry with no children keeps inspection and never queues the draft" {
     try std.testing.expect(st.foldOverride(key) == false);
     try press(&h, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expect(st.auto_scroll and st.focus_key == null);
+}
+
+test "inspecting an empty retry stays bound to the earlier prompt when a queued turn starts" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "queued.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 78, 26);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    try st.md.appendUserMessage(a, "first");
+    st.beginMetrics();
+    st.is_running = true;
+    st.md.markAttemptBoundary();
+    try st.md.feedThinking(a, "remove this\n");
+    try st.queue.enqueueWithEpoch(a, "queued", .follow_up, st.session_epoch);
+    try state_mod.insertSanitizedText(a, st, "unsent");
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    const key = st.focus_key orelse return error.MissingStep;
+    st.md.discardCurrentAttempt(a);
+    try st.md.feedReply(a, "plain answer");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    st.is_running = false;
+    try rpc.resumeQueue(a, &h.client, st);
+    try h.render();
+    try std.testing.expect(st.md.turn_starts.items.len == 2 and st.focus_key == key);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("unsent", st.composer.items);
+    try std.testing.expect(st.focus_key == key);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.auto_scroll);
 }
 
 test "a live turn accepts one cell of jitter on its own header, never a drag or another target" {
@@ -6549,6 +6602,42 @@ test "live details that grow after opening keep their header reachable until col
         try std.testing.expectEqual(header, try locate(&h, "思考中 ▸ next"));
         try std.testing.expect(st.auto_scroll and !try h.screenHas("first"));
     }
+}
+
+test "mouse to keyboard disclosure preserves follow and double toggles never flash details" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 64, 24);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "check");
+    st.beginMetrics();
+    st.is_running = true;
+    try st.md.feedThinking(a, "first\nsecond");
+    try h.render();
+    const toggle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    try press(&h, toggle);
+    try press(&h, toggle);
+    try h.render();
+    try std.testing.expect(st.fold_motion == null and !try h.screenHas("first"));
+    const header = try locate(&h, "思考中 ▸");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    st.md.clock_override_ms = 360;
+    try h.render();
+    try std.testing.expect(st.row_cache.follow_after_fold and !st.auto_scroll);
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    st.md.clock_override_ms = 650;
+    for (0..48) |_| try st.md.feedReply(a, "line\n");
+    try st.md.feedReply(a, "follow me");
+    try h.render();
+    try std.testing.expect(st.auto_scroll and try h.screenHas("follow me"));
 }
 
 test "a cached prompt gains its first grouped step without creating empty controls in other presets" {
@@ -6662,6 +6751,10 @@ test "a narrow summary keeps elapsed time and one tool call in both languages" {
         try st.md.finalizeIncompleteTurn(a, .completed);
         try h.render();
         try std.testing.expect(try h.screenHas(if (en) "Took 1.2s · 1 call" else "用时 1.2s · 工具 1"));
+        st.md.currentMetrics().?.outcome = .failed;
+        try h.render();
+        try std.testing.expect(try h.screenHas(if (en) "Turn failed" else "本轮出错"));
+        try std.testing.expect(try h.screenHas("×1"));
     }
 }
 

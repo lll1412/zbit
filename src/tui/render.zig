@@ -428,15 +428,25 @@ fn turnSummary(fa: std.mem.Allocator, lang: theme.Language, m: *const md_mod.Tur
     else
         try lang.print(fa, "{d} tool calls", "{d} 次工具调用", .{count});
     var buf: [32]u8 = undefined;
-    const label = if (m.elapsed_ms) |ms|
-        try lang.print(fa, "Took {s}", "用时 {s}", .{try turnDuration(fa, &buf, ms)})
-    else if (calls.len > 0) calls else lang.text("Time not recorded", "未记录用时");
+    const outcome = m.outcome.?;
+    const label = switch (outcome) {
+        .completed => if (m.elapsed_ms) |ms|
+            try lang.print(fa, "Took {s}", "用时 {s}", .{try turnDuration(fa, &buf, ms)})
+        else if (calls.len > 0) calls else lang.text("Time not recorded", "未记录用时"),
+        .failed => lang.text("Turn failed", "本轮出错"),
+        .interrupted => lang.text("Stopped", "已停止"),
+    };
     return .{
         .kind = .summary,
         .tool_count = count,
-        .symbol = Glyph.done,
+        .symbol = switch (outcome) {
+            .completed => Glyph.done,
+            .failed => Glyph.failed,
+            .interrupted => "■",
+        },
+        .failed = outcome == .failed,
         .label = label,
-        .detail = if (count > 0 and m.elapsed_ms != null) try fa.print("· {s}", .{calls}) else "",
+        .detail = if (count > 0 and (outcome != .completed or m.elapsed_ms != null)) try fa.print("· {s}", .{calls}) else "",
     };
 }
 
@@ -452,11 +462,7 @@ fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.
     const working: LiveStep = .{ .label = lang.text("Working", "处理中") };
     switch (state.turnPhase(m)) {
         .stopping => return .{ .label = lang.text("Stopping", "正在停止") },
-        .ended => return switch (m.outcome.?) {
-            .completed => try turnSummary(fa, lang, m),
-            .failed => .{ .label = lang.text("Turn failed", "本轮出错"), .symbol = Glyph.failed, .failed = true },
-            .interrupted => .{ .label = lang.text("Stopped", "已停止"), .symbol = "■" },
-        },
+        .ended => return try turnSummary(fa, lang, m),
         .waiting => {
             if (state.pending_approval) |*pa| {
                 const action = md_mod.toolAction(lang, pa.toolName());
@@ -609,8 +615,9 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
     const active = vr.is_active or (live != null and symbol == null);
     const expandable = vr.vkind == .turn_progress and vr.fold_key != null;
     const summary = live != null and live.?.kind == .summary;
+    const caret_first = summary and std.mem.eql(u8, symbol orelse "", Glyph.done);
     const caret: []const u8 = if (vr.fold_is_folded) "▸" else "▾";
-    const glyph: []const u8 = if (expandable and summary)
+    const glyph: []const u8 = if (expandable and caret_first)
         caret
     else if (symbol) |mark|
         mark
@@ -630,7 +637,7 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
     var detail_x = text_x +| win.gwidth(label) +| 1;
     // Keep the spinner in place and the caret beside the action, independent
     // of the length of the streaming preview. The whole row is clickable.
-    if (expandable and !summary and detail_x < width) {
+    if (expandable and !caret_first and detail_x < width) {
         _ = win.printSegment(.{ .text = caret, .style = muted }, .{ .col_offset = detail_x, .wrap = .none });
         detail_x +|= 2;
     }
@@ -1702,6 +1709,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         tl_cache.setRoomy(roomy);
+        const prev_turns = tl_cache.total_turns;
         const prev_misses = tl_cache.misses;
         const prev_tail_gen = tl_cache.tail_generation;
         const prev_tail_tenth = tl_cache.tail_working_tenth;
@@ -1770,16 +1778,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         const cache_rebuilt = tl_cache.misses != prev_misses;
-        const focused_prompt = if (is_root_tl and inspecting) layout.focusedProgressSource(state) else null;
-        if (cache_rebuilt and focused_prompt != null and focused_prompt != state.focus_key) {
-            // The new prompt now owns the shared disclosure. Mouse anchors
-            // and inspection of unrelated steps stay on their own source.
-            if (tl_anchor.*) |*anchor| {
-                anchor.block_id = focused_prompt.?;
-                anchor.turn_id = layout.turnMetaAt(tl_cache, tl_cache.total_turns).turn_id;
-                anchor.source_offset = 0;
-            }
-        }
+        if (is_root_tl and cache_rebuilt) layout.anchorNewSteer(state, prev_turns);
         const tail_rebuilt = (tl_cache.tail_generation != prev_tail_gen) or
             (tl_cache.tail_working_tenth != prev_tail_tenth) or
             (tl_cache.tail_valid != prev_tail_valid) or
@@ -2176,7 +2175,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }
             if (state.focus_layout) paintFoldTree(body, tokens, vr, row, marker_x, marked_w);
             if (inspecting and !vr.no_focus and (vr.fold_key == state.focus_key or
-                (vr.vkind == .turn_progress and vr.source_id == focused_prompt)))
+                (is_root_tl and vr.vkind == .turn_progress and layout.ownsProgressFocus(state, vr.turn_num))))
             {
                 inspection.visible = true;
                 if (vr.fold_key != null) inspection.folded = vr.fold_is_folded;

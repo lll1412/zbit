@@ -1515,15 +1515,31 @@ fn promptSource(md: *const md_mod.MarkdownStreamState, number: usize) u64 {
     return makeFoldKey(2, lineStableId(&md.lines.items[start], start));
 }
 
-// A steer moves the keyboard stop to a new prompt. A retry can temporarily
-// remove every child. Neither action transfers Enter to the composer.
-pub fn focusedProgressSource(state: *const TuiAppState) ?u64 {
-    const key = state.focus_key orelse return null;
+// A retry can temporarily remove every child. Retain the already selected
+// prompt even if another turn has since started, without adding a new stop.
+pub fn ownsProgressFocus(state: *const TuiAppState, number: usize) bool {
+    const key = state.focus_key orelse return false;
     const md = &state.md;
-    const number = md.turn_starts.items.len;
-    const m = md.metricsFor(number) orelse return null;
-    if (!state.focus_layout or !m.hasProgress() or key != promptSource(md, firstPrompt(md, number))) return null;
-    return promptSource(md, number);
+    const m = md.metricsFor(number) orelse return false;
+    return state.focus_layout and m.hasProgress() and key == promptSource(md, firstPrompt(md, number));
+}
+
+// A steer moves the keyboard stop exactly once, even behind an overlay or
+// when the next queued turn arrives before paint. Subsequent stream frames
+// must respect the user's scroll anchor instead of reselecting the header.
+pub fn anchorNewSteer(state: *TuiAppState, previous_turns: usize) void {
+    if (state.focus_key == null) return;
+    const anchor = &(state.scroll_anchor orelse return);
+    const md = &state.md;
+    var n = md.turn_starts.items.len;
+    while (n > previous_turns) : (n -= 1) {
+        const m = md.metricsFor(n) orelse continue;
+        if (!m.continues_previous or !ownsProgressFocus(state, n)) continue;
+        anchor.block_id = promptSource(md, n);
+        anchor.turn_id = turnMetaAt(&state.row_cache, n).turn_id;
+        anchor.source_offset = 0;
+        return;
+    }
 }
 
 fn progressKey(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, t: TurnSlice) ?u64 {
@@ -3508,7 +3524,11 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
             return true;
         }
     }
-    return focusedProgressSource(state) != null;
+    // A temporarily empty header is still the target of Enter.
+    for (state.md.turn_starts.items, 1..) |_, n| {
+        if (ownsProgressFocus(state, n)) return true;
+    }
+    return false;
 }
 
 // Only the visible disclosure moves. The expanded layout and its source ids
@@ -3535,6 +3555,9 @@ fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
         // Reverse from the last frame the user actually saw, even if the
         // terminal delivered the click between two scheduled frames.
         const reversing = old != null and old.?.key == key;
+        // A second toggle in the same input batch cancels a transition
+        // that never painted. The cached row is still the starting state.
+        if (reversing and old.?.painted_rows == null and opening != old.?.opening) return;
         if (!reversing and opening != row.fold_is_folded) continue;
         state.fold_motion = .{
             .key = key,

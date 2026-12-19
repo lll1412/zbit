@@ -3749,7 +3749,10 @@ fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vax
     const go_up = key.matches(vaxis.Key.up, .{ .alt = true });
     if (go_up or key.matches(vaxis.Key.down, .{ .alt = true })) {
         if (state.completingDraft()) return true;
-        if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll;
+        // A mouse disclosure can be temporarily holding the live header.
+        // Keyboard inspection inherits its pending return to the tail.
+        if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll or
+            (state.focus_layout and state.row_cache.follow_after_fold);
         if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setFeedback(.transient, state.language().text("No foldable blocks", "没有可折叠的内容"));
         return true;
     }
