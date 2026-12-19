@@ -316,7 +316,7 @@ export class Peer implements Listener {
     if (method === "initialize") return {
       protocol_version: 1, schema_ver: 1, role: grant.role, workspace: grant.workspace,
       session_id: grant.session, tools: opts.tools, max_frame_bytes: maxFrame,
-      capabilities: {session_tree: true, session_snapshot: true, jobs_tail: true, queue: true, target_guard: true},
+      capabilities: {session_tree: true, session_snapshot: true, jobs_tail: true, queue: true, durable_queue: true, target_guard: true},
     };
     if (method === "workspace/list") return { workspaces: [grant.workspace], role: grant.role };
     if (method === "session/active") return { sessions: this.pool.active(grant).map(w =>
@@ -379,7 +379,7 @@ export class Peer implements Listener {
       requireThat([p.turn_idx, p.restore_seq].filter(x => x !== undefined).length === 1 &&
         Number.isSafeInteger(p.turn_idx ?? p.restore_seq) && (p.turn_idx ?? p.restore_seq) >= 0, "Expected a rewind target");
     }
-    if (method === "turn/send" || method === "turn/inject" || method === "queue/edit") {
+    if (method === "turn/send" || method === "turn/inject" || (method === "queue/edit" && p.text !== undefined)) {
       const text = method === "turn/send" ? p.prompt : p.text;
       requireThat(typeof text === "string" && Buffer.byteLength(text) <= 256 * 1024, "Invalid message or too large");
     }
@@ -427,14 +427,17 @@ export class Peer implements Listener {
       requireThat(allowed.has(p.session_id), "Unknown child");
     }
     requireThat(!this.closed, "Detached");
-    if (!write) delete p.client_op_id;
-    else if (p.client_op_id !== undefined) {
-      requireThat(typeof p.client_op_id === "string" && namePattern.test(p.client_op_id), "Invalid operation ID");
-      // Scope retries to one issuer and method. Keep the client-supplied ID
-      // as the suffix so reconnecting pages can match a live turn to a draft.
-      const prefix = createHash("sha256").update(this.principal + "\0" + method).digest("hex").slice(0, 24);
-      p.client_op_id = prefix + "." + p.client_op_id;
+    const scopeOperation = (name: string, id: unknown) => {
+      requireThat(typeof id === "string" && namePattern.test(id), "Invalid operation ID");
+      const prefix = createHash("sha256").update(this.principal + "\0" + name).digest("hex").slice(0, 24);
+      return prefix + "." + id;
+    };
+    if (method === "queue/receipt") {
+      requireThat(["turn/send","turn/inject","turn/interrupt","queue/edit","queue/remove","queue/hold","queue/resume"].includes(p.method), "Invalid receipt method");
+      p.operation_id = scopeOperation(p.method, p.operation_id);
     }
+    if (!write) delete p.client_op_id;
+    else if (p.client_op_id !== undefined) p.client_op_id = scopeOperation(method, p.client_op_id);
     return w.call(method, p);
   }
 }

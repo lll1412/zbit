@@ -902,6 +902,7 @@ class ScenarioMock:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.chat_requests: list[str] = []  # last-user text of every chat request
+        self.last_messages: list[dict] = []
         self.active_streams = 0
         self.disconnects = 0  # streams the client closed on us
         self.completed = 0
@@ -997,6 +998,7 @@ class ScenarioMock:
                         break
                 with mock.lock:
                     mock.chat_requests.append(user)
+                    mock.last_messages = msgs
                 if mock.fail_status:
                     return self._json(mock.fail_status, {"error": {"message": "refused"}})
                 if "http500" in user:

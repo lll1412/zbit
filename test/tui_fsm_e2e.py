@@ -70,7 +70,7 @@ BASELINE_PTY_INVENTORY = {
     },
     "uncovered_behaviours_added_in_scenarios": [
         "Esc and single-Ctrl+C streaming cancellation + hanging stream abort",
-        "Running follow-up queue + queue return on interrupt/failure",
+        "Durable follow-up queue + review on interrupt/failure",
         "Resize storms during live SSE streaming and across 40-col narrow PTY",
         "Large (300-line) and in-flight bracketed paste without premature submit",
         "Mid-stream upstream TCP drop and HTTP 500 error recovery",
@@ -214,14 +214,49 @@ def sc_queue_while_running(h: Harness, mock: ScenarioMock, cols: int, rows: int)
         send(p, "queued msg")
         see(p, "1 queued")
         assert mock.chat_requests == ["slow queue"], "queued input must not be sent while a turn is running"
-        p.write(ESC)  # interrupt: queue is returned to the composer
-        see(p, "queued msg")
+        p.write(ESC)
         see(p, "interrupted")
         wait_idle(p)
+        see(p, "1 queued")
+        p.write(b"\x11")
+        see(p, "queued msg")
+        p.write(b"\r")
+        see(p, "Edit")
+        p.write(b" edited\r")
+        see(p, "queued msg edited")
+        p.drain(0.2)
+        p.write(b"\x1b[3~\r")
+        not_see(p, "queued msg")
+        not_see(p, "1 queued")
         assert mock.chat_requests == ["slow queue"]
 
 
-def sc_queue_returned_on_error(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+def sc_queue_hold_edit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "ctl review")
+        wait_until(lambda: mock.ctl_open == 1, desc="controllable stream open")
+        send(p, "held")
+        see(p, "1 queued")
+        p.write(b"\x11")
+        see(p, "held")
+        p.write(b"\r")
+        see(p, "Edit")
+        mock.push("text", "ending")
+        mock.push("done")
+        see(p, "ending")
+        p.drain(0.15)
+        assert mock.chat_requests == ["ctl review"], mock.chat_requests
+        p.write(b" edited\r")
+        see(p, "held edited")
+        p.drain(0.15)
+        p.write(ESC)
+        see(p, "REPLY[held edited]")
+        wait_idle(p)
+        assert mock.chat_requests == ["ctl review", "held edited"], mock.chat_requests
+
+
+def sc_queue_paused_on_error(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
     with h.session(cols, rows) as p:
         wait_ready(p)
         send(p, "ctl errqueue")
@@ -231,13 +266,14 @@ def sc_queue_returned_on_error(h: Harness, mock: ScenarioMock, cols: int, rows: 
         mock.push("drop")  # fail the running turn fast without waiting on exponential backoff
         see(p, "[error]", timeout=15.0)
         wait_idle(p, timeout=15.0)
-        assert "queued_after_fail" in txt(p), f"queued follow-up not returned to composer:\n{txt(p)}"
-        assert "1 queued" not in txt(p), txt(p)
+        see(p, "1 queued")
+        p.write(b"\x11")
+        see(p, "queued_after_fail")
         assert all(r == "ctl errqueue" for r in mock.chat_requests), (
             f"queued follow-up must not auto-send on failed turn: {mock.chat_requests}"
         )
         mock.fail_status = 0
-        p.write(b"\r")  # returned draft in composer can be submitted directly
+        p.write(b"r")  # resume only after review
         see(p, "REPLY[queued_after_fail]", timeout=10.0)
         wait_idle(p)
 
@@ -655,7 +691,7 @@ def sc_unicode_input(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> No
 
 SCENARIOS = [
     sc_startup_idle, sc_send_reply, sc_cancel_esc, sc_cancel_ctrl_c, sc_cancel_hang,
-    sc_queue_while_running, sc_queue_returned_on_error, sc_resize_storm_idle, sc_resize_during_stream,
+    sc_queue_while_running, sc_queue_hold_edit, sc_queue_paused_on_error, sc_resize_storm_idle, sc_resize_during_stream,
     sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
     sc_tool_approve, sc_tool_deny, sc_tool_deny_note, sc_question_other, sc_diff_review,
     sc_overlays, sc_scroll_big, sc_thinking, sc_turn_anchor, sc_turn_spacing, sc_turn_controls, sc_double_ctrl_c_exit, sc_unicode_input,

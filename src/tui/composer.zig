@@ -709,6 +709,7 @@ pub const QueueItemMode = enum {
 };
 
 pub const QueueItem = struct {
+    server_id: u64 = 0,
     text: []u8, // owned by RunningQueue
     mode: QueueItemMode = .follow_up,
     session_epoch: u64 = 0,

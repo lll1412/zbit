@@ -456,6 +456,11 @@ class Driver:
         ev = self.events[event_id]
         kind = ev["kind"]
         if kind in ("key", "composite"):
+            # A dropped stream fails its internal retries fast. The next
+            # explicit resume has a working provider again.
+            if event_id == "ch_r" and self.mock.fail_status == 400:
+                self.p.wait_for(lambda s: "R resume" in s.full_text(), timeout=5.0, desc="queue paused after failed retries")
+                self.mock.fail_status = 0
             if self.hold_attachment and event_id == "ctrl_v":
                 self.hold_file.write_text("1")
             if target_state == "setup_checking" and event_id == "enter":

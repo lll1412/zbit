@@ -39,6 +39,8 @@ pub const WalRecordKind = enum(u8) {
     input_applied = 13,
     subagent_spawned = 14,
     subagent_report = 15,
+    queue_change = 16,
+    queue_steer = 17,
 };
 
 pub const WalRecord = struct {
@@ -582,6 +584,8 @@ pub fn parseSessionMetaIsChild(payload_json: []const u8) bool {
 }
 
 pub const WalWriter = struct {
+    // RPC queue updates may arrive while the actor commits a model step.
+    write_mutex: std.Io.Mutex = .init,
     file: std.Io.File,
     parent_dir: std.Io.Dir,
     next_seq: u64 = 1,
@@ -636,6 +640,8 @@ pub const WalWriter = struct {
 
     /// Group-Commit 批写接口：在临时缓冲完成全部 CRC32+JSON 编码，单次写+单次 fdatasync 落盘，失败则毒化 writer 且不推进状态。
     pub fn appendBatchFsync(self: *WalWriter, io: std.Io, gpa: std.mem.Allocator, records: []const WalRecord) !u64 {
+        self.write_mutex.lockUncancelable(io);
+        defer self.write_mutex.unlock(io);
         if (self.poisoned) return error.WalPoisoned;
         if (records.len == 0) return self.next_seq -| 1;
 
@@ -670,6 +676,9 @@ pub const WalWriter = struct {
         }
 
         const staged = batch_w.written();
+        // Never acknowledge a commit that would make the session too large
+        // for the verified recovery reader.
+        if (staged.len > BlobStore.max_wal_scan_bytes -| self.offset) return error.WalFull;
         self.file.writePositionalAll(io, staged, self.offset) catch |err| {
             self.poisoned = true;
             return err;
@@ -1287,7 +1296,7 @@ pub fn collectRestorableBranches(alloc: std.mem.Allocator, recs: []const WalReco
     var cur_gen: u32 = 0;
     for (recs, 0..) |rec, idx| {
         switch (rec.kind) {
-            .turn_accepted, .step_assistant, .tool_committed => {
+            .turn_accepted, .queue_steer, .step_assistant, .tool_committed => {
                 try active_idxs.append(alloc, idx);
                 cur_gen = rec.branch_generation;
             },
@@ -3162,6 +3171,14 @@ fn parseWalBytesForSessionIndex(
         if (rec.kind == .session_meta and parseSessionMetaIsChild(rec.payload_json)) {
             is_child_session = true;
         }
+        // An acknowledged first prompt can be the only complete WAL record
+        // after a crash. Make that session discoverable even at zero turns.
+        if (rec.kind == .queue_change and !ever_accepted_turn) {
+            if (try parseJsonStringFieldAlloc(alloc, rec.payload_json, "text")) |text| {
+                ever_accepted_turn = true;
+                fallback_title = text;
+            }
+        }
         if (rec.kind == .turn_accepted) {
             ever_accepted_turn = true;
             if (fallback_title == null) {
@@ -3232,7 +3249,7 @@ fn computeActiveWalRecordIndicesDepth(
     for (recs, 0..) |rec, idx| {
         if (rec.seq > max_seq) break;
         switch (rec.kind) {
-            .turn_accepted, .step_assistant, .tool_committed, .compaction_checkpoint => {
+            .turn_accepted, .queue_steer, .step_assistant, .tool_committed, .compaction_checkpoint => {
                 try active.append(alloc, idx);
             },
             .branch_fork => {

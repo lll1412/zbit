@@ -5230,9 +5230,8 @@ test "a later turn can fail before start without reopening the completed respons
     try std.testing.expectEqual(count, st.md.lines.items.len);
     try std.testing.expectEqual(8, st.md.last_done_turn);
     try std.testing.expect(st.queue_auto_paused and !st.queue_waiting and !st.queue.focused);
-    try std.testing.expectEqual(0, st.queue.items.items.len);
-    try std.testing.expectEqualStrings("second steer\n\ndo not send this", st.composer.items);
-    st.clearComposerDraft(a);
+    try std.testing.expectEqual(2, st.queue.items.items.len);
+    try std.testing.expectEqualStrings("", st.composer.items);
     try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
     try std.testing.expectEqualStrings(follow_up, st.composer.items);
 }
@@ -5521,11 +5520,12 @@ test "steer recovery: failed write during delivery leaves unsent instructions in
             \\{"type":"done","ok":true,"turn_id":7}
         );
         try steerAck(&h, accepted);
-        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A", st.composer.items);
+        if (!accepted) try std.testing.expectEqual(2, st.queue.items.items.len);
         try std.testing.expect(st.req_turn_inject == null and st.pending_steers.items.items.len == 0);
         try std.testing.expectEqual(@as(usize, if (accepted) 2 else 1), st.md.turn_count);
         try state_mod.applyDisconnect(a, st);
-        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A", st.composer.items);
     }
 }
 
@@ -5551,8 +5551,9 @@ test "steer recovery: a failed turn returns declined instructions before ordinar
             \\{"type":"done","ok":false,"turn_id":7,"err_msg":"failed"}
         );
         if (!ack_first) try steerAckId(&h, id, false);
-        try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
-        try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+        try std.testing.expectEqualStrings("A", st.composer.items);
+        try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 1);
+        try std.testing.expectEqualStrings("B", st.queue.items.items[0].text);
         try std.testing.expect(st.queue_auto_paused and st.req_turn_send == null);
     }
 }
@@ -5819,8 +5820,9 @@ test "steer recovery: a stop before start restores mixed input in order and send
             try uxEvent(&h,
                 \\{"type":"done","turn_id":3,"ok":false,"err_msg":"interrupted"}
             );
-            try std.testing.expectEqualStrings("A\n\nB", st.composer.items);
-            try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 0);
+            try std.testing.expectEqualStrings("A", st.composer.items);
+            try std.testing.expect(st.pending_steers.items.items.len == 0 and st.queue.items.items.len == 1);
+            try std.testing.expectEqualStrings("B", st.queue.items.items[0].text);
             const wire = try tmp.dir.readFileAlloc(std.testing.io, "stop.ndjson", a, .limited(8192));
             defer a.free(wire);
             try std.testing.expectEqual(@as(usize, @intFromBool(whole or targeted)), std.mem.count(u8, wire, "turn/interrupt"));
@@ -5851,7 +5853,9 @@ test "steer recovery: a queued draft follows only unconfirmed instructions after
         try uxEvent(&h,
             \\{"type":"done","turn_id":7,"ok":true}
         );
-        try std.testing.expectEqualStrings(if (accepted) "B\n\nC" else "A\n\nB\n\nC", st.composer.items);
+        try std.testing.expectEqualStrings(if (accepted) "B" else "A\n\nB", st.composer.items);
+        try std.testing.expectEqual(@as(usize, 1), st.queue.items.items.len);
+        try std.testing.expectEqualStrings("C", st.queue.items.items[0].text);
         try std.testing.expect(st.req_turn_inject == null and st.req_turn_send == null);
     }
 }
@@ -5912,12 +5916,15 @@ test "steer recovery: a failed queue item stays out of the next attached client'
         \\{"type":"turn_started","prompt":"external","turn_id":8}
     );
     try press(&h, .{ .codepoint = vaxis.Key.escape });
-    try std.testing.expectEqualStrings("keep B", st.composer.items);
+    try std.testing.expect(st.queue_auto_paused and st.queue.items.items.len == 1);
+    try std.testing.expectEqualStrings("keep B", st.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("", st.composer.items);
     try uxEvent(&h,
         \\{"type":"done","turn_id":8,"ok":true}
     );
-    try std.testing.expect(!st.is_running and st.req_turn_send == null and st.queue.items.items.len == 0);
-    try std.testing.expectEqualStrings("keep B", st.composer.items);
+    try std.testing.expect(!st.is_running and st.req_turn_send == null and st.queue.items.items.len == 1);
+    try std.testing.expectEqualStrings("keep B", st.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("", st.composer.items);
 }
 
 test "steer recovery: failed resume releases ordinary follow-up after a late positive reply" {

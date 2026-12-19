@@ -5048,6 +5048,9 @@ test "D-6: OOM fault injection across Session.spawn, git worktree provisioning, 
     const mgr = try agent.SessionManager.create(&fa_allocs, io, .{ .blob_dir = bdir });
     defer mgr.deinit();
     const root = try mgr.createRootSession("root_d6", .{
+        // Successful probes also consume the lifetime quota. Exercise every
+        // allocation point independently of the production spawn limit.
+        .max_total_spawns = std.math.maxInt(u32),
         .cwd = repo,
         .wal_path = pwal,
         .sessions_dir = sdir,
