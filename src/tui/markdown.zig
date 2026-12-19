@@ -673,6 +673,25 @@ pub const CodeToken = struct {
 
 /// One user turn may include several model calls. Keep its snapshot separate
 /// from the transcript text so rendering a rate never invalidates wrapped rows.
+pub fn toolCategory(name: []const u8) theme.TimelineCategory {
+    if (std.mem.eql(u8, name, "bash") or
+        std.mem.eql(u8, name, "shell") or
+        std.mem.eql(u8, name, "exec") or
+        std.mem.eql(u8, name, "run") or
+        std.mem.eql(u8, name, "job"))
+    {
+        return .shell;
+    }
+    if (std.mem.eql(u8, name, "edit") or
+        std.mem.eql(u8, name, "write") or
+        std.mem.eql(u8, name, "patch") or
+        std.mem.eql(u8, name, "replace"))
+    {
+        return .edit;
+    }
+    return .tools;
+}
+
 pub const TurnMetrics = struct {
     // Only a turn-end event seals a turn. Tool completion and the end of a
     // thought leave the last visible action in place between model calls.
@@ -690,6 +709,9 @@ pub const TurnMetrics = struct {
     model: [128]u8 = @splat(0),
     model_len: u8 = 0,
     tool_count: u32 = 0,
+    // Keep disclosure availability independent of the length of the answer.
+    // Blank reasoning lines still produce a group, but never a live preview.
+    activities: std.EnumSet(theme.TimelineCategory) = .{},
     // Offsets from the prompt survive prepending an older transcript page.
     reply_end: ?usize = null,
     // A steer can move the active prompt past a still-running tool.
@@ -713,6 +735,14 @@ pub const TurnMetrics = struct {
     receipt_rate: ?u32 = null,
     live_rate: u32 = 0,
     rate_estimated: bool = false,
+
+    fn noteActivity(self: *TurnMetrics, line: *const RenderedLine) void {
+        switch (line.kind) {
+            .thinking => self.activities.insert(.thinking),
+            .tool_running, .tool_ok, .tool_err => self.activities.insert(toolCategory(line.text)),
+            else => {},
+        }
+    }
 
     pub fn hasProgress(self: *const TurnMetrics) bool {
         return self.started_ms != null or self.outcome != null;
@@ -767,6 +797,8 @@ pub const MarkdownStreamState = struct {
     last_turn_start_li: usize = 0,
     active_tool_count: usize = 0,
     next_line_id: u64 = 1,
+    // The preview and the first committed thought line own the same key.
+    pending_thought_id: u64 = 0,
     current_code_line_no: usize = 0,
     io_opt: ?std.Io = null,
     clock_override_ms: ?i64 = null,
@@ -788,6 +820,7 @@ pub const MarkdownStreamState = struct {
     attempt_thinking_mark: usize = 0,
     attempt_action: TurnMetrics.Action = .processing,
     attempt_tool_count: u32 = 0,
+    attempt_activities: std.EnumSet(theme.TimelineCategory) = .{},
     attempt_tool: ?isize = null,
     attempt_thought: ?usize = null,
 
@@ -806,6 +839,7 @@ pub const MarkdownStreamState = struct {
         if (item.stable_id == 0) item.stable_id = self.allocLineId();
         const idx = self.lines.items.len;
         try self.lines.append(alloc, item);
+        if (self.currentMetrics()) |m| m.noteActivity(&item);
         return idx;
     }
 
@@ -892,6 +926,7 @@ pub const MarkdownStreamState = struct {
         self.last_done_turn = 0;
         self.active_tools.clearRetainingCapacity();
         self.thinking_segments.clearRetainingCapacity();
+        self.pending_thought_id = 0;
         self.active_thinking_seg = null;
         self.turn_count = 0;
         self.in_code_fence = false;
@@ -914,6 +949,7 @@ pub const MarkdownStreamState = struct {
         if (self.currentMetrics()) |m| {
             self.attempt_action = m.action;
             self.attempt_tool_count = m.tool_count;
+            self.attempt_activities = m.activities;
             self.attempt_tool = m.last_tool;
             self.attempt_thought = m.last_thought;
         }
@@ -929,6 +965,7 @@ pub const MarkdownStreamState = struct {
         self.lines.shrinkRetainingCapacity(line_mark);
         const think_mark = @min(self.attempt_thinking_mark, self.thinking_segments.items.len);
         self.thinking_segments.shrinkRetainingCapacity(think_mark);
+        self.pending_thought_id = 0;
         self.active_thinking_seg = null;
         self.line_buf.clearRetainingCapacity();
         self.in_code_fence = false;
@@ -950,6 +987,7 @@ pub const MarkdownStreamState = struct {
         if (self.currentMetrics()) |m| {
             m.action = self.attempt_action;
             m.tool_count = self.attempt_tool_count;
+            m.activities = self.attempt_activities;
             m.last_tool = self.attempt_tool;
             m.last_thought = self.attempt_thought;
         }
@@ -1049,6 +1087,7 @@ pub const MarkdownStreamState = struct {
                 .raw_bytes = chunk.len,
             });
             self.active_thinking_seg = self.thinking_segments.items.len - 1;
+            self.pending_thought_id = self.allocLineId();
             self.committed_generation +%= 1;
         } else if (self.active_thinking_seg) |idx| {
             if (idx < self.thinking_segments.items.len) {
@@ -1505,7 +1544,9 @@ pub const MarkdownStreamState = struct {
             const end = if (old_tid_count < self.turn_starts.items.len) self.turn_starts.items[old_tid_count] else self.lines.items.len;
             const start = self.turn_starts.items[idx];
             m.tool_count = 0;
-            for (self.lines.items[start..end], 0..) |line, offset| {
+            m.activities = .{};
+            for (self.lines.items[start..end], 0..) |*line, offset| {
+                m.noteActivity(line);
                 if (line.kind == .tool_ok or line.kind == .tool_err or line.kind == .tool_running) {
                     m.tool_count +|= 1;
                     m.last_tool = @intCast(offset);
@@ -1646,7 +1687,8 @@ pub const MarkdownStreamState = struct {
             const copy = try alloc.dupe(u8, raw);
             errdefer alloc.free(copy);
             const seg_idx: ?u32 = if (self.active_thinking_seg) |si| @intCast(si) else null;
-            const li = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
+            const li = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx, .stable_id = self.pending_thought_id });
+            self.pending_thought_id = 0;
             if (trimmed.len > 0) {
                 if (self.currentMetrics()) |m| m.last_thought = li -| self.last_turn_start_li;
             }
@@ -2147,16 +2189,15 @@ pub fn formatThinkingHeaderBounded(
     if (focus) {
         // The workbench paints the live line separately, even on cache hits.
         if (live) return lang.text("Thinking", "思考中");
-        if (folded or !stats.has_thinking) return lang.text("Thought", "思考完成");
+        if (!stats.has_thinking or stats.think_dur_ms < 100) return lang.text("Thought", "思考");
     }
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
+    if (focus) return lang.print(alloc, "Thought · {s}", "思考 · {s}", .{dur_str});
     var tok_buf: [32]u8 = undefined;
     var tw: std.Io.Writer = .fixed(&tok_buf);
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
-
-    if (focus) return lang.print(alloc, "Thought · {s} · {s}", "思考完成 · {s} · {s}", .{ dur_str, tok_str });
 
     // Live: `▸ ◐ Thinking · 3.2s — <thought>`; finished: `▸ ◇ Thought · 12.0s · ~840 tok`.
     const marker: []const u8 = if (folded) "▸ " else "▾ ";

@@ -56,7 +56,6 @@ pub const VisualRowKind = enum {
     diff_row,
     turn_files,
     turn_progress,
-    turn_tools,
     turn_meta,
     heading,
     code_open,
@@ -89,6 +88,7 @@ pub const LinkHit = struct {
 };
 
 pub const VisibleRowHit = struct {
+    turn_header: bool = false,
     fold_key: ?u64 = null,
     source_id: u64 = 0,
     no_focus: bool = false,
@@ -98,6 +98,7 @@ pub const VisibleRowHit = struct {
     links: [4]LinkHit = @splat(.{}),
 
     pub fn clear(self: *VisibleRowHit) void {
+        self.turn_header = false;
         self.fold_key = null;
         self.source_id = 0;
         self.no_focus = false;
@@ -411,10 +412,19 @@ pub const VisualRow = struct {
     /// Stable source line/block identifier and byte/line offset for ScrollAnchor.
     source_id: u64 = 0,
     source_offset: usize = 0,
+    /// A progress row can keep its identity after losing its last child.
+    /// This key never creates a click target or a new tab stop.
+    progress_key: ?u64 = null,
+
+    pub fn inspectionKey(self: *const VisualRow) ?u64 {
+        if (self.no_focus) return null;
+        return self.progress_key orelse self.fold_key;
+    }
 };
 
 pub const FocusableItem = struct {
     key: u64,
+    retain_only: bool = false,
     /// Visual row offset within its owning segment (`prefix_rows` or `rows`).
     row: usize,
     folded: bool,
@@ -433,6 +443,21 @@ pub const ScrollAnchor = struct {
     source_offset: usize = 0,
     screen_row: u16 = 0,
 };
+
+pub fn makeFoldKey(kind_tag: u8, id: usize) u64 {
+    return (@as(u64, kind_tag) << 48) | (@as(u64, id) & 0x0000_FFFF_FFFF_FFFF);
+}
+
+// The prompt owns the disclosure key, even when a thought turns into a
+// parallel tool batch or a retry discards the first activity.
+pub fn firstPrompt(md: *const md_mod.MarkdownStreamState, number: usize) usize {
+    var first = number;
+    while (first > 1) : (first -= 1) {
+        const m = md.metricsFor(first) orelse break;
+        if (!m.continues_previous) break;
+    }
+    return first;
+}
 
 pub const GlobalDetailFold = enum(u8) {
     inherit,
@@ -586,12 +611,13 @@ pub const StableRowCacheKey = struct {
     base: PrefixRowCacheKey = .{},
     edit_generation: u64 = 0,
     is_running: bool = false,
+    turn_details: bool = false,
     /// Rows ahead of the stable segment; row indices and the turn's `first_row` are relative to it.
     prefix_len: usize = 0,
 
     pub fn matches(a: StableRowCacheKey, b: StableRowCacheKey) bool {
         return a.base.matches(b.base) and a.edit_generation == b.edit_generation and a.is_running == b.is_running and
-            a.prefix_len == b.prefix_len;
+            a.prefix_len == b.prefix_len and a.turn_details == b.turn_details;
     }
 };
 
@@ -1666,12 +1692,22 @@ pub const TuiAppState = struct {
         global: bool,
         start_ms: i64,
         from: u16,
+        painted_rows: ?u16 = null,
+        rows: ?u16 = null,
 
         pub fn fraction(self: FoldMotion, now: i64) u16 {
-            const duration: u32 = if (self.opening) 160 else 120;
+            // Fix the pace on the first painted frame. Incoming output must
+            // not extend the animation or move it backwards.
+            const n: u32 = @min(self.rows orelse 12, 12);
+            const full = (if (self.opening) @as(u32, 88) else 76) + 10 * n;
+            const distance: u32 = if (self.opening) 1000 - self.from else self.from;
+            const duration = @max(1, (full * distance + 999) / 1000);
             const elapsed: u32 = @intCast(std.math.clamp(now - self.start_ms, 0, duration));
-            const delta: u16 = @intCast(elapsed * 1000 / duration);
-            return if (self.opening) @min(1000, self.from + delta) else self.from -| delta;
+            // x + x²(1 - x) starts moving immediately and settles gently.
+            const x = elapsed * 1000 / duration;
+            const eased = x + x * x * (1000 - x) / 1_000_000;
+            const delta: u16 = @intCast(eased * distance / 1000);
+            return if (self.opening) self.from + delta else self.from - delta;
         }
     };
     focus_layout: bool = false,
@@ -1781,6 +1817,7 @@ pub const TuiAppState = struct {
     /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
     focus_key: ?u64 = null,
     follow_before_inspect: bool = false,
+    pending_focus_prompt: ?u64 = null,
     shimmer_enabled: bool = true,
     fold_motion: ?FoldMotion = null,
     fold_ranges: std.ArrayList(VisualRowCache.HiddenRun) = .empty,
@@ -1853,6 +1890,7 @@ pub const TuiAppState = struct {
     last_mouse_row: ?i16 = null,
     mouse_press_col: ?i16 = null,
     mouse_press_row: ?i16 = null,
+    mouse_press_header: ?u64 = null,
     mouse_drag_moved: bool = false,
     last_opened_uri_buf: [256]u8 = @splat(0),
     last_opened_uri_len: usize = 0,
@@ -3244,21 +3282,36 @@ pub const TuiAppState = struct {
 
     /// Prunes fold overrides (and focus_key) belonging to lines discarded during retry/attempt rollback.
     pub fn pruneDiscardedFoldOverrides(self: *TuiAppState) void {
-        if (self.md.attempt_line_mark >= self.md.lines.items.len) return;
+        const selected = self.focus_key;
         var changed = false;
+        if (self.md.pending_thought_id != 0) {
+            const key = makeFoldKey(3, self.md.pending_thought_id);
+            if (self.fold_overrides.remove(key)) changed = true;
+            if (self.focus_key == key) self.focus_key = null;
+        }
         const tags = [_]u8{ 2, 3, 4, 5, 6 };
-        for (self.md.attempt_line_mark..self.md.lines.items.len) |li| {
+        for (@min(self.md.attempt_line_mark, self.md.lines.items.len)..self.md.lines.items.len) |li| {
             const sid = self.md.lines.items[li].stable_id;
             for (tags) |tag| {
                 // An index is only a fallback. Removing both keys can erase a
                 // surviving prompt whose stable id happens to equal this index.
                 const id = if (sid != 0) sid else @as(u64, li);
-                const key = (@as(u64, tag) << 48) | (id & 0x0000_FFFF_FFFF_FFFF);
+                const key = makeFoldKey(tag, id);
                 if (self.fold_overrides.remove(key)) changed = true;
                 if (self.focus_key == key) self.focus_key = null;
             }
         }
         if (changed) self.fold_override_gen +%= 1;
+        // Discarding the inspected child returns inspection to its parent.
+        // Enter must never fall through to a draft because an RPC arrived.
+        if (selected != null and self.focus_key == null and self.focus_layout) {
+            const m = self.md.currentMetrics() orelse return;
+            if (!m.hasProgress() or self.md.last_turn_start_li >= self.md.attempt_line_mark) return;
+            const starts = self.md.turn_starts.items;
+            const first = firstPrompt(&self.md, starts.len);
+            self.focus_key = makeFoldKey(2, self.md.lines.items[starts[first - 1]].stable_id);
+            self.pending_focus_prompt = self.md.lines.items[self.md.last_turn_start_li].stable_id;
+        }
     }
 
     fn usesTemporaryFold(self: *const TuiAppState, key: u64) bool {
@@ -3292,6 +3345,7 @@ pub const TuiAppState = struct {
     pub fn clearMousePress(self: *TuiAppState) void {
         self.mouse_press_col = null;
         self.mouse_press_row = null;
+        self.mouse_press_header = null;
         self.mouse_drag_moved = false;
     }
 
@@ -3775,11 +3829,14 @@ pub const TuiAppState = struct {
                 const prev = self.md.turn_metrics.items[self.md.turn_metrics.items.len - 2];
                 if (prev.outcome == null and prev.started_ms != null) {
                     m.continues_previous = true;
+                    if (self.focus_layout and self.focus_key != null)
+                        self.pending_focus_prompt = self.md.lines.items[self.md.last_turn_start_li].stable_id;
                     m.server_turn = prev.server_turn;
                     m.last_accounted_seq = prev.last_accounted_seq;
                     m.last_unsequenced_end = prev.last_unsequenced_end;
                     m.started_ms = prev.started_ms;
                     m.tool_count = prev.tool_count;
+                    m.activities = prev.activities;
                     if (prev.action == .tool) {
                         const start = self.md.turn_starts.items[self.md.turn_starts.items.len - 2];
                         const shift: isize = @intCast(self.md.last_turn_start_li - start);

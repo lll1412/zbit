@@ -1002,7 +1002,7 @@ pub fn settingLabel(lang: theme.Language, id: ConfigFieldId) []const u8 {
         .view => lang.text("Timeline", "时间线"),
         .language => lang.text("Language", "界面语言"),
         .running_queue_mode => lang.text("While running", "生成时发送"),
-        .shimmer => lang.text("Motion", "动态高亮"),
+        .shimmer => lang.text("Motion", "界面动效"),
         .smooth_timeline => lang.text("Smooth output", "平滑输出"),
         .code_line_numbers => lang.text("Code line numbers", "代码块行号"),
         .cursor_shape => lang.text("Cursor shape", "输入光标"),

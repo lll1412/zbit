@@ -57,9 +57,7 @@ pub fn codeContentWidth(card_w: u16, gutter_w: u8) usize {
     return @max(@as(usize, 1), @as(usize, card_w) -| codeStartCol(gutter_w) -| 2);
 }
 
-pub fn makeFoldKey(kind_tag: u8, id: usize) u64 {
-    return (@as(u64, kind_tag) << 48) | (@as(u64, id) & 0x0000_FFFF_FFFF_FFFF);
-}
+pub const makeFoldKey = state_mod.makeFoldKey;
 
 fn lineStableId(ln: *const RenderedLine, fallback_li: usize) u64 {
     if (ln.stable_id != 0) return ln.stable_id;
@@ -67,37 +65,10 @@ fn lineStableId(ln: *const RenderedLine, fallback_li: usize) u64 {
     return @intCast(fallback_li);
 }
 
-fn segFoldKey(turn_num: usize, seg_idx: usize) u64 {
-    const payload = (@as(u64, 1) << 44) | ((@as(u64, turn_num) & 0xFFFFF) << 24) | (@as(u64, seg_idx) & 0xFFFFFF);
-    return (@as(u64, 3) << 48) | payload;
-}
-
-fn thinkingFoldKeys(
-    lines_slice: []const RenderedLine,
-    li: usize,
-    run_end: usize,
-    tail_pending_seg: ?usize,
-    turn_num: usize,
-) struct { primary: u64, seg_fallback: ?u64 } {
-    const seg_opt: ?usize = if (li < run_end and lines_slice[li].thinking_seg_idx != null)
-        @intCast(lines_slice[li].thinking_seg_idx.?)
-    else
-        tail_pending_seg;
-    const seg_fk: ?u64 = if (seg_opt) |si| segFoldKey(turn_num, si) else null;
-    if (li < run_end) {
-        const sid = lineStableId(&lines_slice[li], li);
-        return .{ .primary = makeFoldKey(3, sid), .seg_fallback = seg_fk };
-    }
-    if (seg_fk) |sfk| {
-        return .{ .primary = sfk, .seg_fallback = null };
-    }
-    return .{ .primary = makeFoldKey(3, li), .seg_fallback = null };
-}
-
-fn getFoldOverrideWithFallback(state: *const TuiAppState, primary: u64, fallback: ?u64) ?bool {
-    if (state.foldOverride(primary)) |v| return v;
-    if (fallback) |fb| return state.foldOverride(fb);
-    return null;
+fn thinkingFoldKey(md: *const md_mod.MarkdownStreamState, li: usize) u64 {
+    const lines = md.lines.items;
+    const id = if (li < lines.len) lineStableId(&lines[li], li) else md.pending_thought_id;
+    return makeFoldKey(3, if (id != 0) id else li);
 }
 
 pub fn hasPathLikeExt(tok: []const u8) bool {
@@ -763,24 +734,7 @@ pub fn isMarkdownTableSeparator(line: []const u8) bool {
     return has_dash;
 }
 
-pub fn toolCategory(name: []const u8) theme.TimelineCategory {
-    if (std.mem.eql(u8, name, "bash") or
-        std.mem.eql(u8, name, "shell") or
-        std.mem.eql(u8, name, "exec") or
-        std.mem.eql(u8, name, "run") or
-        std.mem.eql(u8, name, "job"))
-    {
-        return .shell;
-    }
-    if (std.mem.eql(u8, name, "edit") or
-        std.mem.eql(u8, name, "write") or
-        std.mem.eql(u8, name, "patch") or
-        std.mem.eql(u8, name, "replace"))
-    {
-        return .edit;
-    }
-    return .tools;
-}
+pub const toolCategory = md_mod.toolCategory;
 
 fn activityDisplayCategoryName(ln: *const RenderedLine) []const u8 {
     if (ln.kind == .thinking) return "Thought";
@@ -941,10 +895,9 @@ fn emitThinkingItem(
 ) !void {
     const outer: state_mod.FoldRail = if (in_group) .middle else .none;
     const t_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
-    const fks = thinkingFoldKeys(lines_slice, li, run_end, tail_pending_seg, turn_num);
-    const think_fk = fks.primary;
+    const think_fk = thinkingFoldKey(md, li);
     const default_folded_think = !state.effectiveDefaultExpanded(setting.details);
-    const folded_think = getFoldOverrideWithFallback(state, think_fk, fks.seg_fallback) orelse default_folded_think;
+    const folded_think = state.foldOverride(think_fk) orelse default_folded_think;
     const live_thought = if (state.focus_layout) "" else latestThoughtLine(
         lines_slice[li..run_end],
         if (tail_pending_seg != null) md.line_buf.items else "",
@@ -1510,37 +1463,83 @@ fn startWorkbenchBlock(
         // Related one-line actions stay adjacent. Only a visible detail
         // (including the last diff row) ends an expanded action block.
         .thinking_line, .tool_output, .diff_row, .subagent_detail => next == .answer or roomy,
-        .turn_progress, .turn_tools, .activity_summary, .thinking_header, .tool_header, .subagent_card => next == .answer,
+        .turn_progress, .activity_summary, .thinking_header, .tool_header, .subagent_card => next == .answer,
         else => next == .activity or (previous != .heading and preceding.len > 0 and blankParagraph(&preceding[preceding.len - 1])),
     };
     if (needs_gap) try rows.append(alloc, .{ .vkind = .blank, .turn_num = turn, .in_group = next == .child });
 }
 
-// The prompt owns the disclosure key, even when a thought turns into a
-// parallel tool batch or a retry discards the first activity.
-fn firstPrompt(md: *const md_mod.MarkdownStreamState, number: usize) usize {
-    var first = number;
-    while (first > 1) : (first -= 1) {
-        const m = md.metricsFor(first) orelse break;
-        if (!m.continues_previous) break;
+const firstPrompt = state_mod.firstPrompt;
+
+fn promptSource(md: *const md_mod.MarkdownStreamState, number: usize) u64 {
+    const start = md.turn_starts.items[number - 1];
+    return makeFoldKey(2, lineStableId(&md.lines.items[start], start));
+}
+
+// A retry can temporarily remove every child. Retain the already selected
+// prompt even if another turn has since started, without adding a new stop.
+fn ownsProgressFocus(state: *const TuiAppState, number: usize) bool {
+    const key = state.focus_key orelse return false;
+    const md = &state.md;
+    const m = md.metricsFor(number) orelse return false;
+    return state.focus_layout and m.hasProgress() and key == promptSource(md, firstPrompt(md, number));
+}
+
+// Move the keyboard stop only for an explicit steer or a discarded child.
+// Paging and ordinary stream frames respect the user's reading position.
+pub fn restorePromptFocus(state: *TuiAppState) void {
+    const prompt_id = state.pending_focus_prompt orelse return;
+    state.pending_focus_prompt = null;
+    if (state.focus_key == null) return;
+    const anchor = &(state.scroll_anchor orelse return);
+    const md = &state.md;
+    var n = md.turn_starts.items.len;
+    while (n > 0) : (n -= 1) {
+        if (md.lines.items[md.turn_starts.items[n - 1]].stable_id != prompt_id) continue;
+        if (!ownsProgressFocus(state, n)) return;
+        anchor.block_id = promptSource(md, n);
+        anchor.turn_id = turnMetaAt(&state.row_cache, n).turn_id;
+        anchor.source_offset = 0;
+        return;
     }
-    return first;
 }
 
 fn progressKey(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, t: TurnSlice) ?u64 {
     if (!state.focus_layout or t.start_li >= t.user_end_li) return null;
     const m = md.metricsFor(t.turn_num) orelse return null;
     if (!m.hasProgress()) return null;
-    const first = firstPrompt(md, t.turn_num);
-    const start = if (first == t.turn_num) t.start_li else md.turn_starts.items[first - 1];
-    return makeFoldKey(2, lineStableId(&md.lines.items[start], start));
+    return promptSource(md, firstPrompt(md, t.turn_num));
+}
+
+pub fn readingLiveProgress(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, row: VisualRow) bool {
+    const last = md.turn_starts.items.len;
+    const m = md.metricsFor(last) orelse return false;
+    const key = row.fold_key orelse return false;
+    return m.outcome == null and key == promptSource(md, firstPrompt(md, last)) and !requestedFolded(state, key);
+}
+
+fn requestedFolded(state: *const TuiAppState, key: u64) bool {
+    return state.foldOverride(key) orelse !state.effectiveDefaultExpanded(.collapsed);
 }
 
 fn progressFolded(state: *const TuiAppState, key: u64) bool {
     if (state.fold_motion) |m| {
         if (m.key == key) return false;
     }
-    return state.foldOverride(key) orelse !state.effectiveDefaultExpanded(.collapsed);
+    return requestedFolded(state, key);
+}
+
+// The status survives direct replies, hidden categories and standalone tools,
+// but only a header with actual children is a mouse or keyboard target.
+fn hasTurnDetails(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, t: TurnSlice) bool {
+    const detail = state.timeline_prefs.detail;
+    if (t.turn_num == md.turn_starts.items.len and md.in_thinking and
+        (md.line_buf.items.len > 0 or md.active_thinking_seg != null) and detail.thinking.placement == .grouped) return true;
+    const m = md.metricsFor(t.turn_num) orelse return false;
+    for ([_]theme.TimelineCategory{ .thinking, .shell, .edit, .tools }) |cat| {
+        if (m.activities.contains(cat) and detail.category(cat).placement == .grouped) return true;
+    }
+    return false;
 }
 
 // A local command can append status text without opening a new user turn.
@@ -1756,8 +1755,7 @@ fn appendTurnRows(
                             progress_line = lastNonEmptyThinkingIdx(lines_slice, cur_i, sp.end_li);
                         total_dur_ms += ts.think_dur_ms;
                         appendUniqueCat(&cats, &cat_n, "Thought");
-                        const fks = thinkingFoldKeys(lines_slice, cur_i, sp.end_li, tseg, t.turn_num);
-                        if (getFoldOverrideWithFallback(state, fks.primary, fks.seg_fallback) == false) {
+                        if (state.foldOverride(thinkingFoldKey(md, cur_i)) == false) {
                             any_child_user_expanded = true;
                         }
                     } else {
@@ -1792,8 +1790,7 @@ fn appendTurnRows(
                 any_think_active = true;
                 total_dur_ms += ps.think_dur_ms;
                 appendUniqueCat(&cats, &cat_n, "Thought");
-                const fks = thinkingFoldKeys(lines_slice, lines_slice.len, lines_slice.len, md.active_thinking_seg, t.turn_num);
-                if (getFoldOverrideWithFallback(state, fks.primary, fks.seg_fallback) == false) {
+                if (state.foldOverride(thinkingFoldKey(md, lines_slice.len)) == false) {
                     any_child_user_expanded = true;
                 }
             }
@@ -2056,14 +2053,14 @@ fn appendTurnRows(
                     try visual_rows.append(ca, .{
                         .vkind = .turn_progress,
                         .turn_num = t.turn_num,
-                        .source_id = makeFoldKey(2, lineStableId(&md.lines.items[t.start_li], t.start_li)),
-                        .fold_key = key,
+                        .source_id = promptSource(md, t.turn_num),
+                        .progress_key = key,
+                        .fold_key = if (hasTurnDetails(state, md, t)) key else null,
                         // One keyboard stop per disclosure. Earlier prompts in
                         // a steered turn share the last prompt's toggle.
                         .no_focus = continues,
                         .fold_is_folded = folded,
                     });
-                    if (!folded and !continues) try visual_rows.append(ca, .{ .vkind = .turn_tools, .turn_num = t.turn_num, .in_group = true });
                 }
                 // A user line outside the turn's leading block (inconsistent turn index) must not stall layout.
                 li = if (u_li == li) li + 1 else u_li;
@@ -2289,13 +2286,13 @@ fn collectFocusItems(
     last_fk: *?u64,
 ) !void {
     for (rows, 0..) |r, idx| {
-        const k = r.fold_key orelse continue;
-        if (r.no_focus) continue;
+        const k = r.inspectionKey() orelse continue;
         if (last_fk.* != null and last_fk.*.? == k) continue;
         last_fk.* = k;
         try out.append(alloc, .{
             .key = k,
             .row = segment_base + idx,
+            .retain_only = r.fold_key == null,
             .folded = r.fold_is_folded,
         });
     }
@@ -2411,6 +2408,8 @@ fn advanceStableRows(
         },
         .edit_generation = md.edit_generation,
         .is_running = is_running,
+        // A long answer may cache its prompt before the first tool or thought.
+        .turn_details = progressKey(state, md, t) != null and hasTurnDetails(state, md, t),
         .prefix_len = prefix_len,
     };
     const resumed = rc.stable_valid and rc.stable_key.matches(key) and
@@ -2744,10 +2743,9 @@ pub fn rebuildVisualRowCacheFor(
             }
             const is_act = p_stats.any_think_active or md.in_thinking;
             if (is_act) has_active_shimmer = true;
-            const fks = thinkingFoldKeys(lines_slice, lines_slice.len, lines_slice.len, md.active_thinking_seg, total_turns);
-            const pend_think_fk = fks.primary;
+            const pend_think_fk = thinkingFoldKey(md, lines_slice.len);
             const details = if (grouped and state.timeline_prefs.detail.matchedPreset() == .compact) .expanded else state.timeline_prefs.detail.thinking.details;
-            const folded_think = getFoldOverrideWithFallback(state, pend_think_fk, fks.seg_fallback) orelse
+            const folded_think = state.foldOverride(pend_think_fk) orelse
                 !state.effectiveDefaultExpanded(details);
             const live_thought = if (state.focus_layout) "" else std.mem.trim(u8, raw_p, " \t\r\n");
             const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, p_stats, folded_think, true, live_thought, body_text_w, state.focus_layout);
@@ -3421,6 +3419,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     for (segs) |seg| {
         for (seg.items) |it| {
             const k = it.key;
+            if (it.retain_only and state.focus_key != k) continue;
             // Keyboard navigation must see the same rows as hit testing and
             // painting, including the offset of rows below a moving group.
             const offset = seg.base + it.row;
@@ -3458,6 +3457,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             }
         }
     }
+    if (dir == 0 and cur == null) return false;
     const target_row: usize = if (cur == null) blk: {
         if (visible) |item| {
             state.focus_key = item.key;
@@ -3479,25 +3479,33 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
 /// Toggles the focused block (Enter/Space). Returns false when no block is focused or it vanished.
 pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     const fk = state.focus_key orelse return false;
-    for (state.row_cache.prefix_focus_items) |it| {
-        if (it.key == fk) {
-            try toggleBlock(l0, state, fk, it.folded);
-            return true;
-        }
-    }
-    for (stableFocusOf(&state.row_cache)) |it| {
-        if (it.key == fk) {
-            try toggleBlock(l0, state, fk, it.folded);
-            return true;
-        }
-    }
-    for (state.row_cache.focus_items) |it| {
-        if (it.key == fk) {
-            try toggleBlock(l0, state, fk, it.folded);
+    const cache = &state.row_cache;
+    for ([_][]const FocusableItem{ cache.prefix_focus_items, stableFocusOf(cache), cache.focus_items }) |items| {
+        for (items) |it| {
+            if (it.key != fk) continue;
+            if (!it.retain_only) try toggleBlock(l0, state, fk, it.folded);
             return true;
         }
     }
     return false;
+}
+
+// Decide from the screen at input time, before a burst of output can move
+// the tail. Animation keeps the children in layout until the last frame,
+// but a closing row no longer owns the live reading position.
+fn resumeTailOnClose(state: *TuiAppState) void {
+    const cache = &state.row_cache;
+    if (!cache.follow_after_fold or state.focus_key != null or state.child_view.active) return;
+    if (cache.last_scroll_offset + cache.last_vis_body_h < cache.last_total_rows) return;
+    const anchor = state.scroll_anchor orelse return;
+    const idx = cache.last_scroll_offset + anchor.screen_row;
+    if (idx >= cacheTotalRows(cache)) return;
+    const header = cacheVisualRowAt(cache, idx);
+    if (header.vkind != .turn_progress or header.source_id != anchor.block_id) return;
+    if (!requestedFolded(state, header.fold_key orelse return)) return;
+    cache.follow_after_fold = false;
+    state.auto_scroll = true;
+    state.scroll_anchor = null;
 }
 
 // Only the visible disclosure moves. The expanded layout and its source ids
@@ -3505,6 +3513,7 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
 fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
     const old = state.fold_motion;
     state.fold_motion = null;
+    resumeTailOnClose(state);
     if (!state.focus_layout or state.child_view.active or !state.shimmer_enabled or
         !state.pacer.smooth or state.pending_approval != null or state.pending_question != null or
         (state.md.clock_override_ms == null and state.md.io_opt == null)) return;
@@ -3521,9 +3530,22 @@ fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
         // remain open throughout both presses.
         const opening = !progressFolded(state, key);
         const now = state.md.currentMs();
-        const from = if (old != null and old.?.key == key) old.?.fraction(now) else @as(u16, if (row.fold_is_folded) 0 else 1000);
-        if ((opening and from == 1000) or (!opening and from == 0)) continue;
-        state.fold_motion = .{ .key = key, .turn = row.turn_num, .opening = opening, .global = clicked == null, .start_ms = now, .from = from };
+        // Reverse from the last frame the user actually saw, even if the
+        // terminal delivered the click between two scheduled frames.
+        const reversing = old != null and old.?.key == key;
+        // A second toggle in the same input batch cancels a transition
+        // that never painted. The cached row is still the starting state.
+        if (reversing and old.?.painted_rows == null and opening != old.?.opening) return;
+        if (!reversing and opening != row.fold_is_folded) continue;
+        state.fold_motion = .{
+            .key = key,
+            .turn = row.turn_num,
+            .opening = opening,
+            .global = clicked == null,
+            .start_ms = now,
+            .from = if (opening) 0 else 1000,
+            .painted_rows = if (reversing) old.?.painted_rows else null,
+        };
         return;
     }
 }
@@ -3555,7 +3577,7 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
     cache.hidden_rows = 0;
     const runs = &state.fold_ranges;
     runs.clearRetainingCapacity();
-    const motion = state.fold_motion orelse return;
+    const motion = &(state.fold_motion orelse return);
     const total = cacheTotalRows(cache);
     const first_turn = firstPrompt(&state.md, motion.turn);
     var last_turn = first_turn;
@@ -3566,7 +3588,7 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
     var i = turnMetaAt(cache, first_turn).first_row;
     while (i < total) : (i += 1) {
         const row = rawVisualRowAt(cache, i);
-        if (row.turn_num != first_turn) return;
+        if (row.turn_num > last_turn) return;
         if (row.fold_key != motion.key) continue;
         // Reveal child rows in order even when prose separates tool calls.
         // Prose and the reply receipt always stay visible.
@@ -3586,8 +3608,19 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
             try runs.append(l0, .{ .raw = i, .visible = 0, .len = 1 });
             count += 1;
         }
-        const fraction = motion.fraction(state.md.currentMs());
-        var shown = (@min(count, @as(usize, cache.last_vis_body_h)) * fraction + 500) / 1000;
+        const visible: u16 = @intCast(@min(count, cache.last_vis_body_h));
+        if (motion.rows == null) {
+            motion.rows = visible;
+            // Rebase the previous frame's row count on the new group size.
+            // A stream can grow between the click and this first layout.
+            if (motion.painted_rows) |previous| {
+                if (visible != 0) motion.from = @intCast((@as(u32, @min(previous, visible)) * 1000 + visible / 2) / visible);
+            }
+        }
+        // Appended deltas must not make a closing group grow again.
+        const span = if (motion.opening) visible else @min(visible, motion.rows.?);
+        var shown = (@as(usize, span) * motion.fraction(state.md.currentMs()) + 500) / 1000;
+        motion.painted_rows = @intCast(shown);
         var first: usize = 0;
         for (runs.items) |*run| {
             const reveal = @min(shown, run.len);
@@ -3631,7 +3664,7 @@ fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
     while (i > first) {
         i -= 1;
         const vr = cacheVisualRowAt(cache, i);
-        if (vr.fold_key == null or vr.source_id == 0) continue;
+        if (vr.source_id == 0 or (vr.fold_key == null and !inspecting)) continue;
         // A global toggle also moves already-open headers when a preceding
         // turn changes height. Keep the inspected header in place both ways.
         if (!vr.fold_is_folded and !inspecting) continue;
@@ -3640,7 +3673,7 @@ fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
             if (source_id != 0 and vr.source_id != source_id) continue;
             if (source_id == 0 and vr.no_focus) continue;
         } else if (state.focus_key) |fk| {
-            if (vr.fold_key != fk or vr.no_focus) continue;
+            if (vr.inspectionKey() != fk) continue;
         } else switch (vr.vkind) {
             .turn_progress, .activity_summary, .thinking_header, .tool_header => {},
             else => continue,

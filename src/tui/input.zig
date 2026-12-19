@@ -97,6 +97,14 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
     try handleMouseEventWithClient(l0, vx, null, state, mouse);
 }
 
+// A terminal reports cells, not pixels. A press near a cell edge can
+// cross into the next column even during an ordinary click.
+fn withinClick(state: *const TuiAppState, mouse: vaxis.Mouse) bool {
+    const col = state.mouse_press_col orelse return false;
+    if (state.mouse_press_row != mouse.row) return false;
+    return mouse.col == col or (state.mouse_press_header != null and @abs(@as(i32, mouse.col) - col) == 1);
+}
+
 pub fn handleMouseEventWithClient(
     l0: std.mem.Allocator,
     vx: *vaxis.Vaxis,
@@ -114,7 +122,7 @@ pub fn handleMouseEventWithClient(
 
     if (mouse.type == .motion) {
         if (state.mouse_press_col != null and state.mouse_press_row != null) {
-            if (mouse.col != state.mouse_press_col.? or mouse.row != state.mouse_press_row.?) {
+            if (!withinClick(state, mouse)) {
                 state.mouse_drag_moved = true;
             }
         }
@@ -159,7 +167,9 @@ pub fn handleMouseEventWithClient(
             state.mouse_press_col = mouse.col;
             state.mouse_press_row = mouse.row;
             state.mouse_drag_moved = false;
+            state.mouse_press_header = null;
             if (hitForMousePos(state, mouse.row, mouse.col)) |hit| {
+                if (hit.turn_header) state.mouse_press_header = hit.source_id;
                 const ucol: u16 = @intCast(mouse.col);
                 if (mouse.mods.ctrl or mouse.mods.alt) {
                     if (hit.linkHitAt(ucol)) |lk| {
@@ -174,14 +184,15 @@ pub fn handleMouseEventWithClient(
                 }
             }
         } else if (mouse.type == .release) {
-            const was_drag = state.mouse_drag_moved or
-                state.mouse_press_col == null or
-                state.mouse_press_row == null or
-                state.mouse_press_col.? != mouse.col or
-                state.mouse_press_row.? != mouse.row;
+            const was_drag = state.mouse_drag_moved or !withinClick(state, mouse);
+            const header = state.mouse_press_header;
             state.clearMousePress();
             if (!was_drag and !mouse.mods.ctrl and !mouse.mods.alt) {
                 const target = state_mod.mouseTarget(state, mouse.row, mouse.col);
+                // A streaming frame can scroll another row under the pointer.
+                // Never transfer the press to a different prompt or control.
+                const released_header: ?u64 = if (target == .transcript and target.transcript.turn_header) target.transcript.source_id else null;
+                if (header != released_header) return;
                 switch (target) {
                     .none => {},
                     .reference => {
@@ -350,17 +361,9 @@ pub fn handleMouseEventWithClient(
                 }
                 return;
             }
-            if (state.timeline_vp.total_items > state.last_body_rows) {
-                const prev_auto = state.auto_scroll;
-                const prev_off = state.timeline_vp.scroll_offset;
-                state.timeline_vp.scrollBy(-Layout.mouse_scroll_step, state.last_body_rows);
-                if (state.timeline_vp.scroll_offset + state.last_body_rows < state.timeline_vp.total_items) {
-                    state.auto_scroll = false;
-                }
-                if (state.auto_scroll != prev_auto or state.timeline_vp.scroll_offset != prev_off) {
-                    state.immediate_render_needed = true;
-                    state_mod.recomputeHoverAtLastMousePos(vx, state);
-                }
+            if (scrollTranscript(state, -Layout.mouse_scroll_step)) {
+                state.immediate_render_needed = true;
+                state_mod.recomputeHoverAtLastMousePos(vx, state);
             }
             maybeTriggerOlderMessagesLoad(l0, client_opt, state);
         },
@@ -428,22 +431,30 @@ pub fn handleMouseEventWithClient(
                 }
                 return;
             }
-            const prev_auto = state.auto_scroll;
-            const prev_off = state.timeline_vp.scroll_offset;
-            state.timeline_vp.scrollBy(Layout.mouse_scroll_step, state.last_body_rows);
-            if (state.timeline_vp.total_items <= state.last_body_rows or
-                state.timeline_vp.scroll_offset + state.last_body_rows >= state.timeline_vp.total_items)
-            {
-                state.auto_scroll = true;
-                state.scroll_anchor = null;
-            }
-            if (state.auto_scroll != prev_auto or state.timeline_vp.scroll_offset != prev_off) {
+            if (scrollTranscript(state, Layout.mouse_scroll_step)) {
                 state.immediate_render_needed = true;
                 state_mod.recomputeHoverAtLastMousePos(vx, state);
             }
         },
         else => {},
     }
+}
+
+// Wheel and page keys take over from a temporary disclosure anchor now.
+// A later key in the same input batch must observe the new follow intent.
+fn scrollTranscript(state: *TuiAppState, delta: isize) bool {
+    const vp = &state.timeline_vp;
+    const old_offset = vp.scroll_offset;
+    const old_auto = state.auto_scroll;
+    vp.scrollBy(delta, state.last_body_rows);
+    const at_tail = vp.scroll_offset + state.last_body_rows >= vp.total_items;
+    if (delta > 0 or !at_tail) state.auto_scroll = at_tail;
+    if (old_offset == vp.scroll_offset and old_auto == state.auto_scroll) return false;
+    state.row_cache.follow_after_fold = false;
+    state.follow_before_inspect = false;
+    state.preserve_scroll_anchor_once = false;
+    state.scroll_anchor = null;
+    return true;
 }
 
 fn activatePanelControl(l0: std.mem.Allocator, vx: *vaxis.Vaxis, client_opt: ?*serve.Client, state: *TuiAppState, hit: state_mod.PanelHit) !void {
@@ -2286,23 +2297,12 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
         return;
     }
     if (key.matches(vaxis.Key.page_up, .{})) {
-        if (state.timeline_vp.total_items > state.last_body_rows) {
-            state.timeline_vp.scrollBy(-Layout.page_scroll_step, state.last_body_rows);
-            if (state.timeline_vp.scroll_offset + state.last_body_rows < state.timeline_vp.total_items) {
-                state.auto_scroll = false;
-            }
-        }
+        _ = scrollTranscript(state, -Layout.page_scroll_step);
         maybeTriggerOlderMessagesLoad(l0, client, state);
         return;
     }
     if (key.matches(vaxis.Key.page_down, .{})) {
-        state.timeline_vp.scrollBy(Layout.page_scroll_step, state.last_body_rows);
-        if (state.timeline_vp.total_items <= state.last_body_rows or
-            state.timeline_vp.scroll_offset + state.last_body_rows >= state.timeline_vp.total_items)
-        {
-            state.auto_scroll = true;
-            state.scroll_anchor = null;
-        }
+        _ = scrollTranscript(state, Layout.page_scroll_step);
         return;
     }
 
@@ -3738,7 +3738,10 @@ fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vax
     const go_up = key.matches(vaxis.Key.up, .{ .alt = true });
     if (go_up or key.matches(vaxis.Key.down, .{ .alt = true })) {
         if (state.completingDraft()) return true;
-        if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll;
+        // A mouse disclosure can be temporarily holding the live header.
+        // Keyboard inspection inherits its pending return to the tail.
+        if (state.focus_key == null) state.follow_before_inspect = state.auto_scroll or
+            (state.focus_layout and state.row_cache.follow_after_fold);
         if (!layout_mod.focusStep(state, if (go_up) -1 else 1)) state.setFeedback(.transient, state.language().text("No foldable blocks", "没有可折叠的内容"));
         return true;
     }
