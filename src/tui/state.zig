@@ -435,6 +435,21 @@ pub const ScrollAnchor = struct {
     screen_row: u16 = 0,
 };
 
+pub fn makeFoldKey(kind_tag: u8, id: usize) u64 {
+    return (@as(u64, kind_tag) << 48) | (@as(u64, id) & 0x0000_FFFF_FFFF_FFFF);
+}
+
+// The prompt owns the disclosure key, even when a thought turns into a
+// parallel tool batch or a retry discards the first activity.
+pub fn firstPrompt(md: *const md_mod.MarkdownStreamState, number: usize) usize {
+    var first = number;
+    while (first > 1) : (first -= 1) {
+        const m = md.metricsFor(first) orelse break;
+        if (!m.continues_previous) break;
+    }
+    return first;
+}
+
 pub const GlobalDetailFold = enum(u8) {
     inherit,
     collapsed,
@@ -1793,6 +1808,7 @@ pub const TuiAppState = struct {
     /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
     focus_key: ?u64 = null,
     follow_before_inspect: bool = false,
+    pending_focus_prompt: ?u64 = null,
     shimmer_enabled: bool = true,
     fold_motion: ?FoldMotion = null,
     fold_ranges: std.ArrayList(VisualRowCache.HiddenRun) = .empty,
@@ -3257,21 +3273,36 @@ pub const TuiAppState = struct {
 
     /// Prunes fold overrides (and focus_key) belonging to lines discarded during retry/attempt rollback.
     pub fn pruneDiscardedFoldOverrides(self: *TuiAppState) void {
-        if (self.md.attempt_line_mark >= self.md.lines.items.len) return;
+        const selected = self.focus_key;
         var changed = false;
+        if (self.md.pending_thought_id != 0) {
+            const key = makeFoldKey(3, self.md.pending_thought_id);
+            if (self.fold_overrides.remove(key)) changed = true;
+            if (self.focus_key == key) self.focus_key = null;
+        }
         const tags = [_]u8{ 2, 3, 4, 5, 6 };
-        for (self.md.attempt_line_mark..self.md.lines.items.len) |li| {
+        for (@min(self.md.attempt_line_mark, self.md.lines.items.len)..self.md.lines.items.len) |li| {
             const sid = self.md.lines.items[li].stable_id;
             for (tags) |tag| {
                 // An index is only a fallback. Removing both keys can erase a
                 // surviving prompt whose stable id happens to equal this index.
                 const id = if (sid != 0) sid else @as(u64, li);
-                const key = (@as(u64, tag) << 48) | (id & 0x0000_FFFF_FFFF_FFFF);
+                const key = makeFoldKey(tag, id);
                 if (self.fold_overrides.remove(key)) changed = true;
                 if (self.focus_key == key) self.focus_key = null;
             }
         }
         if (changed) self.fold_override_gen +%= 1;
+        // Discarding the inspected child returns inspection to its parent.
+        // Enter must never fall through to a draft because an RPC arrived.
+        if (selected != null and self.focus_key == null and self.focus_layout) {
+            const m = self.md.currentMetrics() orelse return;
+            if (!m.hasProgress() or self.md.last_turn_start_li >= self.md.attempt_line_mark) return;
+            const starts = self.md.turn_starts.items;
+            const first = firstPrompt(&self.md, starts.len);
+            self.focus_key = makeFoldKey(2, self.md.lines.items[starts[first - 1]].stable_id);
+            self.pending_focus_prompt = self.md.lines.items[self.md.last_turn_start_li].stable_id;
+        }
     }
 
     fn usesTemporaryFold(self: *const TuiAppState, key: u64) bool {
@@ -3789,6 +3820,8 @@ pub const TuiAppState = struct {
                 const prev = self.md.turn_metrics.items[self.md.turn_metrics.items.len - 2];
                 if (prev.outcome == null and prev.started_ms != null) {
                     m.continues_previous = true;
+                    if (self.focus_layout and self.focus_key != null)
+                        self.pending_focus_prompt = self.md.lines.items[self.md.last_turn_start_li].stable_id;
                     m.server_turn = prev.server_turn;
                     m.last_accounted_seq = prev.last_accounted_seq;
                     m.last_unsequenced_end = prev.last_unsequenced_end;

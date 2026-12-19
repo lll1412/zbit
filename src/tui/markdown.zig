@@ -797,6 +797,8 @@ pub const MarkdownStreamState = struct {
     last_turn_start_li: usize = 0,
     active_tool_count: usize = 0,
     next_line_id: u64 = 1,
+    // The preview and the first committed thought line own the same key.
+    pending_thought_id: u64 = 0,
     current_code_line_no: usize = 0,
     io_opt: ?std.Io = null,
     clock_override_ms: ?i64 = null,
@@ -924,6 +926,7 @@ pub const MarkdownStreamState = struct {
         self.last_done_turn = 0;
         self.active_tools.clearRetainingCapacity();
         self.thinking_segments.clearRetainingCapacity();
+        self.pending_thought_id = 0;
         self.active_thinking_seg = null;
         self.turn_count = 0;
         self.in_code_fence = false;
@@ -962,6 +965,7 @@ pub const MarkdownStreamState = struct {
         self.lines.shrinkRetainingCapacity(line_mark);
         const think_mark = @min(self.attempt_thinking_mark, self.thinking_segments.items.len);
         self.thinking_segments.shrinkRetainingCapacity(think_mark);
+        self.pending_thought_id = 0;
         self.active_thinking_seg = null;
         self.line_buf.clearRetainingCapacity();
         self.in_code_fence = false;
@@ -1083,6 +1087,7 @@ pub const MarkdownStreamState = struct {
                 .raw_bytes = chunk.len,
             });
             self.active_thinking_seg = self.thinking_segments.items.len - 1;
+            self.pending_thought_id = self.allocLineId();
             self.committed_generation +%= 1;
         } else if (self.active_thinking_seg) |idx| {
             if (idx < self.thinking_segments.items.len) {
@@ -1682,7 +1687,8 @@ pub const MarkdownStreamState = struct {
             const copy = try alloc.dupe(u8, raw);
             errdefer alloc.free(copy);
             const seg_idx: ?u32 = if (self.active_thinking_seg) |si| @intCast(si) else null;
-            const li = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
+            const li = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx, .stable_id = self.pending_thought_id });
+            self.pending_thought_id = 0;
             if (trimmed.len > 0) {
                 if (self.currentMetrics()) |m| m.last_thought = li -| self.last_turn_start_li;
             }

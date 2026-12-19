@@ -6408,7 +6408,7 @@ test "a steer acknowledgement moves keyboard inspection to the shared header bel
     const st = &h.state;
     st.focus_layout = true;
     st.timeline_prefs = TuiAppState.focus_defaults;
-    try st.md.appendUserMessage(a, "first");
+    try st.md.appendUserMessageWithTurnId(a, "first", 7);
     st.beginMetrics();
     st.is_running = true;
     try st.md.feedThinking(a, "group\n");
@@ -6439,12 +6439,91 @@ test "a steer acknowledgement moves keyboard inspection to the shared header bel
     try h.render();
     try std.testing.expectEqual(offset, st.timeline_vp.scroll_offset);
     try std.testing.expect(st.focus_key == key);
+    // Prepending a page increases the prompt count without accepting a steer.
+    const anchor = st.scroll_anchor.?.block_id;
+    const page = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"messages":[{"role":"user","turn_id":1,"content":"older page"}]}
+    , .{});
+    defer page.deinit();
+    st.transcript_messages_req_epoch = st.session_epoch;
+    st.transcript_messages_req_gen = st.branch_generation;
+    try rpc.applySessionMessagesPayload(a, st, page.value.object);
+    try h.render();
+    try std.testing.expectEqual(3, st.md.turn_starts.items.len);
+    try std.testing.expectEqual(anchor, st.scroll_anchor.?.block_id);
+    try std.testing.expect(st.focus_key == key);
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try h.render();
     try std.testing.expect(st.foldOverride(key) == false and st.focus_key == key);
     try std.testing.expectEqualStrings("unsent", st.composer.items);
     try press(&h, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expect(st.auto_scroll);
+}
+
+test "a steer commits pending thought text without changing its child focus or scroll source" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 70, 24);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.pacer.smooth = false;
+    try st.md.appendUserMessage(a, "check");
+    st.beginMetrics();
+    st.is_running = true;
+    try st.md.feedThinking(a, "pending");
+    try rpc.sendSteerRpc(a, &h.client, st, "continue");
+    try h.render();
+    const row = try locate(&h, "思考中 ▸");
+    try clickAt(&h, row.col, row.row);
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    const key = st.focus_key orelse return error.MissingStep;
+    try std.testing.expectEqual(3, key >> 48);
+    try steerAck(&h, true);
+    try h.render();
+    try std.testing.expect(st.focus_key == key and st.scroll_anchor.?.block_id == key);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.auto_scroll);
+}
+
+test "a discarded child returns to its own header before and after a newline" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "pending", "committed\n" }) |text| {
+        var h = try Harness.init(a, std.testing.io, 64, 22);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.pacer.smooth = false;
+        try st.md.appendUserMessage(a, "first");
+        st.beginMetrics();
+        st.is_running = true;
+        st.md.markAttemptBoundary();
+        try st.md.feedThinking(a, text);
+        try state_mod.insertSanitizedText(a, st, "draft");
+        try h.render();
+        const header = try locate(&h, "思考中 ▸");
+        const key = st.visible_hits[header.row - st.visible_hit_top_y].fold_key.?;
+        try clickAt(&h, header.col, header.row);
+        try h.render();
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        try std.testing.expectEqual(3, st.focus_key.? >> 48);
+        try uxEvent(&h,
+            \\{"type":"attempt_discarded","reason":"retryable_http"}
+        );
+        try h.render();
+        try std.testing.expect(st.focus_key == key and st.scroll_anchor.?.block_id == key);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expectEqualStrings("draft", st.composer.items);
+    }
 }
 
 test "a retry with no children keeps inspection and never queues the draft" {
@@ -6454,6 +6533,11 @@ test "a retry with no children keeps inspection and never queues the draft" {
     const st = &h.state;
     st.focus_layout = true;
     st.timeline_prefs = TuiAppState.focus_defaults;
+    try st.md.appendUserMessage(a, "older");
+    st.beginMetrics();
+    try st.md.feedThinking(a, "history");
+    try st.md.feedReply(a, "older reply");
+    try st.md.finalizeIncompleteTurn(a, .completed);
     try st.md.appendUserMessage(a, "retry");
     st.beginMetrics();
     st.is_running = true;
@@ -6469,7 +6553,12 @@ test "a retry with no children keeps inspection and never queues the draft" {
     );
     try h.render();
     try std.testing.expect(!st.md.currentMetrics().?.activities.contains(.thinking));
+    const toggle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    try press(&h, toggle);
+    try h.render();
     try std.testing.expect(st.focus_key == key and st.follow_before_inspect);
+    try press(&h, toggle);
+    try h.render();
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqualStrings("unsent", st.composer.items);
     try std.testing.expect(st.queue.items.items.len == 0 and st.focus_key == key);
@@ -6602,6 +6691,35 @@ test "live details that grow after opening keep their header reachable until col
         try std.testing.expectEqual(header, try locate(&h, "思考中 ▸ next"));
         try std.testing.expect(st.auto_scroll and !try h.screenHas("first"));
     }
+}
+
+test "opening a completed turn does not pin a later live reply" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 64, 30);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "old");
+    st.beginMetrics();
+    try st.md.feedThinking(a, "history");
+    try st.md.feedReply(a, "old answer");
+    try st.md.finalizeIncompleteTurn(a, .completed);
+    try st.md.appendUserMessage(a, "new");
+    st.beginMetrics();
+    st.is_running = true;
+    try h.render();
+    const header = try locate(&h, "▸ 用时 ");
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    st.md.clock_override_ms = 400;
+    try h.render();
+    try std.testing.expect(st.auto_scroll and try h.screenHas("history"));
+    for (0..40) |_| try st.md.feedReply(a, "new line\n");
+    try st.md.feedReply(a, "latest");
+    try h.render();
+    try std.testing.expect(try h.screenHas("latest"));
 }
 
 test "mouse to keyboard disclosure preserves follow and double toggles never flash details" {
@@ -6751,10 +6869,40 @@ test "a narrow summary keeps elapsed time and one tool call in both languages" {
         try st.md.finalizeIncompleteTurn(a, .completed);
         try h.render();
         try std.testing.expect(try h.screenHas(if (en) "Took 1.2s · 1 call" else "用时 1.2s · 工具 1"));
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        try std.testing.expect(try h.screenHas("▌▸"));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expect(try h.screenHas("▌▾"));
         st.md.currentMetrics().?.outcome = .failed;
         try h.render();
         try std.testing.expect(try h.screenHas(if (en) "Turn failed" else "本轮出错"));
         try std.testing.expect(try h.screenHas("×1"));
+    }
+}
+
+test "a narrow summary at the minimum width budgets for the count before its label" {
+    const a = std.testing.allocator;
+    for ([_]u16{ 20, 21 }) |width| {
+        var h = try Harness.init(a, std.testing.io, width, 18);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 0;
+        try st.md.appendUserMessage(a, "check");
+        st.beginMetrics();
+        try st.md.appendToolEndWithTarget(a, "id", "read", "", false, "ok");
+        try st.md.feedReply(a, "result");
+        st.md.clock_override_ms = 630_000;
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try h.render();
+        try std.testing.expect(try h.screenHas("10m 30s") and try h.screenHas("×1"));
+        st.md.currentMetrics().?.outcome = .failed;
+        try h.render();
+        try std.testing.expect(try h.screenHas("Failed") and try h.screenHas("×1"));
     }
 }
 

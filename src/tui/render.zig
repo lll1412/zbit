@@ -144,7 +144,7 @@ pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Write
 
 /// Block-focus highlight: selection background across the card width plus a left marker.
 /// `body` is a borrowed window; cells are rewritten in place.
-fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, tokens: anytype, workbench: bool) void {
+fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, tokens: anytype, workbench: bool, progress: bool) void {
     var c: u16 = 0;
     while (c < card_w) : (c += 1) {
         const col = card_x + c;
@@ -155,6 +155,11 @@ fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, token
     // The workbench reserves the first cell for a marker. Reuse it in
     // inspection mode, so selection is also visible without background colors.
     if (card_w > 0 and (workbench or card_x > 0)) {
+        // Keep the disclosure caret or spinner in the adjacent spacer.
+        // The label and both margins stay put even without footer hints.
+        if (progress and workbench and card_w >= 2) {
+            if (body.readCell(card_x, row)) |glyph| body.writeCell(card_x + 1, row, glyph);
+        }
         body.writeCell(if (workbench) card_x else card_x - 1, row, .{
             .char = .{ .grapheme = "▌", .width = 1 },
             .style = .{ .fg = tokens.accent, .bg = tokens.selection_bg, .bold = true },
@@ -380,6 +385,7 @@ fn paintFoldTree(body: vaxis.Window, tokens: ThemeTokens, vr: VisualRow, row: u1
 
 const LiveStep = struct {
     label: []const u8,
+    short_label: []const u8 = "",
     detail: []const u8 = "",
     kind: enum { thought, tool, command, summary } = .tool,
     tool_count: u32 = 0,
@@ -429,9 +435,10 @@ fn turnSummary(fa: std.mem.Allocator, lang: theme.Language, m: *const md_mod.Tur
         try lang.print(fa, "{d} tool calls", "{d} 次工具调用", .{count});
     var buf: [32]u8 = undefined;
     const outcome = m.outcome.?;
+    const duration = if (m.elapsed_ms) |ms| try turnDuration(fa, &buf, ms) else "";
     const label = switch (outcome) {
-        .completed => if (m.elapsed_ms) |ms|
-            try lang.print(fa, "Took {s}", "用时 {s}", .{try turnDuration(fa, &buf, ms)})
+        .completed => if (duration.len > 0)
+            try lang.print(fa, "Took {s}", "用时 {s}", .{duration})
         else if (calls.len > 0) calls else lang.text("Time not recorded", "未记录用时"),
         .failed => lang.text("Turn failed", "本轮出错"),
         .interrupted => lang.text("Stopped", "已停止"),
@@ -446,6 +453,11 @@ fn turnSummary(fa: std.mem.Allocator, lang: theme.Language, m: *const md_mod.Tur
         },
         .failed = outcome == .failed,
         .label = label,
+        .short_label = switch (outcome) {
+            .completed => label[label.len - duration.len ..],
+            .failed => lang.text("Failed", "出错"),
+            .interrupted => label,
+        },
         .detail = if (count > 0 and (outcome != .completed or m.elapsed_ms != null)) try fa.print("· {s}", .{calls}) else "",
     };
 }
@@ -627,9 +639,20 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
     const fg = if (active) tokens.accent else if (vr.level == 2 or (live != null and live.?.failed)) tokens.err else tokens.fg_secondary;
     var style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = active };
     _ = win.printSegment(.{ .text = glyph, .style = style }, .{ .col_offset = col, .wrap = .none });
-    const label = if (live) |step| step.label else vr.text;
+    var label = if (live) |step| step.label else vr.text;
     if (label.len == 0) return;
     const text_x = col + Layout.timeline_col_offset;
+    // Budget for the shortest count before painting the label. At 20
+    // columns the elapsed time or failure still needs to fit next to ×N.
+    const minimal_count = if (summary and live.?.detail.len != 0)
+        try fa.print("×{d}", .{live.?.tool_count})
+    else
+        "";
+    if (minimal_count.len > 0) {
+        const gap: u16 = if (expandable and !caret_first) 3 else 1;
+        const budget = width -| text_x -| gap -| win.gwidth(minimal_count);
+        if (win.gwidth(label) > budget) label = clipSliceToCols(win, live.?.short_label, budget);
+    }
     if (live != null and live.?.failed) style.fg = tokens.err;
     _ = win.printSegment(.{ .text = clipSliceToCols(win, label, width -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
     const step = live orelse return;
@@ -651,7 +674,7 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
                 lang.text("· 1 call", "· 工具 1")
             else
                 try lang.print(fa, "· {d} calls", "· 工具 {d}", .{step.tool_count});
-            if (win.gwidth(calls) > room) calls = try fa.print("×{d}", .{step.tool_count});
+            if (win.gwidth(calls) > room) calls = minimal_count;
         }
         if (win.gwidth(calls) <= room) _ = win.printSegment(.{ .text = calls, .style = muted }, .{ .col_offset = detail_x, .wrap = .none });
         return;
@@ -1709,7 +1732,6 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         tl_cache.setRoomy(roomy);
-        const prev_turns = tl_cache.total_turns;
         const prev_misses = tl_cache.misses;
         const prev_tail_gen = tl_cache.tail_generation;
         const prev_tail_tenth = tl_cache.tail_working_tenth;
@@ -1778,7 +1800,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         const cache_rebuilt = tl_cache.misses != prev_misses;
-        if (is_root_tl and cache_rebuilt) layout.anchorNewSteer(state, prev_turns);
+        if (is_root_tl and cache_rebuilt) layout.restorePromptFocus(state);
         const tail_rebuilt = (tl_cache.tail_generation != prev_tail_gen) or
             (tl_cache.tail_working_tenth != prev_tail_tenth) or
             (tl_cache.tail_valid != prev_tail_valid) or
@@ -1832,7 +1854,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             if (idx >= total) break :reading false;
             const header = layout.cacheVisualRowAt(tl_cache, idx);
             break :reading header.vkind == .turn_progress and header.source_id == anchor.block_id and
-                header.fold_key != null and !header.fold_is_folded;
+                !header.fold_is_folded and layout.isLiveProgress(tl_md, header);
         };
         if (tl_cache.follow_after_fold and !revealing and !reading_live_turn and scroll_off + vis_body_h >= total) {
             tl_cache.follow_after_fold = false;
@@ -2179,7 +2201,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             {
                 inspection.visible = true;
                 if (vr.fold_key != null) inspection.folded = vr.fold_is_folded;
-                paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout);
+                paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout, vr.vkind == .turn_progress);
             }
         }
         if (is_root_tl) paintStreamGlow(body, tokens, state, fresh_text, scroll_off, top_banner_rows, marker_x, card_x, card_w);
