@@ -5585,7 +5585,7 @@ pub const Session = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             break :blk .{
-                .paused = self.journal.paused or self.journal.held_at != 0,
+                .paused = self.journal.paused,
                 .running = self.isTurnActive() or self.dispatching_command,
             };
         };
@@ -5737,7 +5737,7 @@ pub const Session = struct {
                 }
                 var declined = m;
                 declined.accepted = false;
-                _ = self.journal.apply(alloc, self.branch_generation, declined, self) catch {};
+                _ = try self.journal.apply(alloc, self.branch_generation, declined, self);
             }
             return false;
         }
@@ -6429,6 +6429,10 @@ pub const Session = struct {
         return self.next_seq;
     }
 
+    pub fn sessionEpoch(self: *const Session) u64 {
+        return self.session_epoch;
+    }
+
     pub fn switchToWal(self: *Session, target_wal_path: []const u8) !void {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
@@ -6459,12 +6463,21 @@ pub const Session = struct {
             if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
 
             const refreshed_offset: ?u64 = if (self.wal) |*w| try w.file.length(self.io) else null;
+            var staged = try stageWalHydrationFromRecords(self, tree.parent.records, tree.parent.unknown_meta);
+            var staged_committed = false;
+            errdefer if (!staged_committed) staged.deinit(l0);
+
             self.wal_health = tree.parent.health;
             if (self.wal) |*w| {
                 if (refreshed_offset) |off| w.offset = off;
+                if (staged.last_seq + 1 > w.next_seq) {
+                    w.next_seq = staged.last_seq + 1;
+                }
             }
             resetPerSessionRuntimeState(self);
-            try applySessionTreeJointRecoveryFromTree(self, self.active_wal_path, &tree, false);
+            staged_committed = true;
+            commitStagedWalHydration(self, &staged, true);
+            try applySessionTreeJointRecoveryFromTree(self, self.active_wal_path, &tree, true);
             self.session_epoch += 1;
             publishSessionMemorySnapshot(self);
             emitSessionMemorySample(self, .session_change, null);
@@ -7837,13 +7850,18 @@ fn stageWalHydrationFromRecordsWithBlobs(
         if (rec.branch_generation > bg) bg = rec.branch_generation;
         if (rec.turn_id > max_turn) max_turn = rec.turn_id;
         if (rec.kind == .input_applied and rec.payload_json.len > 2) {
-            const parsed_ia = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch null;
+            const parsed_ia = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
             if (parsed_ia) |p| {
                 defer p.deinit();
                 if (p.value == .object) {
                     if (p.value.object.get("message_id")) |mv| {
                         if (mv == .string and mv.string.len > 0) {
-                            try staged.applied_input_ids.append(l0, try l0.dupe(u8, mv.string));
+                            const dup_id = try l0.dupe(u8, mv.string);
+                            errdefer l0.free(dup_id);
+                            try staged.applied_input_ids.append(l0, dup_id);
                         }
                     }
                 }
@@ -7866,7 +7884,10 @@ fn stageWalHydrationFromRecordsWithBlobs(
         if (rec.kind == .turn_accepted) last_acc_ridx = ridx;
         if (rec.payload_json.len <= 2) continue;
 
-        const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
@@ -8947,7 +8968,7 @@ const JournalQueue = struct {
         if (m.op.len > 0) {
             if (q.receipts.get(key)) |prior| {
                 if (prior.generation != generation or !std.mem.eql(u8, &prior.digest, &digest)) return error.OperationConflict;
-                return .{ .changed = false, .accepted = prior.state != .rejected };
+                return .{ .changed = false, .accepted = prior.state != .rejected or prior.item_id != 0 };
             }
             if (m.kind == .send or m.kind == .inject) {
                 if (q.receipts.count() >= 262144) return error.OperationLimit;
@@ -9109,6 +9130,8 @@ const JournalQueue = struct {
         if (live) |s| {
             if (enqueue or m.kind == .edit) {
                 try checkWalHeadroom(s, commit_data.len, bytes, q.items.items.len + 1);
+            } else if (m.kind == .hold and q.items.items.len > 0) {
+                try checkWalHeadroom(s, commit_data.len, q.wire_bytes, q.items.items.len);
             }
             try appendWalWithPayload(s, .queue_change, 0, 0, 0, "", commit_data);
         }
@@ -15502,7 +15525,10 @@ fn buildSegmentsFromHistory(l0: std.mem.Allocator, history: []const HistoryEntry
     var fresh = mem_mod.SegmentStore.init();
     errdefer fresh.deinit(l0);
     for (history) |*e| {
-        try appendSerializedHistoryEntry(&fresh, l0, e);
+        appendSerializedHistoryEntry(&fresh, l0, e) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |ev| return ev,
+        };
     }
     return fresh;
 }
@@ -29302,28 +29328,31 @@ test "durable queue: interrupt always pauses and cancels despite poisoned/full W
                 k[30] = 0x5A;
                 s_oom.journal.receipts.putAssumeCapacity(k, .{ .digest = k, .generation = 0, .item_id = 0, .state = .committed });
             }
-            // Fail on the receipts map grow allocation (after mutationDigest req_data succeeds).
-            var saw_oom = false;
+            // Verify BOTH OOM points separately: (1) req_data serialization (fail_idx = 0)
+            // and (2) q.receipts.ensureUnusedCapacity (advancing past req_data by resetting paused = false).
+            var distinct_ooms: usize = 0;
+            var succeeded_after_ooms = false;
             for (0..8) |fail_idx| {
+                s_oom.journal.paused = false;
                 var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
                 oom_allocs.l0 = failing.allocator();
                 const res = s_oom.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_oom_intr" });
                 oom_allocs.l0 = gpa;
                 if (res) |_| {
+                    succeeded_after_ooms = true;
                     break;
                 } else |err| {
-                    try std.testing.expectEqual(error.OutOfMemory, err);
-                    if (s_oom.journal.paused) {
-                        saw_oom = true;
-                        try std.testing.expectEqual(saved_rev, s_oom.journal.revision);
-                        try std.testing.expectEqual(saved_offset, s_oom.wal.?.offset);
-                        break;
-                    }
+                    try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+                    try std.testing.expect(s_oom.journal.paused);
+                    try std.testing.expectEqual(saved_rev, s_oom.journal.revision);
+                    try std.testing.expectEqual(saved_offset, s_oom.wal.?.offset);
+                    distinct_ooms += 1;
                 }
             }
-            try std.testing.expect(saw_oom);
-            _ = try s_oom.changeQueue(.{ .kind = .resume_queue, .op = "op_oom_res" });
-            try std.testing.expect(try s_oom.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_oom_intr" }));
+            try std.testing.expect(distinct_ooms >= 2 and succeeded_after_ooms);
+            if (!s_oom.journal.paused) {
+                try std.testing.expect(try s_oom.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_oom_intr2" }));
+            }
         }
         {
             const s_reopen = try Session.create(&oom_allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
@@ -30279,6 +30308,200 @@ test "durable queue: replay preserves pause across headless run after crash and 
             try s3.switchToWal(path);
             try std.testing.expectEqual(@as(usize, 1), s3.pendingUserCount());
             try std.testing.expect(!s3.journal.paused);
+        }
+    }
+
+    // 19. Finding #1 (r6): hold respects WAL headroom, while an already-held item can still resume, remove, or start.
+    {
+        for ([_]bool{ true, false }) |do_remove| {
+            const path = try std.fs.path.join(gpa, &.{ dir, if (do_remove) "hold_hdr_rm.wal" else "hold_hdr_start.wal" });
+            defer gpa.free(path);
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s = try Session.create(&allocs, io, .{ .wal_path = path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+            defer s.deinit();
+            s.active_turn_id = 1;
+            s.turn_active.store(true, .release);
+            _ = try s.changeQueue(.{ .kind = .send, .text = "item hold", .op = "op_hold_item" });
+
+            // Too close to headroom boundary -> hold rejected with error.WalFull.
+            const real_off = s.wal.?.offset;
+            s.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 66000;
+            try std.testing.expectError(error.WalFull, s.changeQueue(.{ .kind = .hold, .op = "op_hold_fail" }));
+            try std.testing.expectEqual(@as(u64, 0), s.journal.held_at);
+
+            // Hold when headroom allows, then approach boundary and verify resume_queue + remove / turn_accepted succeed.
+            s.wal.?.offset = real_off;
+            try std.testing.expect(try s.changeQueue(.{ .kind = .hold, .op = "op_hold_ok" }));
+            const held_ver = s.journal.held_at;
+            try std.testing.expect(held_ver != 0);
+            s.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 66000;
+            try std.testing.expect(try s.changeQueue(.{ .kind = .resume_queue, .expected_hold = held_ver, .op = "op_hold_unhold" }));
+            if (do_remove) {
+                try std.testing.expect(try s.changeQueue(.{ .kind = .remove, .id = 1, .op = "op_hold_rm" }));
+                try std.testing.expectEqual(@as(usize, 0), s.pendingUserCount());
+            } else {
+                s.turn_active.store(false, .release);
+                s.active_turn_id = 0;
+                s.journal.claimed = 1;
+                var emitted_h = false;
+                var tid_h: u64 = s.next_turn_id;
+                _ = executeTurnWithInput(s, "item hold", 0, .{ .message_id = "op_hold_item", .queue_id = 1 }, &emitted_h, &tid_h) catch {};
+                try std.testing.expectEqual(@as(usize, 0), s.pendingUserCount());
+            }
+        }
+    }
+
+    // 20. Finding #2 (r6): OOM in same-WAL switchToWal preserves session.journal.receipts so retries stay idempotent.
+    {
+        var oom_allocs = mem_mod.Allocators.init(gpa);
+        const path = try std.fs.path.join(gpa, &.{ dir, "same_wal_oom.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        {
+            const s = try Session.create(&oom_allocs, io, .{ .wal_path = path, .endpoint_url = "mock" }, &ext, &reg);
+            defer s.deinit();
+            _ = try s.changeQueue(.{ .kind = .send, .text = "seeded same", .op = "op_same_wal" });
+            _ = try s.changeQueue(.{ .kind = .remove, .id = 1, .op = "op_same_rm" });
+            try std.testing.expectEqual(@as(usize, 0), s.pendingUserCount());
+
+            var saw_oom = false;
+            var succeeded = false;
+            for (0..64) |fail_idx| {
+                var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+                oom_allocs.l0 = failing.allocator();
+                const res = s.switchToWal(path);
+                oom_allocs.l0 = gpa;
+                if (res) |_| {
+                    succeeded = true;
+                    break;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    saw_oom = true;
+                    // Journal receipts MUST still contain op_same_wal so retry never appends duplicate!
+                    try std.testing.expect(!try s.changeQueue(.{ .kind = .send, .text = "seeded same", .op = "op_same_wal" }));
+                }
+            }
+            try std.testing.expect(saw_oom and succeeded);
+            try std.testing.expect(!try s.changeQueue(.{ .kind = .send, .text = "seeded same", .op = "op_same_wal" }));
+        }
+        {
+            const s2 = try Session.create(&oom_allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+            defer s2.deinit();
+            try s2.switchToWal(path);
+        }
+    }
+
+    // 21. Finding #4 (r6): OOM in stageWalHydrationFromRecords propagates error.OutOfMemory (never swallowed).
+    {
+        var oom_allocs = mem_mod.Allocators.init(gpa);
+        const path = try std.fs.path.join(gpa, &.{ dir, "hydrate_steer_oom.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const s = try Session.create(&oom_allocs, io, .{ .wal_path = path, .endpoint_url = "mock" }, &ext, &reg);
+        defer s.deinit();
+
+        const recs = [_]store.WalRecord{
+            .{ .seq = 1, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"A\"}" },
+            .{ .seq = 2, .branch_generation = 0, .kind = .queue_steer, .turn_id = 1, .step_idx = 1, .payload_json = "{\"prompt\":\"<user_steer seq=\\\"1\\\">steer_S</user_steer>\"}" },
+            .{ .seq = 3, .branch_generation = 0, .kind = .input_applied, .turn_id = 1, .step_idx = 1, .payload_json = "{\"message_id\":\"env_1\",\"mode\":\"steer\"}" },
+            .{ .seq = 4, .branch_generation = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        };
+        var saw_oom = false;
+        var succeeded = false;
+        for (0..64) |fail_idx| {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            oom_allocs.l0 = failing.allocator();
+            const res = stageWalHydrationFromRecords(s, &recs, null);
+            oom_allocs.l0 = gpa;
+            if (res) |*staged_val| {
+                var st = staged_val.*;
+                defer st.deinit(gpa);
+                var found_steer = false;
+                for (st.history.items) |h| {
+                    if (h.kind == .system_note and std.mem.indexOf(u8, h.content, "steer_S") != null) found_steer = true;
+                }
+                try std.testing.expect(found_steer);
+                succeeded = true;
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+            }
+        }
+        try std.testing.expect(saw_oom and succeeded);
+    }
+
+    // 22. Finding #7 (r6): interruptRootTurnScoped Step 2 miss propagates WalPoisoned / WalFull.
+    {
+        const path = try std.fs.path.join(gpa, &.{ dir, "step2_miss_wal_err.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const s = try Session.create(&allocs, io, .{ .wal_path = path, .endpoint_url = "mock" }, &ext, &reg);
+        defer s.deinit();
+        // active_turn_id == 7 matches Step 1, but cancel_scope has no active epoch so Step 2 misses.
+        s.active_turn_id = 7;
+        s.wal.?.poisoned = true;
+        try std.testing.expectError(error.WalPoisoned, s.interruptRootTurnScoped(7, null, "op_miss_poison"));
+        s.wal.?.poisoned = false;
+        s.wal.?.offset = store.BlobStore.max_wal_scan_bytes;
+        try std.testing.expectError(error.WalFull, s.interruptRootTurnScoped(7, null, "op_miss_full"));
+    }
+
+    // 23. Finding #8 (r6): preflight-rejected previously-accepted item keeps initial enqueue retry accepted=true.
+    {
+        const path = try std.fs.path.join(gpa, &.{ dir, "preflight_reject_retry.wal" });
+        defer gpa.free(path);
+        {
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s1 = try Session.create(&allocs, io, .{ .wal_path = path, .endpoint_url = "mock" }, &ext, &reg);
+            defer s1.deinit();
+            s1.active_turn_id = 1;
+            s1.turn_active.store(true, .release);
+            s1.turn_active_for_steer = true;
+            const res1 = try s1.applyQueueMutation(.{ .kind = .inject, .mode = .steer, .text = "@missing.txt", .op = "op_f8_steer" });
+            try std.testing.expect(res1.changed and res1.accepted);
+            s1.turn_active_for_steer = false;
+            s1.turn_active.store(false, .release);
+            s1.active_turn_id = 0;
+
+            _ = try s1.changeQueue(.{ .kind = .edit, .id = 1, .mode = .follow_up, .op = "op_f8_edit" });
+            _ = try s1.changeQueue(.{ .kind = .reject, .id = 1, .op = "op_f8_rej" });
+            const rc = try s1.queueReceipt(gpa, "op_f8_steer");
+            defer gpa.free(rc);
+            try std.testing.expect(std.mem.indexOf(u8, rc, "\"state\":\"rejected\"") != null);
+
+            const retry_live = try s1.applyQueueMutation(.{ .kind = .inject, .mode = .steer, .text = "@missing.txt", .op = "op_f8_steer" });
+            try std.testing.expect(!retry_live.changed and retry_live.accepted);
+        }
+        {
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s2 = try Session.create(&allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+            defer s2.deinit();
+            try s2.switchToWal(path);
+            const rc2 = try s2.queueReceipt(gpa, "op_f8_steer");
+            defer gpa.free(rc2);
+            try std.testing.expect(std.mem.indexOf(u8, rc2, "\"state\":\"rejected\"") != null);
+
+            const retry_replay = try s2.applyQueueMutation(.{ .kind = .inject, .mode = .steer, .text = "@missing.txt", .op = "op_f8_steer" });
+            try std.testing.expect(!retry_replay.changed and retry_replay.accepted);
         }
     }
 }

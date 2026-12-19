@@ -404,7 +404,7 @@ fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMa
         state.queue_hold = 0;
         state.queue_waiting = false;
     }
-    state.queue_auto_paused = (jsonBool(obj, "paused") orelse false) and !state.queue_waiting;
+    state.queue_auto_paused = (jsonBool(obj, "paused") orelse false) and held == 0 and !state.queue_waiting;
     const paused_notice = state.language().text("Queue paused · Ctrl+Q to review", "队列已暂停 · Ctrl+Q 核对");
     if (state.queue_auto_paused) {
         state.setNotice(paused_notice);
@@ -1594,12 +1594,17 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
     }
 }
 
+fn sha256HexMatchesDigest(digest: [32]u8, hex: []const u8) bool {
+    if (hex.len != 64) return false;
+    const expected_hex = std.fmt.bytesToHex(digest, .lower);
+    return std.mem.eql(u8, hex, &expected_hex);
+}
+
 fn sha256HexMatchesText(text: []const u8, hex: []const u8) bool {
     if (hex.len != 64) return false;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-    const expected_hex = std.fmt.bytesToHex(digest, .lower);
-    return std.mem.eql(u8, hex, &expected_hex);
+    return sha256HexMatchesDigest(digest, hex);
 }
 
 fn captureDurableRetryPrompt(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.ObjectMap) !bool {
@@ -1614,6 +1619,12 @@ fn captureDurableRetryPrompt(l0: std.mem.Allocator, state: *TuiAppState, p: std.
             if (state.historyLen() > 0) {
                 const latest = state.historyAt(state.historyLen() - 1);
                 if (sha256HexMatchesText(latest, sha)) break :blk latest;
+            }
+            var idx = state.local_queued_prompts.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const entry = state.local_queued_prompts.items[idx];
+                if (sha256HexMatchesDigest(entry.sha256, sha)) break :blk entry.text;
             }
         } else if (op_id_opt) |op_id| {
             if (std.mem.eql(u8, op_id, &state.pending_op) and state.historyLen() > 0) {
@@ -2118,6 +2129,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.resetTranscriptPagination();
     state.clearPendingTurnPrompt(l0);
     state.clearPendingSteers(l0);
+    state.clearLocalQueuedPrompts(l0);
     state.queue.clearOtherEpochs(l0, state.session_epoch);
     state.req_queue_list = null;
     state.req_queue_change = null;
@@ -3256,6 +3268,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 defer l0.free(text);
                                 if (jsonBool(robj, "accepted") == false) {
                                     try state.appendReturnedDraft(l0, text);
+                                } else {
+                                    try state.rememberLocalQueuedPrompt(l0, text);
                                 }
                             }
                             requestQueue(client, state);
@@ -3296,6 +3310,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.active_turn_epoch = null;
                         state.clearPendingTurnPrompt(l0);
                         state.clearPendingSteers(l0);
+                        state.clearLocalQueuedPrompts(l0);
                         state.turn_interrupt_requested = false;
                         state.queue_auto_paused = false;
                         state.clearDraftMemory(l0);

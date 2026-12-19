@@ -7995,3 +7995,80 @@ test "durable queue: turn_started without prompt_sha256 preserves local transcri
     try std.testing.expect(try h.screenHas("task-123456789"));
     try std.testing.expect(!try h.screenHas("[REDACTED]"));
 }
+
+test "durable queue: peer review hold preserves local awaiting_turn_start and deferred_turn_stop" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_peer_hold.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.durable_queue = true;
+    try rpc.sendPromptRpc(a, &h.client, "B", st);
+    const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+    defer a.free(send_ok);
+    try event(&h, send_ok);
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":1,"prompt":"A","client_op_id":"other-a"}
+    );
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(@as(?u64, 1), st.preceding_turn);
+    try std.testing.expect(st.awaiting_turn_start and st.deferred_turn_stop);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":1,"ok":true}
+    );
+    try std.testing.expect(st.req_queue_list != null);
+    const held_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":2,\"mode\":\"follow_up\",\"client_op_id\":\"{s}\",\"text\":\"B\"}}],\"version\":4,\"paused\":true,\"held_version\":5}}}}", .{ st.req_queue_list.?, &st.pending_op });
+    defer a.free(held_list);
+    try event(&h, held_list);
+    try std.testing.expect(!st.queue_auto_paused);
+    try std.testing.expect(st.awaiting_turn_start and st.deferred_turn_stop);
+    const start_b = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":2,\"targeted_interrupt\":true,\"prompt\":\"B\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+    defer a.free(start_b);
+    try event(&h, start_b);
+    const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_peer_hold.ndjson", a, .limited(8192));
+    defer a.free(wire);
+    try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"method\":\"turn/interrupt\""));
+    try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"expected_turn\":2"));
+}
+
+test "durable queue: failed follow_up queued via turn/inject restores unredacted text from local_queued_prompts" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_fu_sha_retry.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.durable_queue = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"A","turn_id":1}
+    );
+    const raw_fu = "check task-123456789 @missing.txt";
+    try rpc.sendTurnInjectRpc(a, &h.client, st, "follow_up", raw_fu);
+    const ack = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true,\"mode\":\"follow_up\"}}}}", .{st.req_turn_inject.?});
+    defer a.free(ack);
+    try event(&h, ack);
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":1,"ok":true}
+    );
+    const empty_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[],\"version\":3,\"paused\":false,\"held_version\":0}}}}", .{st.req_queue_list.?});
+    defer a.free(empty_list);
+    try event(&h, empty_list);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw_fu, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const done_ev = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"done\",\"turn_id\":2,\"ok\":false,\"err_msg\":\"InvalidReference\",\"prompt\":\"check ta[REDACTED] @missing.txt\",\"prompt_sha256\":\"{s}\",\"client_op_id\":\"op-fu-bad\"}}}}", .{&hex});
+    defer a.free(done_ev);
+    try event(&h, done_ev);
+    try std.testing.expectEqualStrings(raw_fu, st.retry_prompt.?);
+    try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings(raw_fu, st.composer.items);
+}

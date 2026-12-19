@@ -2315,10 +2315,17 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         break :blk resolved;
     };
 
-    const res = self.session.switchToWalAndExportTranscriptJson(target_path, ctx.l0) catch |err| switch (err) {
-        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
-        error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_locked, "session is locked by another process"),
-        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
+    const before_epoch = self.session.sessionEpoch();
+    const res = self.session.switchToWalAndExportTranscriptJson(target_path, ctx.l0) catch |err| {
+        if (self.session.sessionEpoch() != before_epoch) {
+            self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
+            self.session.armRecoveredQueue();
+        }
+        return switch (err) {
+            error.SessionBusy => rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+            error.SessionLocked => rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_locked, "session is locked by another process"),
+            else => rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
+        };
     };
     self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
     self.session.armRecoveredQueue();
@@ -4296,25 +4303,27 @@ test "turn/interrupt cancels active turn on empty queue even when WAL is full or
     try std.testing.expect(std.mem.indexOf(u8, rc.response_json, "\"state\":\"unknown\"") != null);
 
     // Finding #3 (r5): OOM on req_data with mismatched expected_turn/expected_version must NOT cancel active turn!
-    session.wal.?.poisoned = false;
-    session.wal.?.offset = 0;
-    const tok_guard = session.cancel_scope.beginEpoch(io, 0);
-    defer session.cancel_scope.clearActiveEpoch(io, tok_guard.epoch);
-    var fail_turn = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    allocs.l0 = fail_turn.allocator();
-    const res_bad_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"expected_turn\":99,\"client_op_id\":\"op_bad_turn_oom\"}}");
-    allocs.l0 = a;
-    defer a.free(res_bad_turn.response_json);
-    try std.testing.expect(std.mem.indexOf(u8, res_bad_turn.response_json, "\"error\":") != null);
-    try std.testing.expect(!tok_guard.isCancelled());
+    {
+        session.wal.?.poisoned = false;
+        session.wal.?.offset = 0;
+        const tok_guard = session.cancel_scope.beginEpoch(io, 0);
+        defer session.cancel_scope.clearActiveEpoch(io, tok_guard.epoch);
+        var fail_turn = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        allocs.l0 = fail_turn.allocator();
+        const res_bad_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"expected_turn\":99,\"client_op_id\":\"op_bad_turn_oom\"}}");
+        allocs.l0 = a;
+        defer a.free(res_bad_turn.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res_bad_turn.response_json, "\"error\":") != null);
+        try std.testing.expect(!tok_guard.isCancelled());
 
-    var fail_ver = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    allocs.l0 = fail_ver.allocator();
-    const res_bad_ver = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/interrupt\",\"params\":{\"expected_version\":999,\"client_op_id\":\"op_bad_ver_oom\"}}");
-    allocs.l0 = a;
-    defer a.free(res_bad_ver.response_json);
-    try std.testing.expect(std.mem.indexOf(u8, res_bad_ver.response_json, "\"error\":") != null);
-    try std.testing.expect(!tok_guard.isCancelled());
+        var fail_ver = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        allocs.l0 = fail_ver.allocator();
+        const res_bad_ver = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/interrupt\",\"params\":{\"expected_version\":999,\"client_op_id\":\"op_bad_ver_oom\"}}");
+        allocs.l0 = a;
+        defer a.free(res_bad_ver.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res_bad_ver.response_json, "\"error\":") != null);
+        try std.testing.expect(!tok_guard.isCancelled());
+    }
 
     // Finding #12 (r4) & #7 (r5): serializeEventNotification emits prompt_sha256 of raw prompt on .turn_started and .done.
     const raw_prompt = "check sk-1234567890abcdef1234567890";
@@ -4338,6 +4347,53 @@ test "turn/interrupt cancels active turn on empty queue even when WAL is full or
     defer a.free(done_json);
     try std.testing.expect(std.mem.indexOf(u8, done_json, expected_hex[0..]) != null);
     try std.testing.expect(std.mem.indexOf(u8, done_json, raw_prompt) == null);
+
+    // Finding #3 (r6): session/resume OOM during transcript export after switchToWal still arms queue & resets hub.
+    {
+        const wal_res_a = try std.fs.path.join(a, &.{ dir, "resume_src_a.wal" });
+        defer a.free(wal_res_a);
+        const wal_res_b = try std.fs.path.join(a, &.{ dir, "resume_target_b.wal" });
+        defer a.free(wal_res_b);
+        {
+            const sb = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_b, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+            defer sb.deinit();
+            _ = try sb.changeQueue(.{ .kind = .send, .text = "resume item B", .op = "op_res_b" });
+            _ = try sb.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_pause_res_b" });
+            try sb.appendUserMessage("hello history");
+        }
+        const sr = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_a, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+        defer sr.deinit();
+        var hub_r = SubscriptionHub.init(a, io, 16);
+        defer hub_r.deinit();
+        var ctrl_r = RpcDispatcher{ .session = sr, .hub = &hub_r, .role = .controller };
+
+        const before_epoch = sr.sessionEpoch();
+        const resume_req = try std.json.Stringify.valueAlloc(a, .{
+            .jsonrpc = "2.0",
+            .id = 6,
+            .method = "session/resume",
+            .params = .{ .path = wal_res_b },
+        }, .{});
+        defer a.free(resume_req);
+        var saw_epoch_arm = false;
+        for (0..48) |fail_idx| {
+            var fail_res = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            const r = ctrl_r.dispatchLine(fail_res.allocator(), resume_req);
+            if (r) |ok_r| {
+                defer fail_res.allocator().free(ok_r.response_json);
+                if (std.mem.indexOf(u8, ok_r.response_json, "\"error\":") == null) break;
+            } else |_| {}
+            if (sr.sessionEpoch() != before_epoch) {
+                saw_epoch_arm = true;
+                try std.testing.expectEqual(@as(usize, 1), sr.pendingUserCount());
+                const q_res = try ctrl_r.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/resume\",\"params\":{}}");
+                defer a.free(q_res.response_json);
+                try std.testing.expect(std.mem.indexOf(u8, q_res.response_json, "\"paused\":false") != null);
+                break;
+            }
+        }
+        try std.testing.expect(saw_epoch_arm);
+    }
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {

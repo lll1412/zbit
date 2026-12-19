@@ -1366,6 +1366,7 @@ fn handleKeyPressInner(
                                 state.setNotice(state.language().text("Queue update failed, draft preserved", "队列更新失败，已保留草稿"));
                                 return;
                             };
+                            try state.rememberLocalQueuedPrompt(l0, replacement);
                             return;
                         }
                         l0.free(selected.text);

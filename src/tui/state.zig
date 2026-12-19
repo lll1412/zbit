@@ -1757,6 +1757,7 @@ pub const TuiAppState = struct {
     pending_turn_prompt: ?[]u8 = null,
     pending_turn_prompt_sha256: ?[32]u8 = null,
     pending_follow_up_inject: ?[]u8 = null,
+    local_queued_prompts: std.ArrayList(LocalQueuedPrompt) = .empty,
     pending_steers: RunningQueue = .{},
     awaiting_turn_start: bool = false,
     targeted_steer: bool = false,
@@ -2070,6 +2071,11 @@ pub const TuiAppState = struct {
     req_child_interrupt: ?u64 = null,
     req_session_subscribe: ?u64 = null,
 
+    pub const LocalQueuedPrompt = struct {
+        sha256: [32]u8,
+        text: []u8,
+    };
+
     // Paste markers and accepted references belong to the text, not to the editor.
     pub const Draft = struct {
         text: std.ArrayList(u8) = .empty,
@@ -2135,6 +2141,8 @@ pub const TuiAppState = struct {
         }
         self.clearPendingSteers(alloc);
         self.pending_steers.deinit(alloc);
+        self.clearLocalQueuedPrompts(alloc);
+        self.local_queued_prompts.deinit(alloc);
         if (self.deferred_initial_prompt) |p| {
             alloc.free(p);
             self.deferred_initial_prompt = null;
@@ -3027,6 +3035,28 @@ pub const TuiAppState = struct {
             alloc.free(old);
             self.pending_follow_up_inject = null;
         }
+    }
+
+    pub fn clearLocalQueuedPrompts(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.local_queued_prompts.items) |entry| alloc.free(entry.text);
+        self.local_queued_prompts.clearRetainingCapacity();
+    }
+
+    pub fn rememberLocalQueuedPrompt(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+        if (text.len == 0) return;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        for (self.local_queued_prompts.items) |entry| {
+            if (std.mem.eql(u8, &entry.sha256, &digest)) return;
+        }
+        const owned = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned);
+        try self.local_queued_prompts.ensureUnusedCapacity(alloc, 1);
+        if (self.local_queued_prompts.items.len >= 64) {
+            const evicted = self.local_queued_prompts.orderedRemove(0);
+            alloc.free(evicted.text);
+        }
+        self.local_queued_prompts.appendAssumeCapacity(.{ .sha256 = digest, .text = owned });
     }
 
     /// Only a clean finish and explicit refusal permit automatic delivery.
