@@ -2529,11 +2529,15 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
             .not_found => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
         }
     }
-    const fresh = self.session.changeQueue(.{ .kind = .interrupt, .scope = scope, .op = ctx.client_op_id, .expected_turn = getU64Param(ctx.params, "expected_turn"), .expected_version = getU64Param(ctx.params, "expected_version") }) catch |err| switch (err) {
+    const expected_turn = getU64Param(ctx.params, "expected_turn");
+    const expected_version = getU64Param(ctx.params, "expected_version");
+    const fresh = self.session.changeQueue(.{ .kind = .interrupt, .scope = scope, .op = ctx.client_op_id, .expected_turn = expected_turn, .expected_version = expected_version }) catch |err| switch (err) {
         error.QueueChanged, error.OperationConflict, error.OperationLimit, error.QueueFull, error.QueuePaused, error.NoActiveTurn, error.OutcomeUnknown, error.NoProvider, error.MissingQueueItem => return queueError(ctx, err),
         else => {
-            if (scope == .whole_tree) self.hub.markAsyncCompactCancelled();
-            self.session.interruptScoped(scope) catch {};
+            if (self.session.checkInterruptGuards(ctx.client_op_id, expected_turn, expected_version)) {
+                if (scope == .whole_tree) self.hub.markAsyncCompactCancelled();
+                self.session.interruptScoped(scope) catch {};
+            }
             return queueError(ctx, err);
         },
     };
@@ -4001,7 +4005,10 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             }
             if (d.summary_json.len > 0) try w.writer.print(",\"turn_summary\":{s}", .{d.summary_json});
             if (d.prompt.len > 0) {
-                try w.writer.writeAll(",\"prompt\":");
+                var prompt_sha: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(d.prompt, &prompt_sha, .{});
+                const prompt_hex = std.fmt.bytesToHex(prompt_sha, .lower);
+                try w.writer.print(",\"prompt_sha256\":\"{s}\",\"prompt\":", .{prompt_hex[0..]});
                 try std.json.Stringify.encodeJsonString(d.prompt, .{}, &w.writer);
             }
             if (d.err_msg.len > 0) {
@@ -4249,7 +4256,7 @@ test "guarded steering cannot enqueue behind a sealed or different turn" {
 test "turn/interrupt cancels active turn on empty queue even when WAL is full or poisoned" {
     const io = std.testing.io;
     const a = std.testing.allocator;
-    const allocs = mem_mod.Allocators.init(a);
+    var allocs = mem_mod.Allocators.init(a);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
@@ -4288,7 +4295,28 @@ test "turn/interrupt cancels active turn on empty queue even when WAL is full or
     defer a.free(rc.response_json);
     try std.testing.expect(std.mem.indexOf(u8, rc.response_json, "\"state\":\"unknown\"") != null);
 
-    // Finding #12 (r4): serializeEventNotification emits prompt_sha256 of raw prompt even when prompt is redacted.
+    // Finding #3 (r5): OOM on req_data with mismatched expected_turn/expected_version must NOT cancel active turn!
+    session.wal.?.poisoned = false;
+    session.wal.?.offset = 0;
+    const tok_guard = session.cancel_scope.beginEpoch(io, 0);
+    defer session.cancel_scope.clearActiveEpoch(io, tok_guard.epoch);
+    var fail_turn = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    allocs.l0 = fail_turn.allocator();
+    const res_bad_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"expected_turn\":99,\"client_op_id\":\"op_bad_turn_oom\"}}");
+    allocs.l0 = a;
+    defer a.free(res_bad_turn.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res_bad_turn.response_json, "\"error\":") != null);
+    try std.testing.expect(!tok_guard.isCancelled());
+
+    var fail_ver = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    allocs.l0 = fail_ver.allocator();
+    const res_bad_ver = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/interrupt\",\"params\":{\"expected_version\":999,\"client_op_id\":\"op_bad_ver_oom\"}}");
+    allocs.l0 = a;
+    defer a.free(res_bad_ver.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res_bad_ver.response_json, "\"error\":") != null);
+    try std.testing.expect(!tok_guard.isCancelled());
+
+    // Finding #12 (r4) & #7 (r5): serializeEventNotification emits prompt_sha256 of raw prompt on .turn_started and .done.
     const raw_prompt = "check sk-1234567890abcdef1234567890";
     var expected_sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw_prompt, &expected_sha, .{});
@@ -4301,6 +4329,15 @@ test "turn/interrupt cancels active turn on empty queue even when WAL is full or
     defer a.free(ev_json);
     try std.testing.expect(std.mem.indexOf(u8, ev_json, expected_hex[0..]) != null);
     try std.testing.expect(std.mem.indexOf(u8, ev_json, raw_prompt) == null);
+
+    const done_json = try serializeEventNotification(a, .{
+        .seq = 2,
+        .branch_generation = 0,
+        .payload = .{ .done = .{ .turn_id = 12, .ok = false, .client_op_id = "op_raw", .prompt = raw_prompt, .err_msg = "WalFull" } },
+    });
+    defer a.free(done_json);
+    try std.testing.expect(std.mem.indexOf(u8, done_json, expected_hex[0..]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_json, raw_prompt) == null);
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {

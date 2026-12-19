@@ -1501,6 +1501,11 @@ fn handleKeyPressInner(
                 return;
             }
             if (enter) {
+                if (state.durable_queue and state.queue_from_snapshot) {
+                    rpc.requestQueue(client, state);
+                    state.setNotice(state.language().text("Refreshing queue text...", "正在同步队列原文..."));
+                    return;
+                }
                 state.queue_cancel_id = 0;
                 state.queue_cancel_digest = null;
                 try state.queue_draft.text.appendSlice(l0, selected.text);

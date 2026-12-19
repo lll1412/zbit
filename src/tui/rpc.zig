@@ -397,6 +397,7 @@ fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMa
     old.deinit(l0);
     state.queue = next;
     state.durable_queue = true;
+    state.queue_from_snapshot = false;
     state.queue_version = version;
     const held = jsonU64(obj, "held_version") orelse 0;
     if (state.queue_hold != held or (!next.focused and held == 0)) {
@@ -1593,11 +1594,37 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
     }
 }
 
+fn sha256HexMatchesText(text: []const u8, hex: []const u8) bool {
+    if (hex.len != 64) return false;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+    const expected_hex = std.fmt.bytesToHex(digest, .lower);
+    return std.mem.eql(u8, hex, &expected_hex);
+}
+
 fn captureDurableRetryPrompt(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.ObjectMap) !bool {
     if (!state.durable_queue) return false;
+    const sha_opt = jsonStr(p, "prompt_sha256");
+    const op_id_opt = jsonStr(p, "client_op_id");
+    const local_unredacted: ?[]const u8 = blk: {
+        if (sha_opt) |sha| {
+            if (state.pending_turn_prompt) |pending| {
+                if (sha256HexMatchesText(pending, sha)) break :blk pending;
+            }
+            if (state.historyLen() > 0) {
+                const latest = state.historyAt(state.historyLen() - 1);
+                if (sha256HexMatchesText(latest, sha)) break :blk latest;
+            }
+        } else if (op_id_opt) |op_id| {
+            if (std.mem.eql(u8, op_id, &state.pending_op) and state.historyLen() > 0) {
+                break :blk state.historyAt(state.historyLen() - 1);
+            }
+        }
+        break :blk null;
+    };
     const direct: ?[]const u8 = if (jsonStr(p, "prompt")) |pr| (if (pr.len > 0) pr else null) else null;
-    const src = direct orelse blk: {
-        const op_id = jsonStr(p, "client_op_id") orelse return false;
+    const src = local_unredacted orelse direct orelse blk: {
+        const op_id = op_id_opt orelse return false;
         for (state.queue.items.items) |qitem| {
             if (qitem.client_op_id) |qop| {
                 if (std.mem.eql(u8, qop, op_id)) break :blk qitem.text;
@@ -2100,6 +2127,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.queue_cancel_digest = null;
     state.queue_opening = false;
     state.queue_promoting = false;
+    state.queue_from_snapshot = false;
     state.queue_waiting = false;
     state.queue_version = 0;
     state.pacer.clearRetainingCapacity();
@@ -3145,7 +3173,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 }
                             }
                             if (!pending_present) {
-                                if (state.preceding_turn != null or state.queue_auto_paused) {
+                                if (state.queue_auto_paused) {
                                     try clearStaleAwaitingTurnStart(l0, state);
                                 } else if (state.req_queue_receipt == null) {
                                     var w: std.Io.Writer.Allocating = .init(l0);
@@ -3317,6 +3345,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.queue_cancel_digest = null;
                         state.queue_opening = false;
                         state.queue_promoting = false;
+                        state.queue_from_snapshot = false;
                         requestQueue(client, state);
                         state.session_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
                         if (jsonStr(robj, "session_id")) |sid| {
@@ -3524,7 +3553,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_session_subscribe = null;
                         if (robj.contains("messages")) try hydrateTranscriptMessages(l0, state, robj);
                         if (robj.get("queue")) |queue| if (queue == .object) {
-                            _ = try applyQueue(l0, state, queue.object);
+                            if (try applyQueue(l0, state, queue.object)) {
+                                state.queue_from_snapshot = (state.queue.items.items.len > 0);
+                            }
+                            requestQueue(client, state);
                         };
                         if (robj.get("pending_approvals")) |pav| if (pav == .array) {
                             for (pav.array.items) |item| {
@@ -3840,15 +3872,15 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.awaiting_turn_start = false;
                         state.preceding_turn = null;
                         state.req_queue_receipt = null;
-                        const server_sha_matches = blk: {
-                            const expected = state.pending_turn_prompt_sha256 orelse break :blk false;
+                        const replace_with_server = blk: {
                             const hex = jsonStr(p, "prompt_sha256") orelse break :blk false;
                             if (hex.len != 64) break :blk false;
+                            const expected = state.pending_turn_prompt_sha256 orelse break :blk true;
                             const expected_hex = std.fmt.bytesToHex(expected, .lower);
-                            break :blk std.mem.eql(u8, hex, &expected_hex);
+                            break :blk !std.mem.eql(u8, hex, &expected_hex);
                         };
                         state.pending_turn_prompt_sha256 = null;
-                        if (!server_sha_matches) {
+                        if (replace_with_server) {
                             if (jsonStr(p, "prompt")) |server_prompt| {
                                 if (server_prompt.len > 0 and try state.md.replaceLastUserMessage(l0, server_prompt)) {
                                     state.popLatestHistory(l0);

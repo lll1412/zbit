@@ -7349,6 +7349,10 @@ test "durable queue: external deletion of awaiting send clears stale state via q
         const empty_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[],\"version\":3,\"paused\":false,\"held_version\":0}}}}", .{st.req_queue_list.?});
         defer a.free(empty_list);
         try event(&h, empty_list);
+        try std.testing.expect(st.awaiting_turn_start and st.req_queue_receipt != null);
+        const removed_rcpt = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"state\":\"removed\"}}}}", .{st.req_queue_receipt.?});
+        defer a.free(removed_rcpt);
+        try event(&h, removed_rcpt);
         try std.testing.expect(!st.awaiting_turn_start and !st.is_running);
         try uxEvent(&h,
             \\{"type":"done","turn_id":1,"ok":true}
@@ -7551,7 +7555,11 @@ test "durable queue: turn_started updates edited prompt in transcript and input 
     const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
     defer a.free(send_ok);
     try event(&h, send_ok);
-    const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"prompt\":\"edited B'\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+    const start_text = "edited B'";
+    var start_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(start_text, &start_hash, .{});
+    const start_hex = std.fmt.bytesToHex(start_hash, .lower);
+    const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"prompt\":\"edited B'\",\"prompt_sha256\":\"{s}\",\"client_op_id\":\"{s}\"}}}}", .{ &start_hex, &st.pending_op });
     defer a.free(start);
     try event(&h, start);
     try std.testing.expectEqual(@as(usize, 1), st.historyLen());
@@ -7645,6 +7653,11 @@ test "durable queue: editing another item while B is claimed queries queue/recei
     const sub_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-c\",\"text\":\"C\"}}],\"version\":1,\"paused\":false,\"held_version\":0}}}}}}", .{st.req_session_subscribe.?});
     defer a.free(sub_ok);
     try event(&h, sub_ok);
+    if (st.req_queue_list) |ql| {
+        const sub_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-c\",\"text\":\"C\"}}],\"version\":1,\"paused\":false,\"held_version\":0}}}}", .{ql});
+        defer a.free(sub_list);
+        try event(&h, sub_list);
+    }
     try rpc.sendPromptRpc(a, &h.client, "B", st);
     const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
     defer a.free(send_ok);
@@ -7692,12 +7705,18 @@ test "durable queue: replaceLastUserMessage adjusts attempt_line_mark across 1->
         st.focus_layout = true;
         st.durable_queue = true;
         try rpc.sendPromptRpc(a, &h.client, "one line", st);
-        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":2,\"prompt\":\"line1\\nline2\\nline3\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        var edit_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("line1\nline2\nline3", &edit_hash, .{});
+        const edit_hex = std.fmt.bytesToHex(edit_hash, .lower);
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":2,\"prompt\":\"line1\\nline2\\nline3\",\"prompt_sha256\":\"{s}\",\"client_op_id\":\"{s}\"}}}}", .{ &edit_hex, &st.pending_op });
         defer a.free(start);
         try event(&h, start);
         try uxEvent(&h,
-            \\{"type":"text_delta","turn_id":2,"delta":"partial bad reply\n"}
+            \\{"type":"text_delta","turn_id":2,"text":"partial bad reply\n"}
         );
+        try state_mod.flushStreamPacer(a, st);
+        try h.render();
+        try std.testing.expect(try h.screenHas("partial bad reply"));
         try uxEvent(&h,
             \\{"type":"attempt_discarded","turn_id":2}
         );
@@ -7719,12 +7738,18 @@ test "durable queue: replaceLastUserMessage adjusts attempt_line_mark across 1->
         st.focus_layout = true;
         st.durable_queue = true;
         try rpc.sendPromptRpc(a, &h.client, "a\nb\nc", st);
-        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"prompt\":\"short one\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        var short_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("short one", &short_hash, .{});
+        const short_hex = std.fmt.bytesToHex(short_hash, .lower);
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":3,\"prompt\":\"short one\",\"prompt_sha256\":\"{s}\",\"client_op_id\":\"{s}\"}}}}", .{ &short_hex, &st.pending_op });
         defer a.free(start);
         try event(&h, start);
         try uxEvent(&h,
-            \\{"type":"text_delta","turn_id":3,"delta":"discard me\n"}
+            \\{"type":"text_delta","turn_id":3,"text":"discard me\n"}
         );
+        try state_mod.flushStreamPacer(a, st);
+        try h.render();
+        try std.testing.expect(try h.screenHas("discard me"));
         try uxEvent(&h,
             \\{"type":"attempt_discarded","turn_id":3}
         );
@@ -7840,6 +7865,127 @@ test "durable queue: prompt_sha256 prevents wire secret redaction from overwriti
     std.crypto.hash.sha2.Sha256.hash(raw_prompt, &expected_digest, .{});
     const hex = std.fmt.bytesToHex(expected_digest, .lower);
     const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":5,\"prompt\":\"check ta[REDACTED]\",\"prompt_sha256\":\"{s}\",\"client_op_id\":\"{s}\"}}}}", .{ &hex, &st.pending_op });
+    defer a.free(start);
+    try event(&h, start);
+    try std.testing.expect(st.pending_turn_prompt_sha256 == null);
+    try std.testing.expectEqual(@as(usize, 1), st.historyLen());
+    try std.testing.expectEqualStrings(raw_prompt, st.historyAt(0));
+    try h.render();
+    try std.testing.expect(try h.screenHas("task-123456789"));
+    try std.testing.expect(!try h.screenHas("[REDACTED]"));
+}
+
+test "durable queue: absent pending_op with preceding_turn queries queue/receipt and keeps awaiting when queued" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_preceding_queued.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.durable_queue = true;
+    try rpc.sendPromptRpc(a, &h.client, "B", st);
+    const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+    defer a.free(send_ok);
+    try event(&h, send_ok);
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":1,"prompt":"A","client_op_id":"other-a"}
+    );
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(@as(?u64, 1), st.preceding_turn);
+    try std.testing.expect(st.awaiting_turn_start and st.deferred_turn_stop);
+    try uxEvent(&h,
+        \\{"type":"queue_changed","paused":false,"running":true}
+    );
+    const empty_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[],\"version\":3,\"paused\":false,\"held_version\":0}}}}", .{st.req_queue_list.?});
+    defer a.free(empty_list);
+    try event(&h, empty_list);
+    try std.testing.expect(st.awaiting_turn_start and st.deferred_turn_stop);
+    try std.testing.expect(st.req_queue_receipt != null);
+    const queued_rcpt = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"state\":\"queued\"}}}}", .{st.req_queue_receipt.?});
+    defer a.free(queued_rcpt);
+    try event(&h, queued_rcpt);
+    try std.testing.expect(st.awaiting_turn_start and st.deferred_turn_stop and st.is_running);
+}
+
+test "durable queue: failed done restores unredacted local retry_prompt when prompt_sha256 matches" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_done_sha_retry.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.durable_queue = true;
+    const raw_prompt = "check task-123456789 @missing.txt";
+    try rpc.sendPromptRpc(a, &h.client, raw_prompt, st);
+    const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+    defer a.free(send_ok);
+    try event(&h, send_ok);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw_prompt, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const done_ev = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"done\",\"turn_id\":2,\"ok\":false,\"err_msg\":\"InvalidReference\",\"prompt\":\"check ta[REDACTED] @missing.txt\",\"prompt_sha256\":\"{s}\",\"client_op_id\":\"{s}\"}}}}", .{ &hex, &st.pending_op });
+    defer a.free(done_ev);
+    try event(&h, done_ev);
+    try std.testing.expectEqualStrings(raw_prompt, st.retry_prompt.?);
+    try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings(raw_prompt, st.composer.items);
+}
+
+test "durable queue: editing from session/subscribe snapshot waits for unredacted queue/list" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_snap_raw.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.req_session_subscribe = try h.client.request("session/subscribe", "{\"from_seq\":0}");
+    const sub_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-s\",\"text\":\"check ta[REDACTED]\"}}],\"version\":4,\"paused\":true,\"held_version\":0}}}}}}", .{st.req_session_subscribe.?});
+    defer a.free(sub_ok);
+    try event(&h, sub_ok);
+    try std.testing.expect(st.queue_from_snapshot and st.req_queue_list != null);
+    st.queue.focused = true;
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(!st.editing_queue);
+    try std.testing.expectEqualStrings(st.language().text("Refreshing queue text...", "正在同步队列原文..."), st.notice());
+    const raw_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-s\",\"text\":\"check task-123456789\"}}],\"version\":4,\"paused\":true,\"held_version\":0}}}}", .{st.req_queue_list.?});
+    defer a.free(raw_list);
+    try event(&h, raw_list);
+    try std.testing.expect(!st.queue_from_snapshot);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(st.editing_queue);
+    try std.testing.expectEqualStrings("check task-123456789", st.composer.items);
+}
+
+test "durable queue: turn_started without prompt_sha256 preserves local transcript and history" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_legacy_start.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.durable_queue = true;
+    const raw_prompt = "check task-123456789";
+    try rpc.sendPromptRpc(a, &h.client, raw_prompt, st);
+    const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+    defer a.free(send_ok);
+    try event(&h, send_ok);
+    const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":6,\"prompt\":\"check ta[REDACTED]\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
     defer a.free(start);
     try event(&h, start);
     try std.testing.expect(st.pending_turn_prompt_sha256 == null);

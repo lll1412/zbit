@@ -2063,6 +2063,7 @@ pub const TuiAppState = struct {
     queue_cancel_digest: ?[32]u8 = null,
     queue_opening: bool = false,
     queue_promoting: bool = false,
+    queue_from_snapshot: bool = false,
     queue_resume_digest: ?[32]u8 = null,
     inject_follow_up: bool = false,
     req_session_children: ?u64 = null,
@@ -2955,6 +2956,7 @@ pub const TuiAppState = struct {
         self.queue_cancel_id = 0;
         self.queue_cancel_digest = null;
         self.queue_waiting = false;
+        self.queue_from_snapshot = false;
         self.queue_resume_digest = null;
     }
 
@@ -4893,6 +4895,7 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.req_queue_receipt = null;
     state.queue_opening = false;
     state.queue_promoting = false;
+    state.queue_from_snapshot = false;
     state.queue_hold = 0;
     if (state.durable_queue) state.queue_waiting = false;
     state.queue_resume_digest = null;
