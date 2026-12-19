@@ -4236,6 +4236,37 @@ test "guarded steering cannot enqueue behind a sealed or different turn" {
     try std.testing.expect(std.mem.indexOf(u8, reuse_ws.response_json, "\"accepted\":false") != null);
 }
 
+test "turn/interrupt cancels active turn on empty queue even when WAL is full or poisoned" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    const wal_path = try std.fs.path.join(a, &.{ dir, "intr_empty_poison.wal" });
+    defer a.free(wal_path);
+    var ext = try agent.ExtManager.load(a, io, dir, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(a, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .wal_path = wal_path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(a, io, 16);
+    defer hub.deinit();
+    var ctrl = RpcDispatcher{ .session = session, .hub = &hub, .role = .controller };
+
+    session.wal.?.poisoned = true;
+    session.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 20;
+    session.active_turn_id = 11;
+    const token = session.cancel_scope.beginEpoch(io, 0);
+    defer session.cancel_scope.clearActiveEpoch(io, token.epoch);
+    const res = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\",\"params\":{\"client_op_id\":\"stop_empty_poison\"}}");
+    defer a.free(res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res.response_json, "\"interrupted\":true") != null);
+    try std.testing.expect(token.isCancelled());
+}
+
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

@@ -2059,6 +2059,7 @@ pub const TuiAppState = struct {
     req_queue_receipt: ?u64 = null,
     queue_hold: u64 = 0,
     queue_cancel_id: u64 = 0,
+    queue_cancel_digest: ?[32]u8 = null,
     queue_opening: bool = false,
     queue_promoting: bool = false,
     queue_resume_digest: ?[32]u8 = null,
@@ -2951,6 +2952,7 @@ pub const TuiAppState = struct {
         self.editing_queue = false;
         self.queue_action = .follow_up;
         self.queue_cancel_id = 0;
+        self.queue_cancel_digest = null;
         self.queue_waiting = false;
         self.queue_resume_digest = null;
     }
@@ -2984,18 +2986,27 @@ pub const TuiAppState = struct {
         self.pending_turn_prompt = try alloc.dupe(u8, prompt);
     }
 
+    fn hashQueueItem(h: *std.crypto.hash.sha2.Sha256, item: *const comp.QueueItem) void {
+        const mode_byte: [1]u8 = .{@backingInt(item.mode)};
+        h.update(&std.mem.toBytes(item.server_id));
+        h.update(&mode_byte);
+        h.update(&std.mem.toBytes(@as(u64, item.text.len)));
+        h.update(item.text);
+    }
+
+    pub fn queueItemDigest(item: *const comp.QueueItem) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        hashQueueItem(&h, item);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
     pub fn queueItemsDigest(queue: *const comp.RunningQueue) [32]u8 {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         const count_bytes = std.mem.toBytes(@as(u64, queue.items.items.len));
         h.update(&count_bytes);
-        var mode_byte: [1]u8 = undefined;
-        for (queue.items.items) |item| {
-            h.update(&std.mem.toBytes(item.server_id));
-            mode_byte[0] = @backingInt(item.mode);
-            h.update(&mode_byte);
-            h.update(&std.mem.toBytes(@as(u64, item.text.len)));
-            h.update(item.text);
-        }
+        for (queue.items.items) |*item| hashQueueItem(&h, item);
         var out: [32]u8 = undefined;
         h.final(&out);
         return out;
@@ -4881,6 +4892,13 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.clearPendingTurnPrompt(l0);
     // An interrupted transport cannot confirm the last injection. Retain
     // the input for manual inspection, without automatically resending it.
+    if (state.pending_follow_up_inject) |fu| {
+        state.pending_follow_up_inject = null;
+        defer l0.free(fu);
+        state.queue_auto_paused = true;
+        try state.appendReturnedDraft(l0, fu);
+    }
+    state.inject_follow_up = false;
     if (state.pending_steers.items.items.len > 0) {
         state.queue_auto_paused = true;
         try state.restoreSteerDraft(l0);

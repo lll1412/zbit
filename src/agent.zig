@@ -126,6 +126,7 @@ pub const QueueMutation = struct {
     scope: ?InterruptScope = null,
     if_active: bool = false,
     accepted: bool = true,
+    pause_after: bool = false,
 };
 
 pub const QueueMutationResult = struct {
@@ -1172,6 +1173,7 @@ pub const Session = struct {
     steer_queue: std.ArrayList(OwnedSteer) = .empty,
     events: std.ArrayList(Event) = .empty,
     tree_events: std.ArrayList(Event) = .empty,
+    tree_events_reserved: usize = 0,
     next_tree_seq: u64 = 1,
 
     // Cross-session mailbox & child tracking (leaf lock; NEVER acquire another session's `state_op_mutex` while holding `state_op_mutex`).
@@ -1523,7 +1525,9 @@ pub const Session = struct {
     }
 
     /// Returns the most recent persisted `turn_end` status (`completed`/`interrupted`/`failed`), or null if none/unclosed.
-    pub fn lastTurnEndStatus(self: *const Session) ?TurnEndStatus {
+    pub fn lastTurnEndStatus(self: *Session) ?TurnEndStatus {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.last_turn_end_status;
     }
 
@@ -1645,7 +1649,9 @@ pub const Session = struct {
         return true;
     }
 
-    pub fn hasUnknownCalls(self: *const Session) bool {
+    pub fn hasUnknownCalls(self: *Session) bool {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
         return self.unknown_calls.items.len > 0 or self.child_workspace_unknown_count.load(.acquire) > 0;
     }
 
@@ -5564,6 +5570,15 @@ pub const Session = struct {
         return false;
     }
 
+    fn walOffset(self: *Session) u64 {
+        if (self.wal) |*w| {
+            w.write_mutex.lockUncancelable(self.io);
+            defer w.write_mutex.unlock(self.io);
+            return w.offset;
+        }
+        return 0;
+    }
+
     fn emitQueueChanged(self: *Session) void {
         const snap: @FieldType(EventPayload, "queue_changed") = blk: {
             self.mutex.lockUncancelable(self.io);
@@ -6126,6 +6141,7 @@ pub const Session = struct {
             if (self.commands.items.len > 0 and self.commands.items[0] != .close) {
                 const cmd = self.commands.orderedRemove(0);
                 self.dispatching_command = true;
+                if (cmd == .send_turn) self.last_turn_end_status = null;
                 defer self.finishDispatch();
                 self.mutex.unlock(self.io);
                 defer freeOwnedCommand(l0, cmd);
@@ -6169,6 +6185,7 @@ pub const Session = struct {
             if (!(self.lineage != null and self.follow_up_queue.items.len > 0) and self.steer_queue.items.len > 0) {
                 const st = self.steer_queue.orderedRemove(0);
                 self.dispatching_command = true;
+                self.last_turn_end_status = null;
                 defer self.finishDispatch();
                 const steer_seq = self.next_steer_seq;
                 self.next_steer_seq += 1;
@@ -8062,9 +8079,9 @@ fn commitStagedWalHydration(
             self.journal.paused = true;
             self.journal.held_at = 0;
         }
+        self.last_turn_end_status = staged.last_turn_end_status;
     }
     self.next_turn_id = staged.next_turn_id;
-    self.last_turn_end_status = staged.last_turn_end_status;
     self.last_turn_unclosed = staged.last_turn_unclosed;
     if (replace_unknown_and_compaction) {
         for (self.unknown_meta.items) |m| l0.free(m.call_id);
@@ -8202,6 +8219,7 @@ fn resetPerSessionRuntimeState(self: *Session) void {
 fn resetPerSessionRuntimeStateNoMcp(self: *Session) void {
     self.mutex.lockUncancelable(self.io);
     self.journal.deinit(self.allocs.l0);
+    self.last_turn_end_status = null;
     self.mutex.unlock(self.io);
     resetDelegationStateForRootSwitch(self);
     const l0 = self.allocs.l0;
@@ -8215,7 +8233,6 @@ fn resetPerSessionRuntimeStateNoMcp(self: *Session) void {
     }
     for (self.unknown_meta.items) |m| l0.free(m.call_id);
     self.unknown_meta.clearRetainingCapacity();
-    self.last_turn_end_status = null;
     self.last_turn_unclosed = false;
     for (self.active_skills.items) |sk| l0.free(sk);
     self.active_skills.clearRetainingCapacity();
@@ -8804,6 +8821,7 @@ const JournalQueue = struct {
     fn mutationDigest(alloc: std.mem.Allocator, m: QueueMutation) ![32]u8 {
         var req = m;
         req.accepted = true;
+        req.pause_after = false;
         const data = try std.json.Stringify.valueAlloc(alloc, req, .{});
         defer alloc.free(data);
         return hash(data);
@@ -8825,19 +8843,20 @@ const JournalQueue = struct {
     ) !QueueMutationResult {
         var req = m;
         req.accepted = true;
+        req.pause_after = false;
         const req_data = try std.json.Stringify.valueAlloc(alloc, req, .{});
         defer alloc.free(req_data);
         const key = hash(m.op);
         const digest = hash(req_data);
-        const data = if (m.accepted) req_data else try std.json.Stringify.valueAlloc(alloc, m, .{});
-        defer if (!m.accepted) alloc.free(data);
+        const data = if (m.accepted and !m.pause_after) req_data else try std.json.Stringify.valueAlloc(alloc, m, .{});
+        defer if (!m.accepted or m.pause_after) alloc.free(data);
 
         if (m.op.len > 0) {
             if (q.receipts.get(key)) |prior| {
                 if (prior.generation != generation or !std.mem.eql(u8, &prior.digest, &digest)) return error.OperationConflict;
                 return .{ .changed = false, .accepted = prior.state != .rejected };
             }
-            if (m.kind != .interrupt or live == null) {
+            if (m.kind != .interrupt) {
                 if (q.receipts.count() >= 262144) return error.OperationLimit;
                 try q.receipts.ensureUnusedCapacity(alloc, 1);
             }
@@ -8845,20 +8864,14 @@ const JournalQueue = struct {
         if (live != null and !m.accepted) {
             // Declined guarded operation: persist only a rejected receipt without mutating items/revision.
             if (m.op.len == 0) return .{ .changed = false, .accepted = false };
-            if (m.kind == .interrupt) {
-                if (q.receipts.count() < 262144) {
-                    try q.receipts.ensureUnusedCapacity(alloc, 1);
-                    try appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data);
-                    q.receipts.putAssumeCapacity(key, .{ .digest = digest, .generation = generation, .item_id = 0, .state = .rejected });
-                }
-            } else {
-                try appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data);
-                q.receipts.putAssumeCapacity(key, .{ .digest = digest, .generation = generation, .item_id = 0, .state = .rejected });
-            }
+            try q.receipts.ensureUnusedCapacity(alloc, 1);
+            try appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data);
+            q.receipts.putAssumeCapacity(key, .{ .digest = digest, .generation = generation, .item_id = 0, .state = .rejected });
             return .{ .changed = false, .accepted = false };
         }
         if (live == null and !m.accepted) {
             if ((m.kind != .inject and m.kind != .interrupt) or !m.if_active or m.op.len == 0) return error.WalCorrupt;
+            try q.receipts.ensureUnusedCapacity(alloc, 1);
             q.receipts.putAssumeCapacity(key, .{ .digest = digest, .generation = generation, .item_id = 0, .state = .rejected });
             return .{ .changed = true, .accepted = false };
         }
@@ -8938,27 +8951,17 @@ const JournalQueue = struct {
         }
         if (m.kind == .fork_reset and (live != null or q.items.items.len != 0 or m.op.len != 0)) return error.WalCorrupt;
         if (m.kind == .interrupt and live != null) {
-            // An active run must always be interruptible even if WAL is full/poisoned or op limit is reached.
+            // An active run must always be interruptible even if WAL is full/poisoned or OOM occurs.
             var wal_ok = false;
             var can_put_receipt = false;
-            if (m.op.len > 0 and q.receipts.count() < 262144) {
+            if (m.op.len > 0) {
                 if (q.receipts.ensureUnusedCapacity(alloc, 1)) {
                     can_put_receipt = true;
                 } else |_| {}
             }
-            var anon_buf: ?[]u8 = null;
-            defer if (anon_buf) |ab| alloc.free(ab);
-            const wal_data: []const u8 = if (m.op.len > 0 and !can_put_receipt) blk: {
-                var anon_m = m;
-                anon_m.op = "";
-                anon_buf = std.json.Stringify.valueAlloc(alloc, anon_m, .{}) catch break :blk "";
-                break :blk anon_buf.?;
-            } else data;
-            if (wal_data.len > 0) {
-                if (appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", wal_data)) {
-                    wal_ok = true;
-                } else |_| {}
-            }
+            if (appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data)) {
+                wal_ok = true;
+            } else |_| {}
             if (wal_ok and can_put_receipt) {
                 q.receipts.putAssumeCapacity(key, .{
                     .digest = digest,
@@ -8967,28 +8970,36 @@ const JournalQueue = struct {
                     .state = .committed,
                 });
             }
-            const state_changed = q.held_at != 0 or (!q.paused and q.items.items.len != 0);
             q.held_at = 0;
             q.paused = q.items.items.len != 0;
             if (wal_ok) q.revision += 1;
-            return .{ .changed = wal_ok or state_changed, .accepted = true };
+            return .{ .changed = true, .accepted = true };
         }
         const auto_pause_after = if (live) |s|
             enqueue and s.dispatching_command and
                 ((s.last_turn_end_status != null and s.last_turn_end_status.? != .completed) or s.hasUnknownCalls())
         else
             false;
+        var pause_wal_buf: ?[]u8 = null;
+        defer if (pause_wal_buf) |pb| alloc.free(pb);
+        const commit_data: []const u8 = if (auto_pause_after) blk: {
+            var wal_m = m;
+            wal_m.pause_after = true;
+            pause_wal_buf = try std.json.Stringify.valueAlloc(alloc, wal_m, .{});
+            break :blk pause_wal_buf.?;
+        } else data;
         if (live) |s| {
-            if (auto_pause_after) {
-                const pause_data = try std.json.Stringify.valueAlloc(alloc, QueueMutation{ .kind = .pause }, .{});
-                defer alloc.free(pause_data);
-                try appendWalBatch(s, &.{
-                    makeWalRecord(s, .queue_change, 0, 0, 0, "", data),
-                    makeWalRecord(s, .queue_change, 0, 0, 0, "", pause_data),
-                });
-            } else {
-                try appendWalWithPayload(s, .queue_change, 0, 0, 0, "", data);
+            if (enqueue or m.kind == .edit) {
+                const projected_rec: u64 = @intCast(commit_data.len + 256);
+                const required_headroom: u64 = @intCast(bytes + (q.items.items.len + 1) * 1024 + 64 * 1024);
+                if (s.walOffset() +| projected_rec +| required_headroom > store.BlobStore.max_wal_scan_bytes) {
+                    return error.WalFull;
+                }
             }
+            try appendWalWithPayload(s, .queue_change, 0, 0, 0, "", commit_data);
+        }
+        if (m.kind == .interrupt and m.op.len > 0) {
+            try q.receipts.ensureUnusedCapacity(alloc, 1);
         }
         q.wire_bytes = bytes;
         if (m.op.len > 0) q.receipts.putAssumeCapacity(key, .{
@@ -9031,10 +9042,9 @@ const JournalQueue = struct {
             },
         }
         q.revision += 1;
-        if (auto_pause_after) {
+        if (enqueue and (m.pause_after or auto_pause_after)) {
             q.held_at = 0;
             q.paused = true;
-            q.revision += 1;
         }
         return .{ .changed = true, .accepted = true };
     }
@@ -10223,7 +10233,8 @@ fn pushTreeEventToRootChecked(root: *Session, bg: u32, sid_src: []const u8, pare
         const dropped = root.tree_events.orderedRemove(0);
         root.freeEvent(dropped);
     }
-    try root.tree_events.append(rl0, .{
+    try root.tree_events.ensureUnusedCapacity(rl0, 1 + root.tree_events_reserved);
+    root.tree_events.appendAssumeCapacity(.{
         .seq = tree_seq,
         .branch_generation = bg,
         .session_id = sid_copy,
@@ -12858,9 +12869,13 @@ fn persistTurnEnd(
         defer alloc.free(payload);
         var rec = makeWalRecord(self, .turn_end, turn_id, step_idx, attempt_id, "", payload);
         rec.schema_ver = 2;
-        try appendWalBatch(self, &.{rec});
-        self.last_turn_end_status = status;
-        self.last_turn_unclosed = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try appendWalBatch(self, &.{rec});
+            self.last_turn_end_status = status;
+            self.last_turn_unclosed = false;
+        }
 
         deliverChildCompletionToParent(self, turn_id, status, reason, &prepared.report_ref, prepared.inline_json);
         return;
@@ -14423,10 +14438,18 @@ fn executeTurnWithInput(
     else
         null;
     errdefer if (prepared_ts) |ts| self.freeEvent(.{ .seq = 0, .branch_generation = 0, .payload = ts });
+    var reserved_tree_slot = false;
+    errdefer if (reserved_tree_slot) {
+        self.mutex.lockUncancelable(self.io);
+        self.tree_events_reserved -= 1;
+        self.mutex.unlock(self.io);
+    };
     if (want_turn_started) {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.tree_events.ensureUnusedCapacity(l0, 1);
+        try self.tree_events.ensureUnusedCapacity(l0, 1 + self.tree_events_reserved);
+        self.tree_events_reserved += 1;
+        reserved_tree_slot = true;
     }
 
     var owned_in_history = false;
@@ -14477,7 +14500,9 @@ fn executeTurnWithInput(
                 if (std.mem.eql(u8, existing, note.name)) break true;
             } else false;
             if (!dup_exists) {
-                try skill_dups.append(l0, try l0.dupe(u8, note.name));
+                const dup = try l0.dupe(u8, note.name);
+                errdefer l0.free(dup);
+                try skill_dups.append(l0, dup);
             }
         }
     }
@@ -14554,7 +14579,11 @@ fn executeTurnWithInput(
             return err;
         };
     }
-    self.last_turn_end_status = null;
+    {
+        self.mutex.lockUncancelable(self.io);
+        self.last_turn_end_status = null;
+        self.mutex.unlock(self.io);
+    }
     self.last_turn_unclosed = true;
 
     // Point of no return: WAL is committed; everything below is strictly infallible.
@@ -14562,6 +14591,8 @@ fn executeTurnWithInput(
     if (prepared_ts) |ts_payload| {
         const bg = self.getBranchGeneration();
         self.mutex.lockUncancelable(self.io);
+        self.tree_events_reserved -= 1;
+        reserved_tree_slot = false;
         turn_started_seq = self.next_tree_seq;
         self.next_tree_seq += 1;
         if (self.tree_events.items.len >= 16384) {
@@ -14811,17 +14842,23 @@ fn executeTurnLoop(
                 const completed_payload = try makeTurnEndPayloadWithReport(l2, .completed, "", &prepared.report_ref);
                 var te_rec = makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload);
                 te_rec.schema_ver = 2;
-                appendWalBatch(self, &.{
-                    makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
-                    te_rec,
-                }) catch |err| {
+                const wal_err: ?anyerror = blk: {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+                    appendWalBatch(self, &.{
+                        makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
+                        te_rec,
+                    }) catch |err| break :blk err;
+                    self.last_turn_end_status = .completed;
+                    self.last_turn_unclosed = false;
+                    break :blk null;
+                };
+                if (wal_err) |err| {
                     if (err == error.WalPoisoned) wal_poisoned.* = true;
                     emitted_done.* = true;
                     try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                     return err;
-                };
-                self.last_turn_end_status = .completed;
-                self.last_turn_unclosed = false;
+                }
                 try self.turn_checkpoints.append(l0, .{
                     .turn_idx = @intCast(turn_id),
                     .msg_count = self.history.items.len,
@@ -14843,17 +14880,23 @@ fn executeTurnLoop(
             // The step payload is a closed JSON object built by makeStepAssistantPayloadForSession.
             const original = step_res.step_asst_payload;
             const final_payload = try l2.print("{s},\"turn_summary\":{s}}}", .{ original[0 .. original.len - 1], summary });
-            appendWalBatch(self, &.{
-                makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", final_payload),
-                makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
-            }) catch |err| {
+            const wal_err: ?anyerror = blk: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                appendWalBatch(self, &.{
+                    makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", final_payload),
+                    makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
+                }) catch |err| break :blk err;
+                self.last_turn_end_status = .completed;
+                self.last_turn_unclosed = false;
+                break :blk null;
+            };
+            if (wal_err) |err| {
                 if (err == error.WalPoisoned) wal_poisoned.* = true;
                 emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                 return err;
-            };
-            self.last_turn_end_status = .completed;
-            self.last_turn_unclosed = false;
+            }
             {
                 self.history_mutex.lockUncancelable(self.io);
                 defer self.history_mutex.unlock(self.io);
@@ -29142,6 +29185,13 @@ test "durable queue: replay preserves pause across headless run after crash and 
             s1.dispatching_command = false;
         }
         {
+            // Finding #2 (r3): verify single WAL record carries pause_after=true (no multi-record [enqueue, pause] batch).
+            const wal_raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024));
+            defer gpa.free(wal_raw);
+            try std.testing.expect(std.mem.indexOf(u8, wal_raw, "\"pause_after\":true") != null);
+            try std.testing.expect(std.mem.indexOf(u8, wal_raw, "\"kind\":\"pause\"") == null);
+        }
+        {
             var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
             defer ext.deinit();
             var reg = try Registry.init(gpa, false);
@@ -29151,6 +29201,8 @@ test "durable queue: replay preserves pause across headless run after crash and 
             try s2.switchToWal(path);
             try std.testing.expect(s2.journal.paused);
             try std.testing.expectEqual(@as(usize, 1), s2.pendingUserCount());
+            // Retrying identical op_race after restart must deduplicate idempotently (no OperationConflict).
+            try std.testing.expect(!try s2.changeQueue(.{ .kind = .send, .text = "B", .op = "op_race" }));
         }
         // Normal idle turn/send after a previous failed turn when queue is empty must NOT pause.
         {
@@ -29258,6 +29310,12 @@ test "durable queue: replay preserves pause across headless run after crash and 
             }
             try std.testing.expect(try s1.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_over_limit" }));
             try std.testing.expect(s1.journal.paused);
+            // Finding #5 (r3): interrupt receipt beyond 262,144 is stored live and deduplicates even after active turn advances.
+            const rc1 = try s1.queueReceipt(gpa, "op_over_limit");
+            defer gpa.free(rc1);
+            try std.testing.expect(std.mem.indexOf(u8, rc1, "\"state\":\"committed\"") != null);
+            s1.active_turn_id = 2;
+            try std.testing.expect(!try s1.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_over_limit" }));
         }
         {
             var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
@@ -29269,6 +29327,10 @@ test "durable queue: replay preserves pause across headless run after crash and 
             try s2.switchToWal(path);
             try std.testing.expect(s2.journal.paused);
             try std.testing.expectEqual(@as(usize, 1), s2.pendingUserCount());
+            const rc2 = try s2.queueReceipt(gpa, "op_over_limit");
+            defer gpa.free(rc2);
+            try std.testing.expect(std.mem.indexOf(u8, rc2, "\"state\":\"committed\"") != null);
+            try std.testing.expect(!try s2.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_over_limit" }));
         }
     }
 
@@ -29397,6 +29459,122 @@ test "durable queue: replay preserves pause across headless run after crash and 
             }
         }
         try std.testing.expect(saw_pre_commit_oom and saw_post_commit);
+    }
+
+    // 6b. Finding #6 (r3): enqueue reserves 64 KiB WAL headroom; remove and bounded turn_accepted succeed at the boundary.
+    {
+        const path = try std.fs.path.join(gpa, &.{ dir, "headroom.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const s = try Session.create(&allocs, io, .{ .wal_path = path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+        defer s.deinit();
+        s.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 500;
+        try std.testing.expectError(error.WalFull, s.changeQueue(.{ .kind = .send, .text = "no room", .op = "op_no_room" }));
+        try std.testing.expectEqual(@as(usize, 0), s.pendingUserCount());
+
+        s.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 72 * 1024;
+        try std.testing.expect(try s.changeQueue(.{ .kind = .send, .text = "has headroom", .op = "op_headroom" }));
+        try std.testing.expectEqual(@as(usize, 1), s.pendingUserCount());
+        try std.testing.expect(try s.changeQueue(.{ .kind = .remove, .id = 1, .expected_version = s.journal.revision }));
+        try std.testing.expect(try s.changeQueue(.{ .kind = .send, .text = "has headroom", .op = "op_headroom2" }));
+        s.journal.claimed = 2;
+        var emitted = false;
+        var tid: u64 = s.next_turn_id;
+        _ = executeTurnWithInput(s, "has headroom", 0, .{ .message_id = "op_headroom2", .queue_id = 2 }, &emitted, &tid) catch {};
+        try std.testing.expectEqual(@as(usize, 0), s.pendingUserCount());
+    }
+
+    // 8. Finding #13 (r3): OOM sweep during @skill activation in executeTurnWithInput never leaks skill_dups.
+    {
+        try tmp.dir.createDirPath(io, ".zbit/skills/oom_skill");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = ".zbit/skills/oom_skill/SKILL.md",
+            .data = "---\nname: oom_skill\ndescription: OOM test skill\n---\nAlways check errdefer.\n",
+        });
+        const path = try std.fs.path.join(gpa, &.{ dir, "skill_oom.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const session = try Session.create(&allocs, io, .{ .cwd = dir, .wal_path = path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+        defer session.deinit();
+        _ = try session.changeQueue(.{ .kind = .send, .text = "use @oom_skill", .op = "op_skill_oom" });
+        session.journal.claimed = 1;
+        const baseline_offset = session.wal.?.offset;
+
+        var saw_pre_commit_oom = false;
+        var saw_post_commit = false;
+        for (0..96) |fail_idx| {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            allocs.l0 = failing.allocator();
+            var emitted = false;
+            var tid: u64 = session.next_turn_id;
+            const res = executeTurnWithInput(session, "use @oom_skill", 0, .{ .message_id = "op_skill_oom", .queue_id = 1 }, &emitted, &tid);
+            allocs.l0 = gpa;
+            if (res) |_| {
+                try std.testing.expectEqual(@as(usize, 0), session.pendingUserCount());
+                try std.testing.expectEqual(@as(usize, 1), session.active_skills.items.len);
+                saw_post_commit = true;
+                break;
+            } else |err| {
+                if (session.wal.?.offset == baseline_offset) {
+                    try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+                    saw_pre_commit_oom = true;
+                    try std.testing.expectEqual(@as(usize, 1), session.pendingUserCount());
+                    try std.testing.expectEqual(@as(usize, 0), session.active_skills.items.len);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), session.pendingUserCount());
+                    try std.testing.expectEqual(@as(usize, 1), session.active_skills.items.len);
+                    try std.testing.expectEqualStrings("oom_skill", session.active_skills.items[0]);
+                    saw_post_commit = true;
+                    break;
+                }
+            }
+        }
+        try std.testing.expect(saw_pre_commit_oom and saw_post_commit);
+    }
+
+    // 9. Finding #3 (r3): tree_events_reserved protects pre-reserved turn_started slot across concurrent pushTreeEventToRootChecked.
+    {
+        const path = try std.fs.path.join(gpa, &.{ dir, "tree_res.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const session = try Session.create(&allocs, io, .{ .cwd = dir, .wal_path = path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+        defer session.deinit();
+        session.tree_pump_active.store(true, .release);
+        try session.tree_events.ensureTotalCapacityPrecise(gpa, 1);
+        session.tree_events_reserved += 1;
+        _ = try pushTreeEventToRootChecked(session, 0, "", "", "", .{ .text_delta = "concurrent" });
+        try std.testing.expectEqual(@as(usize, 1), session.tree_events_reserved);
+        {
+            session.mutex.lockUncancelable(io);
+            defer session.mutex.unlock(io);
+            session.tree_events_reserved -= 1;
+            session.tree_events.appendAssumeCapacity(.{
+                .seq = session.next_tree_seq,
+                .branch_generation = 0,
+                .session_id = "",
+                .parent_session_id = "",
+                .role = "",
+                .payload = .{ .turn_started = .{ .turn_id = 1, .client_op_id = "", .prompt = "" } },
+            });
+            session.next_tree_seq += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), session.tree_events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), session.tree_events_reserved);
+
+        var emitted = false;
+        var tid: u64 = session.next_turn_id;
+        _ = executeTurnWithInput(session, "reserved slot turn", 0, .{}, &emitted, &tid) catch {};
+        try std.testing.expectEqual(@as(usize, 0), session.tree_events_reserved);
+        try std.testing.expect(session.tree_events.items.len >= 3);
     }
 }
 

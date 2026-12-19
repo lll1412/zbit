@@ -690,6 +690,14 @@ class Driver:
                 m.push("done")
             elif event_id == "sse_done_err":
                 m.push("drop")
+                try:
+                    self.p.wait_for(
+                        lambda s: m.ctl_open == 0 and "Esc Stop" not in s.full_text() and "Esc 停止" not in s.full_text(),
+                        timeout=5.0,
+                        desc="turn failed after dropped stream",
+                    )
+                except AssertionError:
+                    pass
             self.settle(0.18, 0.025)
             return
         raise Skip(f"{event_id} cannot be driven from outside the process")

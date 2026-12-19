@@ -1361,7 +1361,11 @@ fn handleKeyPressInner(
                         }
                         if (state.durable_queue) {
                             defer l0.free(replacement);
-                            try rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, null, replacement);
+                            rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, null, replacement) catch |err| {
+                                if (err != error.PromptWriteFailed) return err;
+                                state.setNotice(state.language().text("Queue update failed, draft preserved", "队列更新失败，已保留草稿"));
+                                return;
+                            };
                             return;
                         }
                         l0.free(selected.text);
@@ -1381,11 +1385,13 @@ fn handleKeyPressInner(
                 if (state.queue_action != .follow_up and esc) {
                     state.queue_action = .follow_up;
                     state.queue_cancel_id = 0;
+                    state.queue_cancel_digest = null;
                     return;
                 }
                 q.focused = false;
                 state.queue_action = .follow_up;
                 state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 if (state.queue_waiting) try rpc.resumeQueue(l0, client, state);
                 return;
             }
@@ -1393,11 +1399,13 @@ fn handleKeyPressInner(
                 const can_steer = state.is_running and !(state.durable_queue and (state.awaiting_turn_start or state.queue_turn_id == 0));
                 state.queue_action = if (can_steer) state.queue_action.next() else if (state.queue_action == .cancel) .follow_up else .cancel;
                 state.queue_cancel_id = if (state.queue_action == .cancel) selected.server_id else 0;
+                state.queue_cancel_digest = if (state.queue_action == .cancel) state_mod.TuiAppState.queueItemDigest(selected) else null;
                 return;
             }
             if (key.matches(vaxis.Key.delete, .{})) {
                 state.queue_action = .cancel;
                 state.queue_cancel_id = selected.server_id;
+                state.queue_cancel_digest = state_mod.TuiAppState.queueItemDigest(selected);
                 return;
             }
             if (key.matches('r', .{}) and state.queue_auto_paused and !state.is_running) {
@@ -1415,25 +1423,44 @@ fn handleKeyPressInner(
                     state.queue_resume_digest = state_mod.TuiAppState.queueItemsDigest(q);
                 } else {
                     state.queue_resume_digest = null;
-                    try rpc.changeQueue(l0, client, state, "queue/resume", 0, null, null);
+                    rpc.changeQueue(l0, client, state, "queue/resume", 0, null, null) catch |err| {
+                        if (err != error.PromptWriteFailed) return err;
+                        state.setNotice(state.language().text("Failed to resume queue", "恢复队列请求发送失败"));
+                        return;
+                    };
                 }
                 q.focused = false;
                 return;
             }
             if (state.durable_queue and key.matches('f', .{}) and selected.mode == .steer) {
-                try rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "follow_up", null);
+                rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "follow_up", null) catch |err| {
+                    if (err != error.PromptWriteFailed) return err;
+                    state.setNotice(state.language().text("Failed to switch item to follow-up", "改为排队失败"));
+                    return;
+                };
                 return;
             }
             if (enter and state.queue_action == .cancel) {
                 if (state.durable_queue) {
-                    if (state.queue_cancel_id == 0 or selected.server_id != state.queue_cancel_id) {
+                    const digest_ok = if (state.queue_cancel_digest) |d|
+                        std.mem.eql(u8, &state_mod.TuiAppState.queueItemDigest(selected), &d)
+                    else
+                        false;
+                    if (state.queue_cancel_id == 0 or selected.server_id != state.queue_cancel_id or !digest_ok) {
                         state.queue_action = .follow_up;
                         state.queue_cancel_id = 0;
+                        state.queue_cancel_digest = null;
                         return;
                     }
                     const cancel_id = state.queue_cancel_id;
                     state.queue_cancel_id = 0;
-                    try rpc.changeQueue(l0, client, state, "queue/remove", cancel_id, null, null);
+                    state.queue_cancel_digest = null;
+                    rpc.changeQueue(l0, client, state, "queue/remove", cancel_id, null, null) catch |err| {
+                        if (err != error.PromptWriteFailed) return err;
+                        state.queue_action = .follow_up;
+                        state.setNotice(state.language().text("Failed to remove queued item", "移除排队消息失败"));
+                        return;
+                    };
                     return;
                 }
                 if (state.removed_queue) |removed| removed.deinit(l0);
@@ -1441,6 +1468,7 @@ fn handleKeyPressInner(
                 state.removed_index = idx;
                 state.queue_action = .follow_up;
                 state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 if (!q.focused) state.queue_waiting = false;
                 state.setFeedback(.transient, "queued item removed");
                 return;
@@ -1454,7 +1482,12 @@ fn handleKeyPressInner(
                     }
                     if (cannotSteerImage(state, selected.text)) return;
                     state.queue_cancel_id = 0;
-                    try rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "steer", null);
+                    state.queue_cancel_digest = null;
+                    rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "steer", null) catch |err| {
+                        if (err != error.PromptWriteFailed) return err;
+                        state.setNotice(state.language().text("Failed to promote item to steer", "转为插话失败"));
+                        return;
+                    };
                     return;
                 }
                 state.submit_mode_override = .steer;
@@ -1464,10 +1497,12 @@ fn handleKeyPressInner(
                 sent.deinit(l0);
                 state.queue_action = .follow_up;
                 state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 return;
             }
             if (enter) {
                 state.queue_cancel_id = 0;
+                state.queue_cancel_digest = null;
                 try state.queue_draft.text.appendSlice(l0, selected.text);
                 state.queue_draft.cursor = selected.text.len;
                 state.queue_draft.exchange(state);
@@ -1479,6 +1514,7 @@ fn handleKeyPressInner(
             if (key.matches(vaxis.Key.down, .{})) q.viewport.moveDownWrap(Layout.queue_visible_rows);
             state.queue_action = .follow_up;
             state.queue_cancel_id = 0;
+            state.queue_cancel_digest = null;
             return;
         }
     }
@@ -3119,7 +3155,11 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         const mode = state.submit_mode_override orelse state.queue.default_mode;
         if (mode == .steer) return submitSteer(l0, client, state, text);
         if (state.durable_queue) {
-            try rpc.sendTurnInjectRpc(l0, client, state, "follow_up", text);
+            rpc.sendTurnInjectRpc(l0, client, state, "follow_up", text) catch |err| {
+                if (err != error.PromptWriteFailed) return err;
+                state.setNotice(state.language().text("Message not sent", "消息发送失败，已保留草稿"));
+                return false;
+            };
         } else {
             try state.queue.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
         }

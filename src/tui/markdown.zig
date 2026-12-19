@@ -1549,6 +1549,88 @@ pub const MarkdownStreamState = struct {
         return self.appendUserMessageWithTurnId(alloc, text, null);
     }
 
+    pub fn replaceLastUserMessage(self: *MarkdownStreamState, alloc: std.mem.Allocator, text: []const u8) !bool {
+        if (self.turn_starts.items.len == 0) return false;
+        const start = self.turn_starts.items[self.turn_starts.items.len - 1];
+        if (start >= self.lines.items.len) return false;
+        var end = start;
+        while (end < self.lines.items.len and self.lines.items[end].kind == .user_message) : (end += 1) {}
+        if (end == start) return false;
+
+        const clean = try sanitizeTerminalText(alloc, text);
+        defer alloc.free(clean);
+
+        var replacement: std.ArrayList(RenderedLine) = .empty;
+        errdefer {
+            for (replacement.items) |ln| alloc.free(ln.text);
+            replacement.deinit(alloc);
+        }
+        var line_idx: usize = 0;
+        var it = std.mem.splitScalar(u8, clean, '\n');
+        while (it.next()) |seg| : (line_idx += 1) {
+            const prefix = if (line_idx == 0) "> " else "  ";
+            const owned = try alloc.print("{s}{s}", .{ prefix, seg });
+            errdefer alloc.free(owned);
+            try replacement.append(alloc, .{ .kind = .user_message, .text = owned });
+        }
+
+        const old_count = end - start;
+        const new_count = replacement.items.len;
+        if (new_count == old_count) {
+            var unchanged = true;
+            for (replacement.items, 0..) |ln, i| {
+                if (!std.mem.eql(u8, ln.text, self.lines.items[start + i].text)) {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged) {
+                for (replacement.items) |ln| alloc.free(ln.text);
+                replacement.deinit(alloc);
+                return false;
+            }
+        }
+
+        if (new_count > old_count) {
+            try self.lines.ensureUnusedCapacity(alloc, new_count - old_count);
+        }
+        for (replacement.items) |*ln| ln.stable_id = self.allocLineId();
+        for (self.lines.items[start..end]) |ln| {
+            alloc.free(ln.text);
+            if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
+        }
+        self.lines.replaceRangeAssumeCapacity(start, old_count, replacement.items);
+        replacement.deinit(alloc);
+
+        if (new_count != old_count) {
+            for (self.active_tools.items) |*entry| {
+                if (entry.line_idx >= end) {
+                    if (new_count >= old_count) {
+                        entry.line_idx += new_count - old_count;
+                    } else {
+                        entry.line_idx -|= old_count - new_count;
+                    }
+                }
+            }
+            if (self.currentMetrics()) |m| {
+                if (m.reply_end) |re| {
+                    if (new_count >= old_count) {
+                        m.reply_end = re + (new_count - old_count);
+                    } else {
+                        m.reply_end = re -| (old_count - new_count);
+                    }
+                }
+            }
+        }
+
+        self.content_generation +%= 1;
+        self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
+        self.prefix_generation +%= 1;
+        return true;
+    }
+
     pub fn appendUserMessageWithTurnId(
         self: *MarkdownStreamState,
         alloc: std.mem.Allocator,
