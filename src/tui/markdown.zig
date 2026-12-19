@@ -2147,16 +2147,15 @@ pub fn formatThinkingHeaderBounded(
     if (focus) {
         // The workbench paints the live line separately, even on cache hits.
         if (live) return lang.text("Thinking", "思考中");
-        if (folded or !stats.has_thinking) return lang.text("Thought", "思考完成");
+        if (!stats.has_thinking or stats.think_dur_ms < 100) return lang.text("Thought", "思考");
     }
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
+    if (focus) return lang.print(alloc, "Thought · {s}", "思考 · {s}", .{dur_str});
     var tok_buf: [32]u8 = undefined;
     var tw: std.Io.Writer = .fixed(&tok_buf);
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
-
-    if (focus) return lang.print(alloc, "Thought · {s} · {s}", "思考完成 · {s} · {s}", .{ dur_str, tok_str });
 
     // Live: `▸ ◐ Thinking · 3.2s — <thought>`; finished: `▸ ◇ Thought · 12.0s · ~840 tok`.
     const marker: []const u8 = if (folded) "▸ " else "▾ ";

@@ -381,7 +381,7 @@ fn paintFoldTree(body: vaxis.Window, tokens: ThemeTokens, vr: VisualRow, row: u1
 const LiveStep = struct {
     label: []const u8,
     detail: []const u8 = "",
-    kind: enum { thought, tool, command } = .tool,
+    kind: enum { thought, tool, command, summary } = .tool,
     symbol: ?[]const u8 = null,
     failed: bool = false,
 };
@@ -416,6 +416,28 @@ fn toolStep(fa: std.mem.Allocator, lang: theme.Language, step: *const md_mod.Ren
     return .{ .label = label, .detail = detail, .kind = if (shell) .command else .tool, .failed = failed };
 }
 
+fn turnDuration(fa: std.mem.Allocator, buf: *[32]u8, ms: u64) ![]const u8 {
+    return if (ms < 100) try fa.print("{d}ms", .{ms}) else formatDurationCompact(buf, ms);
+}
+
+fn turnSummary(fa: std.mem.Allocator, lang: theme.Language, m: *const md_mod.TurnMetrics) !LiveStep {
+    const count = m.tool_count;
+    const calls = if (count == 0) "" else if (count == 1)
+        lang.text("1 tool call", "1 次工具调用")
+    else
+        try lang.print(fa, "{d} tool calls", "{d} 次工具调用", .{count});
+    var buf: [32]u8 = undefined;
+    const label = if (m.elapsed_ms) |ms|
+        try lang.print(fa, "Took {s}", "用时 {s}", .{try turnDuration(fa, &buf, ms)})
+    else if (calls.len > 0) calls else lang.text("Time not recorded", "未记录用时");
+    return .{
+        .kind = .summary,
+        .symbol = Glyph.done,
+        .label = label,
+        .detail = if (count > 0 and m.elapsed_ms != null) try fa.print("· {s}", .{calls}) else "",
+    };
+}
+
 // One row per turn. Read the current operation from the transcript at paint
 // time: changing a spinner or appending a delta never invalidates history.
 fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, number: usize) !LiveStep {
@@ -429,7 +451,7 @@ fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.
     switch (state.turnPhase(m)) {
         .stopping => return .{ .label = lang.text("Stopping", "正在停止") },
         .ended => return switch (m.outcome.?) {
-            .completed => .{ .label = lang.text("Reply complete", "回复完成"), .symbol = Glyph.done },
+            .completed => try turnSummary(fa, lang, m),
             .failed => .{ .label = lang.text("Turn failed", "本轮出错"), .symbol = Glyph.failed, .failed = true },
             .interrupted => .{ .label = lang.text("Stopped", "已停止"), .symbol = "■" },
         },
@@ -477,8 +499,7 @@ fn turnStep(fa: std.mem.Allocator, state: *const TuiAppState, md: *const md_mod.
 fn receipt(fa: std.mem.Allocator, win: vaxis.Window, m: *const md_mod.TurnMetrics, width: u16) ![]const u8 {
     const model = try oneLine(fa, m.model[0..m.model_len]);
     var buf: [32]u8 = undefined;
-    const ms = m.elapsed_ms orelse 0;
-    const elapsed = if (ms < 100) try fa.print("{d}ms", .{ms}) else formatDurationCompact(&buf, ms);
+    const elapsed = try turnDuration(fa, &buf, m.elapsed_ms orelse 0);
     const rate = m.receipt_rate orelse if (m.rate_estimated or m.output_estimated) 0 else turnRate(m.*);
     const unit: []const u8 = if (width < 36) "t/s" else "tok/s";
     var suffix = if (rate == 0) try fa.print(" · {s}", .{elapsed}) else try fa.print(" · {s} · {d} {s}", .{ elapsed, rate, unit });
@@ -560,10 +581,10 @@ fn liveLineTail(fa: std.mem.Allocator, win: vaxis.Window, line: []const u8, cols
 
 // Keep the actual command visible when a long working directory would
 // consume the entire row. The original tool summary remains in the transcript.
-fn toolPreview(fa: std.mem.Allocator, win: vaxis.Window, step: LiveStep, cols: u16) ![]const u8 {
-    var text = step.detail;
+fn toolPreview(fa: std.mem.Allocator, win: vaxis.Window, target: []const u8, command: bool, cols: u16) ![]const u8 {
+    var text = target;
     if (win.gwidth(text) <= cols) return text;
-    if (step.kind == .command and std.mem.startsWith(u8, text, "cd ")) {
+    if (command and std.mem.startsWith(u8, text, "cd ")) {
         if (std.mem.indexOf(u8, text, " && ")) |i| {
             // Only elide a simple directory operand. Preserve compound
             // commands, substitutions and quoted separators on narrow screens.
@@ -584,37 +605,41 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
     // Expanded groups keep the live spinner on the parent only.
     const symbol = if (live) |step| step.symbol else null;
     const active = vr.is_active or (live != null and symbol == null);
-    const glyph: []const u8 = symbol orelse if (active) (if (vr.in_group) Glyph.dot else state.activityMark()) else if (vr.level == 2) Glyph.failed else Glyph.done;
+    const expandable = vr.vkind == .turn_progress and vr.fold_key != null;
+    const summary = live != null and live.?.kind == .summary;
+    const caret: []const u8 = if (vr.fold_is_folded) "▸" else "▾";
+    const glyph: []const u8 = if (expandable and summary)
+        caret
+    else if (symbol) |mark|
+        mark
+    else if (active)
+        (if (vr.in_group) Glyph.dot else state.activityMark())
+    else if (vr.level == 2) Glyph.failed else Glyph.done;
     const fg = if (active) tokens.accent else if (vr.level == 2 or (live != null and live.?.failed)) tokens.err else tokens.fg_secondary;
     var style: vaxis.Style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = active };
     _ = win.printSegment(.{ .text = glyph, .style = style }, .{ .col_offset = col, .wrap = .none });
     const label = if (live) |step| step.label else vr.text;
     if (label.len == 0) return;
     const text_x = col + Layout.timeline_col_offset;
-    var end = width;
-    if (vr.vkind == .turn_progress) {
-        if (live.?.failed) style.fg = tokens.err;
-        const lang = state.language();
-        const hint = if (width < 50) (if (vr.fold_is_folded) "▸" else "▾") else if (vr.fold_is_folded)
-            lang.text("▸ Show steps", "▸ 展开过程")
-        else
-            lang.text("▾ Hide steps", "▾ 收起过程");
-        const hint_x = width -| win.gwidth(hint);
-        if (hint_x > text_x + win.gwidth(label) + 2) {
-            _ = win.printSegment(.{ .text = hint, .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .col_offset = hint_x, .wrap = .none });
-            end = hint_x - 1;
-        }
-    }
-    _ = win.printSegment(.{ .text = clipSliceToCols(win, label, end -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
+    if (live != null and live.?.failed) style.fg = tokens.err;
+    _ = win.printSegment(.{ .text = clipSliceToCols(win, label, width -| text_x), .style = style }, .{ .col_offset = text_x, .wrap = .none });
     const step = live orelse return;
-    const detail_x = text_x +| win.gwidth(label) +| 1;
-    if (step.detail.len == 0 or detail_x >= end) return;
-    const room = end - detail_x;
+    const muted: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas };
+    var detail_x = text_x +| win.gwidth(label) +| 1;
+    // Keep the spinner in place and the caret beside the action, independent
+    // of the length of the streaming preview. The whole row is clickable.
+    if (expandable and !summary and detail_x < width) {
+        _ = win.printSegment(.{ .text = caret, .style = muted }, .{ .col_offset = detail_x, .wrap = .none });
+        detail_x +|= 2;
+    }
+    if (step.detail.len == 0 or detail_x >= width) return;
+    const room = width - detail_x;
+    if (summary and win.gwidth(step.detail) > room) return;
     const shown = if (step.kind == .thought)
         try liveLineTail(fa, win, step.detail, room)
     else
-        try toolPreview(fa, win, step, room);
-    _ = win.printSegment(.{ .text = shown, .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .col_offset = detail_x, .wrap = .none });
+        try toolPreview(fa, win, step.detail, step.kind == .command, room);
+    _ = win.printSegment(.{ .text = shown, .style = muted }, .{ .col_offset = detail_x, .wrap = .none });
 }
 
 fn renderTimelineActivityBar(
@@ -1041,7 +1066,10 @@ fn renderTimelineToolCard(
         const t_budget: usize = (right_end -| pills_w) -| (col + 1);
         if (t_budget > 0) {
             const t_raw = if (vr.level == 0) try fa.print("{s}…", .{meta.target}) else meta.target;
-            const t_shown = try truncateUtf8ToWidth(fa, t_raw, t_budget);
+            const t_shown = if (state.focus_layout and md_mod.isShellToolName(meta.tool_name))
+                try toolPreview(fa, row_win, t_raw, true, @intCast(t_budget))
+            else
+                try truncateUtf8ToWidth(fa, t_raw, t_budget);
             _ = row_win.printSegment(.{ .text = " ", .style = .{ .fg = tokens.fg_secondary, .bg = card_bg } }, .{ .col_offset = col });
             col +|= 1;
             const changed = state.focus_layout and add_pill.len != 0;
@@ -1771,10 +1799,19 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             @min(tl_vp.scroll_offset, total - vis_body_h)
         else
             0;
-        // A fold only pauses following when its details push content off-screen.
-        // Restore it as soon as the end fits again, unless the user scrolled.
+        // An open live turn can still grow after the reveal has settled.
+        // Don't let the next delta push the header out from under the mouse.
         const revealing = is_root_tl and state.fold_motion != null and state.fold_motion.?.opening;
-        if (tl_cache.follow_after_fold and !revealing and scroll_off + vis_body_h >= total) {
+        const reading_live_turn = reading: {
+            if (!tl_cache.follow_after_fold or !child_is_running) break :reading false;
+            const anchor = tl_anchor.* orelse break :reading false;
+            const idx = scroll_off + @min(anchor.screen_row, vis_body_h -| 1);
+            if (idx >= total) break :reading false;
+            const header = layout.cacheVisualRowAt(tl_cache, idx);
+            break :reading header.vkind == .turn_progress and header.source_id == anchor.block_id and
+                header.fold_key != null and !header.fold_is_folded;
+        };
+        if (tl_cache.follow_after_fold and !revealing and !reading_live_turn and scroll_off + vis_body_h >= total) {
             tl_cache.follow_after_fold = false;
             tl_auto.* = true;
             tl_anchor.* = null;
@@ -1846,14 +1883,17 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 } else if (vr.vkind == .thinking_line and vr.fold_rail == .bottom and next_vr.vkind == .thinking_line) {
                     vr.fold_rail = .middle;
                 }
-                if (vr.in_group and vr.outer_rail == .bottom and next_vr.in_group) {
-                    vr.outer_rail = .middle;
-                }
+                // End the rail at the last visible step, including mid-fold
+                // and when the next row is the gap before the answer.
+                if (vr.in_group) vr.outer_rail = if (next_vr.in_group and next_vr.turn_num == vr.turn_num) .middle else .bottom;
+            } else if (vr.in_group) {
+                vr.outer_rail = .bottom;
             }
             const live = if (state.focus_layout) try liveWorkbenchStep(fa, state, tl_md, tl_cache, child_is_running, vr) else null;
             if (vr.is_active or (live != null and live.?.symbol == null)) has_visible_shimmer = true;
             const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
             if (hit_opt) |hp| {
+                hp.turn_header = vr.vkind == .turn_progress and vr.fold_key != null;
                 hp.fold_key = vr.fold_key;
                 hp.source_id = vr.source_id;
                 hp.no_focus = vr.no_focus;
@@ -1864,12 +1904,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             } else switch (vr.vkind) {
                 .blank => {},
                 .turn_progress => unreachable,
-                .turn_tools, .turn_meta => {
+                .turn_meta => {
                     const metrics = tl_md.metricsFor(vr.turn_num) orelse continue;
-                    const msg = if (vr.vkind == .turn_tools)
-                        try state.language().print(fa, "Tool calls {d}", "工具调用 {d} 次", .{metrics.tool_count})
-                    else
-                        try receipt(fa, body, metrics, card_w);
+                    const msg = try receipt(fa, body, metrics, card_w);
                     _ = body.printSegment(.{ .text = clipSliceToCols(body, msg, card_w), .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = card_x, .wrap = .none });
                 },
                 .user_padding => {
@@ -7092,6 +7129,7 @@ fn panelHint(state: *const TuiAppState, width: usize) []const u8 {
                     lang.text("←→ Change   Show deltas immediately", "←→ 切换   增量到达即显示");
                 if (width >= 62 and id == .code_line_numbers) return lang.text("←→ Change   Code blocks only", "←→ 切换   仅影响代码块，差异保留行号");
                 if (state.no_color and id == .shimmer) return lang.text("←→ Change   NO_COLOR active", "←→ 切换   当前为无彩色模式");
+                if (id == .shimmer) return lang.text("←→ Change   Spinner, tint, step motion", "←→ 切换   转圈、文字流光和步骤展开收起");
                 return lang.text("←→ Change   Enter Options", "←→ 切换   Enter 选项");
             }
             return switch (id) {
@@ -7186,7 +7224,7 @@ fn renderTimelineSample(fa: std.mem.Allocator, win: vaxis.Window, state: *const 
     var y = title + 1;
     const Step = struct { mark: []const u8, setting: theme.TimelineCategorySetting, label: []const u8, body: []const u8 };
     const steps = [_]Step{
-        .{ .mark = Glyph.done, .setting = detail.thinking, .label = lang.text("Thought", "思考完成"), .body = lang.text("Check the failure", "检查失败原因") },
+        .{ .mark = Glyph.done, .setting = detail.thinking, .label = lang.text("Thought", "思考"), .body = lang.text("Check the failure", "检查失败原因") },
         .{ .mark = md_mod.toolSemanticIcon("read"), .setting = detail.tools, .label = lang.text("Read test.zig", "读取 test.zig"), .body = "expect(n == 2)" },
         .{ .mark = md_mod.toolSemanticIcon("edit"), .setting = detail.edit, .label = lang.text("Edit test.zig", "修改 test.zig"), .body = "+ expect(n == 3)" },
         .{ .mark = md_mod.toolSemanticIcon("bash"), .setting = detail.shell, .label = "zig build test", .body = lang.text("Tests passed", "测试通过") },

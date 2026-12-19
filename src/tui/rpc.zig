@@ -370,6 +370,14 @@ pub fn resumeQueue(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     }
 }
 
+fn followSubmission(state: *TuiAppState) void {
+    // A queued send or steer can land while the user is inspecting an
+    // earlier step. Keep that row and its Enter binding visible until Esc.
+    if (!state.timeline_prefs.scroll_on_submit or (state.focus_layout and state.focus_key != null)) return;
+    state.auto_scroll = true;
+    state.scroll_anchor = null;
+}
+
 pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
     try flushStreamPacer(l0, state);
     try state.md.flushPending(l0);
@@ -386,10 +394,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.preceding_turn = null;
 
     try state.md.appendUserMessage(l0, prompt);
-    if (state.timeline_prefs.scroll_on_submit) {
-        state.auto_scroll = true;
-        state.scroll_anchor = null;
-    }
+    followSubmission(state);
     state.beginMetrics();
     state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
 
@@ -490,10 +495,7 @@ fn resolveSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
         state.beginMetrics();
         try state.pushHistory(l0, item.text);
         state.setFeedback(.routine, "steer injected");
-        if (state.timeline_prefs.scroll_on_submit) {
-            state.auto_scroll = true;
-            state.scroll_anchor = null;
-        }
+        followSubmission(state);
         try dispatchNextSteer(l0, client, state);
     }
     try continueAfterDone(l0, client, state);

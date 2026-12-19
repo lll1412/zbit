@@ -97,6 +97,14 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
     try handleMouseEventWithClient(l0, vx, null, state, mouse);
 }
 
+// A terminal reports cells, not pixels. A press near a cell edge can
+// cross into the next column even during an ordinary click.
+fn withinClick(state: *const TuiAppState, mouse: vaxis.Mouse) bool {
+    const col = state.mouse_press_col orelse return false;
+    if (state.mouse_press_row != mouse.row) return false;
+    return mouse.col == col or (state.mouse_press_header != null and @abs(@as(i32, mouse.col) - col) == 1);
+}
+
 pub fn handleMouseEventWithClient(
     l0: std.mem.Allocator,
     vx: *vaxis.Vaxis,
@@ -114,7 +122,7 @@ pub fn handleMouseEventWithClient(
 
     if (mouse.type == .motion) {
         if (state.mouse_press_col != null and state.mouse_press_row != null) {
-            if (mouse.col != state.mouse_press_col.? or mouse.row != state.mouse_press_row.?) {
+            if (!withinClick(state, mouse)) {
                 state.mouse_drag_moved = true;
             }
         }
@@ -159,7 +167,9 @@ pub fn handleMouseEventWithClient(
             state.mouse_press_col = mouse.col;
             state.mouse_press_row = mouse.row;
             state.mouse_drag_moved = false;
+            state.mouse_press_header = null;
             if (hitForMousePos(state, mouse.row, mouse.col)) |hit| {
+                if (hit.turn_header) state.mouse_press_header = hit.source_id;
                 const ucol: u16 = @intCast(mouse.col);
                 if (mouse.mods.ctrl or mouse.mods.alt) {
                     if (hit.linkHitAt(ucol)) |lk| {
@@ -174,14 +184,15 @@ pub fn handleMouseEventWithClient(
                 }
             }
         } else if (mouse.type == .release) {
-            const was_drag = state.mouse_drag_moved or
-                state.mouse_press_col == null or
-                state.mouse_press_row == null or
-                state.mouse_press_col.? != mouse.col or
-                state.mouse_press_row.? != mouse.row;
+            const was_drag = state.mouse_drag_moved or !withinClick(state, mouse);
+            const header = state.mouse_press_header;
             state.clearMousePress();
             if (!was_drag and !mouse.mods.ctrl and !mouse.mods.alt) {
                 const target = state_mod.mouseTarget(state, mouse.row, mouse.col);
+                // A streaming frame can scroll another row under the pointer.
+                // Never transfer the press to a different prompt or control.
+                const released_header: ?u64 = if (target == .transcript and target.transcript.turn_header) target.transcript.source_id else null;
+                if (header != released_header) return;
                 switch (target) {
                     .none => {},
                     .reference => {

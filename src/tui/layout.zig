@@ -1510,7 +1510,7 @@ fn startWorkbenchBlock(
         // Related one-line actions stay adjacent. Only a visible detail
         // (including the last diff row) ends an expanded action block.
         .thinking_line, .tool_output, .diff_row, .subagent_detail => next == .answer or roomy,
-        .turn_progress, .turn_tools, .activity_summary, .thinking_header, .tool_header, .subagent_card => next == .answer,
+        .turn_progress, .activity_summary, .thinking_header, .tool_header, .subagent_card => next == .answer,
         else => next == .activity or (previous != .heading and preceding.len > 0 and blankParagraph(&preceding[preceding.len - 1])),
     };
     if (needs_gap) try rows.append(alloc, .{ .vkind = .blank, .turn_num = turn, .in_group = next == .child });
@@ -1541,6 +1541,32 @@ fn progressFolded(state: *const TuiAppState, key: u64) bool {
         if (m.key == key) return false;
     }
     return state.foldOverride(key) orelse !state.effectiveDefaultExpanded(.collapsed);
+}
+
+// The status survives direct replies, hidden categories and standalone tools,
+// but only a header with actual children is a mouse or keyboard target.
+fn hasTurnDetails(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, t: TurnSlice) bool {
+    const detail = state.timeline_prefs.detail;
+    if (t.turn_num == md.turn_starts.items.len and md.in_thinking and
+        (md.line_buf.items.len > 0 or md.active_thinking_seg != null) and detail.thinking.placement == .grouped) return true;
+    const first = firstPrompt(md, t.turn_num);
+    // Keep the common path independent of the length of a streaming answer.
+    if (first == t.turn_num) {
+        if (md.metricsFor(t.turn_num)) |m| {
+            if (m.last_thought != null and detail.thinking.placement == .grouped) return true;
+            if (m.tool_count == 0 and m.started_ms != null) return false;
+            if (m.tool_count > 0 and detail.shell.placement == .grouped and detail.edit.placement == .grouped and detail.tools.placement == .grouped) return true;
+        }
+    }
+    const start = if (first == t.turn_num) t.user_end_li else md.turn_starts.items[first - 1];
+    for (md.lines.items[start..t.end_li]) |*line| {
+        switch (line.kind) {
+            .thinking => if (detail.thinking.placement == .grouped) return true,
+            .tool_running, .tool_ok, .tool_err => if (detail.category(toolCategory(line.text)).placement == .grouped) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 // A local command can append status text without opening a new user turn.
@@ -2057,13 +2083,12 @@ fn appendTurnRows(
                         .vkind = .turn_progress,
                         .turn_num = t.turn_num,
                         .source_id = makeFoldKey(2, lineStableId(&md.lines.items[t.start_li], t.start_li)),
-                        .fold_key = key,
+                        .fold_key = if (hasTurnDetails(state, md, t)) key else null,
                         // One keyboard stop per disclosure. Earlier prompts in
                         // a steered turn share the last prompt's toggle.
                         .no_focus = continues,
                         .fold_is_folded = folded,
                     });
-                    if (!folded and !continues) try visual_rows.append(ca, .{ .vkind = .turn_tools, .turn_num = t.turn_num, .in_group = true });
                 }
                 // A user line outside the turn's leading block (inconsistent turn index) must not stall layout.
                 li = if (u_li == li) li + 1 else u_li;
@@ -2411,6 +2436,8 @@ fn advanceStableRows(
         },
         .edit_generation = md.edit_generation,
         .is_running = is_running,
+        // A long answer may cache its prompt before the first tool or thought.
+        .turn_details = progressKey(state, md, t) != null and hasTurnDetails(state, md, t),
         .prefix_len = prefix_len,
     };
     const resumed = rc.stable_valid and rc.stable_key.matches(key) and
@@ -3521,9 +3548,11 @@ fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
         // remain open throughout both presses.
         const opening = !progressFolded(state, key);
         const now = state.md.currentMs();
-        const from = if (old != null and old.?.key == key) old.?.fraction(now) else @as(u16, if (row.fold_is_folded) 0 else 1000);
+        // Reverse from the last frame the user actually saw, even if the
+        // terminal delivered the click between two scheduled frames.
+        const from = if (old != null and old.?.key == key) old.?.painted else @as(u16, if (row.fold_is_folded) 0 else 1000);
         if ((opening and from == 1000) or (!opening and from == 0)) continue;
-        state.fold_motion = .{ .key = key, .turn = row.turn_num, .opening = opening, .global = clicked == null, .start_ms = now, .from = from };
+        state.fold_motion = .{ .key = key, .turn = row.turn_num, .opening = opening, .global = clicked == null, .start_ms = now, .from = from, .painted = from };
         return;
     }
 }
@@ -3555,7 +3584,7 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
     cache.hidden_rows = 0;
     const runs = &state.fold_ranges;
     runs.clearRetainingCapacity();
-    const motion = state.fold_motion orelse return;
+    const motion = &(state.fold_motion orelse return);
     const total = cacheTotalRows(cache);
     const first_turn = firstPrompt(&state.md, motion.turn);
     var last_turn = first_turn;
@@ -3566,7 +3595,7 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
     var i = turnMetaAt(cache, first_turn).first_row;
     while (i < total) : (i += 1) {
         const row = rawVisualRowAt(cache, i);
-        if (row.turn_num != first_turn) return;
+        if (row.turn_num > last_turn) return;
         if (row.fold_key != motion.key) continue;
         // Reveal child rows in order even when prose separates tool calls.
         // Prose and the reply receipt always stay visible.
@@ -3586,8 +3615,12 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
             try runs.append(l0, .{ .raw = i, .visible = 0, .len = 1 });
             count += 1;
         }
-        const fraction = motion.fraction(state.md.currentMs());
-        var shown = (@min(count, @as(usize, cache.last_vis_body_h)) * fraction + 500) / 1000;
+        const visible: u16 = @intCast(@min(count, cache.last_vis_body_h));
+        if (motion.rows == null) motion.rows = visible;
+        motion.painted = motion.fraction(state.md.currentMs());
+        // Appended deltas must not make a closing group grow again.
+        const span = if (motion.opening) visible else @min(visible, motion.rows.?);
+        var shown = (@as(usize, span) * motion.painted + 500) / 1000;
         var first: usize = 0;
         for (runs.items) |*run| {
             const reveal = @min(shown, run.len);

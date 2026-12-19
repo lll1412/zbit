@@ -56,7 +56,6 @@ pub const VisualRowKind = enum {
     diff_row,
     turn_files,
     turn_progress,
-    turn_tools,
     turn_meta,
     heading,
     code_open,
@@ -89,6 +88,7 @@ pub const LinkHit = struct {
 };
 
 pub const VisibleRowHit = struct {
+    turn_header: bool = false,
     fold_key: ?u64 = null,
     source_id: u64 = 0,
     no_focus: bool = false,
@@ -98,6 +98,7 @@ pub const VisibleRowHit = struct {
     links: [4]LinkHit = @splat(.{}),
 
     pub fn clear(self: *VisibleRowHit) void {
+        self.turn_header = false;
         self.fold_key = null;
         self.source_id = 0;
         self.no_focus = false;
@@ -586,12 +587,13 @@ pub const StableRowCacheKey = struct {
     base: PrefixRowCacheKey = .{},
     edit_generation: u64 = 0,
     is_running: bool = false,
+    turn_details: bool = false,
     /// Rows ahead of the stable segment; row indices and the turn's `first_row` are relative to it.
     prefix_len: usize = 0,
 
     pub fn matches(a: StableRowCacheKey, b: StableRowCacheKey) bool {
         return a.base.matches(b.base) and a.edit_generation == b.edit_generation and a.is_running == b.is_running and
-            a.prefix_len == b.prefix_len;
+            a.prefix_len == b.prefix_len and a.turn_details == b.turn_details;
     }
 };
 
@@ -1666,12 +1668,22 @@ pub const TuiAppState = struct {
         global: bool,
         start_ms: i64,
         from: u16,
+        painted: u16,
+        rows: ?u16 = null,
 
         pub fn fraction(self: FoldMotion, now: i64) u16 {
-            const duration: u32 = if (self.opening) 160 else 120;
+            // Fix the pace on the first painted frame. Incoming output must
+            // not extend the animation or move it backwards.
+            const n: u32 = @min(self.rows orelse 12, 12);
+            const full = (if (self.opening) @as(u32, 88) else 76) + 10 * n;
+            const distance: u32 = if (self.opening) 1000 - self.from else self.from;
+            const duration = @max(1, (full * distance + 999) / 1000);
             const elapsed: u32 = @intCast(std.math.clamp(now - self.start_ms, 0, duration));
-            const delta: u16 = @intCast(elapsed * 1000 / duration);
-            return if (self.opening) @min(1000, self.from + delta) else self.from -| delta;
+            // x + x²(1 - x) starts moving immediately and settles gently.
+            const x = elapsed * 1000 / duration;
+            const eased = x + x * x * (1000 - x) / 1_000_000;
+            const delta: u16 = @intCast(eased * distance / 1000);
+            return if (self.opening) self.from + delta else self.from - delta;
         }
     };
     focus_layout: bool = false,
@@ -1853,6 +1865,7 @@ pub const TuiAppState = struct {
     last_mouse_row: ?i16 = null,
     mouse_press_col: ?i16 = null,
     mouse_press_row: ?i16 = null,
+    mouse_press_header: ?u64 = null,
     mouse_drag_moved: bool = false,
     last_opened_uri_buf: [256]u8 = @splat(0),
     last_opened_uri_len: usize = 0,
@@ -3292,6 +3305,7 @@ pub const TuiAppState = struct {
     pub fn clearMousePress(self: *TuiAppState) void {
         self.mouse_press_col = null;
         self.mouse_press_row = null;
+        self.mouse_press_header = null;
         self.mouse_drag_moved = false;
     }
 
