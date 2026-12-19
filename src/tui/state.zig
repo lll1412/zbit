@@ -412,10 +412,19 @@ pub const VisualRow = struct {
     /// Stable source line/block identifier and byte/line offset for ScrollAnchor.
     source_id: u64 = 0,
     source_offset: usize = 0,
+    /// A progress row can keep its identity after losing its last child.
+    /// This key never creates a click target or a new tab stop.
+    progress_key: ?u64 = null,
+
+    pub fn inspectionKey(self: *const VisualRow) ?u64 {
+        if (self.no_focus) return null;
+        return self.progress_key orelse self.fold_key;
+    }
 };
 
 pub const FocusableItem = struct {
     key: u64,
+    retain_only: bool = false,
     /// Visual row offset within its owning segment (`prefix_rows` or `rows`).
     row: usize,
     folded: bool,

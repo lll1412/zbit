@@ -6535,7 +6535,7 @@ test "a retry with no children keeps inspection and never queues the draft" {
     st.timeline_prefs = TuiAppState.focus_defaults;
     try st.md.appendUserMessage(a, "older");
     st.beginMetrics();
-    try st.md.feedThinking(a, "history");
+    for (0..42) |_| try st.md.feedThinking(a, "history\n");
     try st.md.feedReply(a, "older reply");
     try st.md.finalizeIncompleteTurn(a, .completed);
     try st.md.appendUserMessage(a, "retry");
@@ -6553,12 +6553,25 @@ test "a retry with no children keeps inspection and never queues the draft" {
     );
     try h.render();
     try std.testing.expect(!st.md.currentMetrics().?.activities.contains(.thinking));
+    try press(&h, .{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } });
+    try h.render();
+    try std.testing.expect(st.focus_key == key);
+    for (0..30) |_| try st.md.feedReply(a, "answer\n");
+    try h.render();
+    st.timeline_vp.scroll_offset = 0;
+    try h.render();
+    try std.testing.expect(st.focus_key == key);
+    st.md.clock_override_ms = 100;
     const toggle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
-    try press(&h, toggle);
-    try h.render();
-    try std.testing.expect(st.focus_key == key and st.follow_before_inspect);
-    try press(&h, toggle);
-    try h.render();
+    for ([_]i64{ 100, 400 }) |start| {
+        st.md.clock_override_ms = start;
+        try press(&h, toggle);
+        for ([_]i64{ 0, 70, 240 }) |delta| {
+            st.md.clock_override_ms = start + delta;
+            try h.render();
+            try std.testing.expect(st.focus_key == key and st.follow_before_inspect);
+        }
+    }
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqualStrings("unsent", st.composer.items);
     try std.testing.expect(st.queue.items.items.len == 0 and st.focus_key == key);
@@ -6756,6 +6769,53 @@ test "mouse to keyboard disclosure preserves follow and double toggles never fla
     try st.md.feedReply(a, "follow me");
     try h.render();
     try std.testing.expect(st.auto_scroll and try h.screenHas("follow me"));
+}
+
+test "scroll and collapse resolve follow intent before the next frame" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |manual| {
+        var h = try Harness.init(a, std.testing.io, 64, 24);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        if (manual) {
+            try st.md.appendUserMessage(a, "past");
+            for (0..36) |_| try st.md.feedReply(a, "line\n");
+        }
+        try st.md.appendUserMessage(a, "check");
+        st.beginMetrics();
+        st.is_running = true;
+        try st.md.feedThinking(a, "one");
+        try h.render();
+        const header = try locate(&h, "思考中 ▸");
+        try clickAt(&h, header.col, header.row);
+        try h.render();
+        st.md.clock_override_ms = 360;
+        try h.render();
+        try std.testing.expect(st.row_cache.follow_after_fold);
+        if (manual) {
+            for (0..30) |_| try st.md.feedThinking(a, "\nmore");
+            try h.render();
+            try press(&h, .{ .codepoint = vaxis.Key.page_up });
+            try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+            try std.testing.expect(st.focus_key != null);
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+        } else {
+            const at = try locate(&h, "思考中 ▾");
+            try std.testing.expect(st.row_cache.last_total_rows <= st.row_cache.last_vis_body_h);
+            try clickAt(&h, at.col, at.row);
+            try std.testing.expect(st.auto_scroll);
+        }
+        for (0..40) |_| try st.md.feedReply(a, "answer\n");
+        try st.md.feedReply(a, "latest");
+        try h.render();
+        st.md.clock_override_ms = 700;
+        try h.render();
+        try std.testing.expectEqual(!manual, st.auto_scroll);
+        try std.testing.expectEqual(!manual, try h.screenHas("latest"));
+    }
 }
 
 test "a cached prompt gains its first grouped step without creating empty controls in other presets" {

@@ -1854,7 +1854,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             if (idx >= total) break :reading false;
             const header = layout.cacheVisualRowAt(tl_cache, idx);
             break :reading header.vkind == .turn_progress and header.source_id == anchor.block_id and
-                !header.fold_is_folded and layout.isLiveProgress(tl_md, header);
+                layout.readingLiveProgress(state, tl_md, header);
         };
         if (tl_cache.follow_after_fold and !revealing and !reading_live_turn and scroll_off + vis_body_h >= total) {
             tl_cache.follow_after_fold = false;
@@ -2196,9 +2196,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 },
             }
             if (state.focus_layout) paintFoldTree(body, tokens, vr, row, marker_x, marked_w);
-            if (inspecting and !vr.no_focus and (vr.fold_key == state.focus_key or
-                (is_root_tl and vr.vkind == .turn_progress and layout.ownsProgressFocus(state, vr.turn_num))))
-            {
+            if (inspecting and vr.inspectionKey() == state.focus_key) {
                 inspection.visible = true;
                 if (vr.fold_key != null) inspection.folded = vr.fold_is_folded;
                 paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout, vr.vkind == .turn_progress);

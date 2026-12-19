@@ -1478,7 +1478,7 @@ fn promptSource(md: *const md_mod.MarkdownStreamState, number: usize) u64 {
 
 // A retry can temporarily remove every child. Retain the already selected
 // prompt even if another turn has since started, without adding a new stop.
-pub fn ownsProgressFocus(state: *const TuiAppState, number: usize) bool {
+fn ownsProgressFocus(state: *const TuiAppState, number: usize) bool {
     const key = state.focus_key orelse return false;
     const md = &state.md;
     const m = md.metricsFor(number) orelse return false;
@@ -1511,17 +1511,22 @@ fn progressKey(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState,
     return promptSource(md, firstPrompt(md, t.turn_num));
 }
 
-pub fn isLiveProgress(md: *const md_mod.MarkdownStreamState, row: VisualRow) bool {
+pub fn readingLiveProgress(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, row: VisualRow) bool {
     const last = md.turn_starts.items.len;
     const m = md.metricsFor(last) orelse return false;
-    return m.outcome == null and row.fold_key == promptSource(md, firstPrompt(md, last));
+    const key = row.fold_key orelse return false;
+    return m.outcome == null and key == promptSource(md, firstPrompt(md, last)) and !requestedFolded(state, key);
+}
+
+fn requestedFolded(state: *const TuiAppState, key: u64) bool {
+    return state.foldOverride(key) orelse !state.effectiveDefaultExpanded(.collapsed);
 }
 
 fn progressFolded(state: *const TuiAppState, key: u64) bool {
     if (state.fold_motion) |m| {
         if (m.key == key) return false;
     }
-    return state.foldOverride(key) orelse !state.effectiveDefaultExpanded(.collapsed);
+    return requestedFolded(state, key);
 }
 
 // The status survives direct replies, hidden categories and standalone tools,
@@ -2049,6 +2054,7 @@ fn appendTurnRows(
                         .vkind = .turn_progress,
                         .turn_num = t.turn_num,
                         .source_id = promptSource(md, t.turn_num),
+                        .progress_key = key,
                         .fold_key = if (hasTurnDetails(state, md, t)) key else null,
                         // One keyboard stop per disclosure. Earlier prompts in
                         // a steered turn share the last prompt's toggle.
@@ -2280,13 +2286,13 @@ fn collectFocusItems(
     last_fk: *?u64,
 ) !void {
     for (rows, 0..) |r, idx| {
-        const k = r.fold_key orelse continue;
-        if (r.no_focus) continue;
+        const k = r.inspectionKey() orelse continue;
         if (last_fk.* != null and last_fk.*.? == k) continue;
         last_fk.* = k;
         try out.append(alloc, .{
             .key = k,
             .row = segment_base + idx,
+            .retain_only = r.fold_key == null,
             .folded = r.fold_is_folded,
         });
     }
@@ -3413,6 +3419,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     for (segs) |seg| {
         for (seg.items) |it| {
             const k = it.key;
+            if (it.retain_only and state.focus_key != k) continue;
             // Keyboard navigation must see the same rows as hit testing and
             // painting, including the offset of rows below a moving group.
             const offset = seg.base + it.row;
@@ -3450,9 +3457,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
             }
         }
     }
-    // A zero step only revalidates. An empty retry placeholder can still
-    // own inspection without being a target for new keyboard navigation.
-    if (dir == 0 and cur == null and state.focus_key != null) return false;
+    if (dir == 0 and cur == null) return false;
     const target_row: usize = if (cur == null) blk: {
         if (visible) |item| {
             state.focus_key = item.key;
@@ -3474,29 +3479,33 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
 /// Toggles the focused block (Enter/Space). Returns false when no block is focused or it vanished.
 pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     const fk = state.focus_key orelse return false;
-    for (state.row_cache.prefix_focus_items) |it| {
-        if (it.key == fk) {
-            try toggleBlock(l0, state, fk, it.folded);
+    const cache = &state.row_cache;
+    for ([_][]const FocusableItem{ cache.prefix_focus_items, stableFocusOf(cache), cache.focus_items }) |items| {
+        for (items) |it| {
+            if (it.key != fk) continue;
+            if (!it.retain_only) try toggleBlock(l0, state, fk, it.folded);
             return true;
         }
-    }
-    for (stableFocusOf(&state.row_cache)) |it| {
-        if (it.key == fk) {
-            try toggleBlock(l0, state, fk, it.folded);
-            return true;
-        }
-    }
-    for (state.row_cache.focus_items) |it| {
-        if (it.key == fk) {
-            try toggleBlock(l0, state, fk, it.folded);
-            return true;
-        }
-    }
-    // A temporarily empty header is still the target of Enter.
-    for (state.md.turn_starts.items, 1..) |_, n| {
-        if (ownsProgressFocus(state, n)) return true;
     }
     return false;
+}
+
+// Decide from the screen at input time, before a burst of output can move
+// the tail. Animation keeps the children in layout until the last frame,
+// but a closing row no longer owns the live reading position.
+fn resumeTailOnClose(state: *TuiAppState) void {
+    const cache = &state.row_cache;
+    if (!cache.follow_after_fold or state.focus_key != null or state.child_view.active) return;
+    if (cache.last_scroll_offset + cache.last_vis_body_h < cache.last_total_rows) return;
+    const anchor = state.scroll_anchor orelse return;
+    const idx = cache.last_scroll_offset + anchor.screen_row;
+    if (idx >= cacheTotalRows(cache)) return;
+    const header = cacheVisualRowAt(cache, idx);
+    if (header.vkind != .turn_progress or header.source_id != anchor.block_id) return;
+    if (!requestedFolded(state, header.fold_key orelse return)) return;
+    cache.follow_after_fold = false;
+    state.auto_scroll = true;
+    state.scroll_anchor = null;
 }
 
 // Only the visible disclosure moves. The expanded layout and its source ids
@@ -3504,6 +3513,7 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
 fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
     const old = state.fold_motion;
     state.fold_motion = null;
+    resumeTailOnClose(state);
     if (!state.focus_layout or state.child_view.active or !state.shimmer_enabled or
         !state.pacer.smooth or state.pending_approval != null or state.pending_question != null or
         (state.md.clock_override_ms == null and state.md.io_opt == null)) return;
@@ -3654,7 +3664,7 @@ fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
     while (i > first) {
         i -= 1;
         const vr = cacheVisualRowAt(cache, i);
-        if (vr.fold_key == null or vr.source_id == 0) continue;
+        if (vr.source_id == 0 or (vr.fold_key == null and !inspecting)) continue;
         // A global toggle also moves already-open headers when a preceding
         // turn changes height. Keep the inspected header in place both ways.
         if (!vr.fold_is_folded and !inspecting) continue;
@@ -3663,7 +3673,7 @@ fn anchorExpansion(state: *TuiAppState, clicked: ?u64, source_id: u64) void {
             if (source_id != 0 and vr.source_id != source_id) continue;
             if (source_id == 0 and vr.no_focus) continue;
         } else if (state.focus_key) |fk| {
-            if (vr.fold_key != fk or vr.no_focus) continue;
+            if (vr.inspectionKey() != fk) continue;
         } else switch (vr.vkind) {
             .turn_progress, .activity_summary, .thinking_header, .tool_header => {},
             else => continue,

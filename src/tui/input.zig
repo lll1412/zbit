@@ -361,17 +361,9 @@ pub fn handleMouseEventWithClient(
                 }
                 return;
             }
-            if (state.timeline_vp.total_items > state.last_body_rows) {
-                const prev_auto = state.auto_scroll;
-                const prev_off = state.timeline_vp.scroll_offset;
-                state.timeline_vp.scrollBy(-Layout.mouse_scroll_step, state.last_body_rows);
-                if (state.timeline_vp.scroll_offset + state.last_body_rows < state.timeline_vp.total_items) {
-                    state.auto_scroll = false;
-                }
-                if (state.auto_scroll != prev_auto or state.timeline_vp.scroll_offset != prev_off) {
-                    state.immediate_render_needed = true;
-                    state_mod.recomputeHoverAtLastMousePos(vx, state);
-                }
+            if (scrollTranscript(state, -Layout.mouse_scroll_step)) {
+                state.immediate_render_needed = true;
+                state_mod.recomputeHoverAtLastMousePos(vx, state);
             }
             maybeTriggerOlderMessagesLoad(l0, client_opt, state);
         },
@@ -439,22 +431,30 @@ pub fn handleMouseEventWithClient(
                 }
                 return;
             }
-            const prev_auto = state.auto_scroll;
-            const prev_off = state.timeline_vp.scroll_offset;
-            state.timeline_vp.scrollBy(Layout.mouse_scroll_step, state.last_body_rows);
-            if (state.timeline_vp.total_items <= state.last_body_rows or
-                state.timeline_vp.scroll_offset + state.last_body_rows >= state.timeline_vp.total_items)
-            {
-                state.auto_scroll = true;
-                state.scroll_anchor = null;
-            }
-            if (state.auto_scroll != prev_auto or state.timeline_vp.scroll_offset != prev_off) {
+            if (scrollTranscript(state, Layout.mouse_scroll_step)) {
                 state.immediate_render_needed = true;
                 state_mod.recomputeHoverAtLastMousePos(vx, state);
             }
         },
         else => {},
     }
+}
+
+// Wheel and page keys take over from a temporary disclosure anchor now.
+// A later key in the same input batch must observe the new follow intent.
+fn scrollTranscript(state: *TuiAppState, delta: isize) bool {
+    const vp = &state.timeline_vp;
+    const old_offset = vp.scroll_offset;
+    const old_auto = state.auto_scroll;
+    vp.scrollBy(delta, state.last_body_rows);
+    const at_tail = vp.scroll_offset + state.last_body_rows >= vp.total_items;
+    if (delta > 0 or !at_tail) state.auto_scroll = at_tail;
+    if (old_offset == vp.scroll_offset and old_auto == state.auto_scroll) return false;
+    state.row_cache.follow_after_fold = false;
+    state.follow_before_inspect = false;
+    state.preserve_scroll_anchor_once = false;
+    state.scroll_anchor = null;
+    return true;
 }
 
 fn activatePanelControl(l0: std.mem.Allocator, vx: *vaxis.Vaxis, client_opt: ?*serve.Client, state: *TuiAppState, hit: state_mod.PanelHit) !void {
@@ -2297,23 +2297,12 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
         return;
     }
     if (key.matches(vaxis.Key.page_up, .{})) {
-        if (state.timeline_vp.total_items > state.last_body_rows) {
-            state.timeline_vp.scrollBy(-Layout.page_scroll_step, state.last_body_rows);
-            if (state.timeline_vp.scroll_offset + state.last_body_rows < state.timeline_vp.total_items) {
-                state.auto_scroll = false;
-            }
-        }
+        _ = scrollTranscript(state, -Layout.page_scroll_step);
         maybeTriggerOlderMessagesLoad(l0, client, state);
         return;
     }
     if (key.matches(vaxis.Key.page_down, .{})) {
-        state.timeline_vp.scrollBy(Layout.page_scroll_step, state.last_body_rows);
-        if (state.timeline_vp.total_items <= state.last_body_rows or
-            state.timeline_vp.scroll_offset + state.last_body_rows >= state.timeline_vp.total_items)
-        {
-            state.auto_scroll = true;
-            state.scroll_anchor = null;
-        }
+        _ = scrollTranscript(state, Layout.page_scroll_step);
         return;
     }
 
