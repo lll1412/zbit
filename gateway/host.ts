@@ -101,9 +101,13 @@ class Worker {
     if (session) {
       // The core also supports fuzzy titles and arbitrary WAL paths. Never
       // expose those resolution modes to a network peer.
-      const items = await this.call("session/list", { query: session });
-      requireThat(items.sessions.some((s: Data) => s.id === session), "Unknown session");
-      const resumed = await this.call("session/resume", { session_id: session });
+      requireThat(namePattern.test(session), "Invalid session");
+      const resumed = await this.call("session/resume", { session_id: session, exact_id: true }).catch((err: unknown) => {
+        if (err instanceof Fault && err.message === "session not found") {
+          throw new Fault(-32602, "Unknown session");
+        }
+        throw err;
+      });
       requireThat(resumed.session_id === session, "Session identity changed", -32010);
     }
     const sid = (await this.call("session/snapshot")).session_id;

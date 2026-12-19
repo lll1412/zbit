@@ -364,3 +364,36 @@ test("review holds a follow-up across turn completion and never releases another
   await until(() => events.filter(e => e.type === "done").length === 2);
   expect(requests).toBe(2);
 }, 10000);
+
+test("exact_id session reopen recovers rejected if_active receipt after gateway restart", async () => {
+  await server.stop();
+  const host = start({...opts, limit: 2});
+  const openClient = () => ZbitClient.connect("ws://127.0.0.1:" + host.port + "/ws", admin,
+    (endpoint, protocols) => new WebSocket(endpoint, {
+      headers: {Origin: "http://127.0.0.1:" + host.port, "Sec-WebSocket-Protocol": protocols.join(", ")},
+    }));
+  let sid: string;
+  try {
+    const client = await openClient();
+    sid = (await client.open()).session_id;
+    const declined = await client.write<{accepted:boolean}>("turn/inject", {
+      mode: "steer", if_active: true, text: "stale steer",
+    }, "op_idle_rej_r7");
+    expect(declined.accepted).toBe(false);
+  } finally { await host.stop(); }
+
+  const next = start({...opts, limit: 2});
+  const openNext = () => ZbitClient.connect("ws://127.0.0.1:" + next.port + "/ws", admin,
+    (endpoint, protocols) => new WebSocket(endpoint, {
+      headers: {Origin: "http://127.0.0.1:" + next.port, "Sec-WebSocket-Protocol": protocols.join(", ")},
+    }));
+  try {
+    const client2 = await openNext();
+    const view = await client2.open(sid);
+    expect(view.session_id).toBe(sid);
+    const receipt = await client2.receipt("turn/inject", "op_idle_rej_r7");
+    expect(receipt.state).toBe("rejected");
+    const client3 = await openNext();
+    await expect(client3.open("bogus_missing_id")).rejects.toMatchObject({code: -32602, message: "Unknown session"});
+  } finally { await next.stop(); }
+}, 15000);

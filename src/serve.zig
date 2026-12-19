@@ -2249,10 +2249,29 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     }
     const explicit_path = getStringParam(ctx.params, "path") orelse "";
     const sid = getStringParam(ctx.params, "session_id") orelse "";
+    const exact_id = getBoolParam(ctx.params, "exact_id") orelse false;
     var owned_target: ?[]u8 = null;
     defer if (owned_target) |p| ctx.l0.free(p);
 
-    const target_path: []const u8 = if (explicit_path.len > 0)
+    const target_path: []const u8 = if (exact_id) blk: {
+        if (explicit_path.len > 0 or sid.len == 0 or sid.len > 128) {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid session_id");
+        }
+        for (sid) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_';
+            if (!ok) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid session_id");
+        }
+        const sdir = try resolveSessionDirAlloc(self.session, ctx.l0);
+        defer if (sdir.owned) |d| ctx.l0.free(d);
+        const direct_p = try ctx.l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir.dir, "/"), sid });
+        const direct_exists = if (std.Io.Dir.cwd().access(self.session.io, direct_p, .{})) |_| true else |_| false;
+        if (!direct_exists) {
+            ctx.l0.free(direct_p);
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "session not found");
+        }
+        owned_target = direct_p;
+        break :blk direct_p;
+    } else if (explicit_path.len > 0)
         explicit_path
     else blk: {
         if (sid.len == 0 or std.mem.indexOfScalar(u8, sid, '/') != null or std.mem.indexOf(u8, sid, "..") != null) {
@@ -2319,6 +2338,7 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     const res = self.session.switchToWalAndExportTranscriptJson(target_path, ctx.l0) catch |err| {
         if (self.session.sessionEpoch() != before_epoch) {
             self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
+            self.session.pauseRecoveredQueue();
             self.session.armRecoveredQueue();
         }
         return switch (err) {
@@ -3124,6 +3144,7 @@ fn dispatchOutcomeReconcile(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         error.AmbiguousReconciliation => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "ambiguous call_id matches multiple operations; specify host_op_id"),
         error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_locked, "session is locked by another process"),
+        error.WalFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.operation_expired, @errorName(err)),
         error.WalCorrupt => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.wal_corrupt, "corrupt WAL during reconciliation"),
         else => return err,
     };
@@ -4348,51 +4369,202 @@ test "turn/interrupt cancels active turn on empty queue even when WAL is full or
     try std.testing.expect(std.mem.indexOf(u8, done_json, expected_hex[0..]) != null);
     try std.testing.expect(std.mem.indexOf(u8, done_json, raw_prompt) == null);
 
-    // Finding #3 (r6): session/resume OOM during transcript export after switchToWal still arms queue & resets hub.
+    // Finding #1 (r7) & #3 (r6): session/resume OOM during transcript export leaves X untouched,
+    // never increments session_epoch, and never runs unpaused runnable follow-up B on Y.
     {
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try a.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer a.free(endpoint);
+
+        const sse_b =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ran_b\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+            "data: [DONE]\n\n";
+        const MockHit = struct {
+            io: std.Io,
+            srv: *std.Io.net.Server,
+            body: []const u8,
+            hits: std.atomic.Value(usize) = .init(0),
+            fn run(ctx: *@This()) void {
+                const stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                _ = ctx.hits.fetchAdd(1, .acq_rel);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(ctx.io, &rbuf);
+                while (r.interface.takeDelimiter('\n')) |line_opt| {
+                    const line = line_opt orelse break;
+                    if (std.mem.trimEnd(u8, line, "\r").len == 0) break;
+                } else |_| {}
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(ctx.io, &wbuf);
+                w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ ctx.body.len, ctx.body }) catch return;
+                w.interface.flush() catch {};
+            }
+        };
+        var mock_hit: MockHit = .{ .io = io, .srv = &server, .body = sse_b };
+
         const wal_res_a = try std.fs.path.join(a, &.{ dir, "resume_src_a.wal" });
         defer a.free(wal_res_a);
         const wal_res_b = try std.fs.path.join(a, &.{ dir, "resume_target_b.wal" });
         defer a.free(wal_res_b);
         {
-            const sb = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_b, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+            const sb = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_b, .endpoint_url = endpoint }, &ext, &reg);
             defer sb.deinit();
-            _ = try sb.changeQueue(.{ .kind = .send, .text = "resume item B", .op = "op_res_b" });
-            _ = try sb.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_pause_res_b" });
-            try sb.appendUserMessage("hello history");
+            // Unpaused, runnable follow-up B + non-empty history so transcript export allocates during resume.
+            _ = try sb.changeQueue(.{ .kind = .send, .text = "runnable item B", .op = "op_res_b" });
+            try sb.appendUserMessage("hello history for export");
         }
-        const sr = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_a, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+        const sr = try agent.Session.create(&allocs, io, .{ .wal_path = wal_res_a, .endpoint_url = endpoint }, &ext, &reg);
         defer sr.deinit();
+        const RunWrap = struct {
+            fn go(sess: *agent.Session) void {
+                sess.run() catch {};
+            }
+        };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, RunWrap.go, .{sr});
+        errdefer {
+            sr.pushCommand(.close) catch {};
+            group.await(io) catch {};
+        }
+
         var hub_r = SubscriptionHub.init(a, io, 16);
         defer hub_r.deinit();
         var ctrl_r = RpcDispatcher{ .session = sr, .hub = &hub_r, .role = .controller };
 
         const before_epoch = sr.sessionEpoch();
-        const resume_req = try std.json.Stringify.valueAlloc(a, .{
-            .jsonrpc = "2.0",
-            .id = 6,
-            .method = "session/resume",
-            .params = .{ .path = wal_res_b },
-        }, .{});
-        defer a.free(resume_req);
-        var saw_epoch_arm = false;
-        for (0..48) |fail_idx| {
-            var fail_res = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
-            const r = ctrl_r.dispatchLine(fail_res.allocator(), resume_req);
-            if (r) |ok_r| {
-                defer fail_res.allocator().free(ok_r.response_json);
-                if (std.mem.indexOf(u8, ok_r.response_json, "\"error\":") == null) break;
-            } else |_| {}
-            if (sr.sessionEpoch() != before_epoch) {
-                saw_epoch_arm = true;
-                try std.testing.expectEqual(@as(usize, 1), sr.pendingUserCount());
-                const q_res = try ctrl_r.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/resume\",\"params\":{}}");
-                defer a.free(q_res.response_json);
-                try std.testing.expect(std.mem.indexOf(u8, q_res.response_json, "\"paused\":false") != null);
+
+        // Exhaustively inject OOM into exportTranscriptJsonFromParts via switchToWalAndExportTranscriptJson:
+        // every OOM leaves X untouched (`sessionEpoch == before_epoch`) and never starts Y's runnable B!
+        var fail_idx: usize = 0;
+        var saw_export_oom = false;
+        var switched_in_sweep = false;
+        while (fail_idx < 16) : (fail_idx += 1) {
+            var fail_exp = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            const r = sr.switchToWalAndExportTranscriptJson(wal_res_b, fail_exp.allocator());
+            if (r) |buf| {
+                fail_exp.allocator().free(buf);
+                switched_in_sweep = true;
                 break;
+            } else |_| {
+                saw_export_oom = true;
+                try std.testing.expectEqual(before_epoch, sr.sessionEpoch());
+                try std.testing.expectEqual(@as(usize, 0), sr.pendingUserCount());
+                try std.testing.expectEqual(@as(usize, 0), mock_hit.hits.load(.acquire));
             }
         }
-        try std.testing.expect(saw_epoch_arm);
+        try std.testing.expect(saw_export_oom);
+
+        // Now spawn MockHit and ensure Y's runnable B runs cleanly!
+        try group.concurrent(io, MockHit.run, .{&mock_hit});
+        if (switched_in_sweep) {
+            sr.armRecoveredQueue();
+        } else {
+            const resume_req = try std.json.Stringify.valueAlloc(a, .{
+                .jsonrpc = "2.0",
+                .id = 6,
+                .method = "session/resume",
+                .params = .{ .path = wal_res_b },
+            }, .{});
+            defer a.free(resume_req);
+            const ok_res = try ctrl_r.dispatchLine(a, resume_req);
+            defer a.free(ok_res.response_json);
+            try std.testing.expect(std.mem.indexOf(u8, ok_res.response_json, "\"resumed\":true") != null);
+        }
+        try std.testing.expect(sr.sessionEpoch() != before_epoch);
+        while (mock_hit.hits.load(.acquire) == 0 or sr.pendingUserCount() != 0) {
+            std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(2) }, io) catch {};
+        }
+        try sr.pushCommand(.close);
+        try group.await(io);
+        try std.testing.expectEqual(@as(usize, 1), mock_hit.hits.load(.acquire));
+    }
+
+    // Finding #2 (r7): outcome/reconcile enforces WAL headroom with queued item B, leaving room to reconcile & manage B.
+    {
+        const wal_rec = try std.fs.path.join(a, &.{ dir, "reconcile_headroom.wal" });
+        defer a.free(wal_rec);
+        const op_unk: [32]u8 = @splat('a');
+        {
+            var ww = try store.WalWriter.openExclusive(io, wal_rec);
+            defer ww.deinit(io);
+            _ = try ww.appendBatchFsync(io, a, &.{
+                .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"A\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"call_u1\\\",\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":\\\"{}\\\"}}]\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_u1", .host_op_id = op_unk, .payload_json = "{\"tool\":\"bash\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"interrupted\"}" },
+            });
+        }
+        const srec = try agent.Session.create(&allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+        defer srec.deinit();
+        try srec.switchToWal(wal_rec);
+        _ = try srec.changeQueue(.{ .kind = .send, .text = "queued B", .op = "op_rec_b" });
+        var hub_u = SubscriptionHub.init(a, io, 16);
+        defer hub_u.deinit();
+        var ctrl_u = RpcDispatcher{ .session = srec, .hub = &hub_u, .role = .controller };
+
+        srec.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 96 * 1024;
+        var big_note: [40 * 1024]u8 = @splat('n');
+        const big_req = try std.json.Stringify.valueAlloc(a, .{
+            .jsonrpc = "2.0",
+            .id = 8,
+            .method = "outcome/reconcile",
+            .params = .{ .call_id = "call_u1", .note = &big_note },
+        }, .{});
+        defer a.free(big_req);
+        const big_res = try ctrl_u.dispatchLine(a, big_req);
+        defer a.free(big_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, big_res.response_json, "-32012") != null);
+
+        // Short note still reconciles and B can still be removed.
+        const short_res = try ctrl_u.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"outcome/reconcile\",\"params\":{\"call_id\":\"call_u1\",\"note\":\"ok\"}}");
+        defer a.free(short_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, short_res.response_json, "\"reconciled\":true") != null);
+        const rm_b = try ctrl_u.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"queue/remove\",\"params\":{\"id\":1}}");
+        defer a.free(rm_b.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rm_b.response_json, "\"error\":") == null);
+        try std.testing.expectEqual(@as(usize, 0), srec.pendingUserCount());
+    }
+
+    // Finding #13 (r7): session/resume with exact_id=true rejects fuzzy matches & opens receipt-only WAL.
+    {
+        const sdir = try std.fs.path.join(a, &.{ dir, "exact_sessions" });
+        defer a.free(sdir);
+        try std.Io.Dir.cwd().createDirPath(io, sdir);
+        const wal_rej = try std.fs.path.join(a, &.{ sdir, "ses_rej_exact_1.wal" });
+        defer a.free(wal_rej);
+        {
+            var ww = try store.WalWriter.openExclusive(io, wal_rej);
+            defer ww.deinit(io);
+            _ = try ww.appendBatchFsync(io, a, &.{.{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .queue_change,
+                .payload_json = "{\"kind\":\"inject\",\"op\":\"op_exact_rej\",\"mode\":\"steer\",\"text\":\"stale\",\"if_active\":true,\"accepted\":false}",
+            }});
+        }
+        const wal_cur = try std.fs.path.join(a, &.{ sdir, "ses_cur.wal" });
+        defer a.free(wal_cur);
+        const sex = try agent.Session.create(&allocs, io, .{ .wal_path = wal_cur, .sessions_dir = sdir, .endpoint_url = "mock" }, &ext, &reg);
+        defer sex.deinit();
+        var hub_x = SubscriptionHub.init(a, io, 16);
+        defer hub_x.deinit();
+        var ctrl_x = RpcDispatcher{ .session = sex, .hub = &hub_x, .role = .controller };
+
+        // Fuzzy suffix must fail with exact_id=true.
+        const r_fuzzy = try ctrl_x.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/resume\",\"params\":{\"session_id\":\"exact_1\",\"exact_id\":true}}");
+        defer a.free(r_fuzzy.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_fuzzy.response_json, "\"session not found\"") != null);
+
+        // Exact ID opens the receipt-only WAL even though listSessionsInDir excludes it.
+        const r_ok = try ctrl_x.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"session_id\":\"ses_rej_exact_1\",\"exact_id\":true}}");
+        defer a.free(r_ok.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_ok.response_json, "\"resumed\":true") != null);
+        const r_rc = try ctrl_x.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_exact_rej\"}}");
+        defer a.free(r_rc.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_rc.response_json, "\"state\":\"rejected\"") != null);
     }
 }
 

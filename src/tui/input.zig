@@ -1409,7 +1409,7 @@ fn handleKeyPressInner(
                 state.queue_cancel_digest = state_mod.TuiAppState.queueItemDigest(selected);
                 return;
             }
-            if (key.matches('r', .{}) and state.queue_auto_paused and !state.is_running) {
+            if (key.matches('r', .{}) and (state.queue_auto_paused or state.queue_peer_held) and !state.is_running) {
                 if (!state.durable_queue) {
                     state.queue_auto_paused = false;
                     q.focused = false;

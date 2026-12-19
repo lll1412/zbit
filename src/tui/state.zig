@@ -1772,6 +1772,7 @@ pub const TuiAppState = struct {
     turn_interrupt_requested: bool = false,
     deferred_turn_stop: bool = false,
     queue_auto_paused: bool = false,
+    queue_peer_held: bool = false,
     queue_recovery_pending: bool = false,
     auto_scroll: bool = true,
     scroll_anchor: ?ScrollAnchor = null,
@@ -3057,6 +3058,31 @@ pub const TuiAppState = struct {
             alloc.free(evicted.text);
         }
         self.local_queued_prompts.appendAssumeCapacity(.{ .sha256 = digest, .text = owned });
+    }
+
+    pub fn sha256HexMatchesDigest(digest: [32]u8, hex: []const u8) bool {
+        if (hex.len != 64) return false;
+        const expected_hex = std.fmt.bytesToHex(digest, .lower);
+        return std.mem.eql(u8, hex, &expected_hex);
+    }
+
+    pub fn sha256HexMatchesText(text: []const u8, hex: []const u8) bool {
+        if (hex.len != 64) return false;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        return sha256HexMatchesDigest(digest, hex);
+    }
+
+    pub fn peekLocalQueuedPrompt(self: *const TuiAppState, sha_hex_opt: ?[]const u8) ?[]const u8 {
+        const sha = sha_hex_opt orelse return null;
+        if (sha.len != 64) return null;
+        var idx = self.local_queued_prompts.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const entry = self.local_queued_prompts.items[idx];
+            if (sha256HexMatchesDigest(entry.sha256, sha)) return entry.text;
+        }
+        return null;
     }
 
     /// Only a clean finish and explicit refusal permit automatic delivery.

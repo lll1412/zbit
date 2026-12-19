@@ -1467,7 +1467,10 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
         const st_before = f.stat(io) catch continue;
         if (st_before.kind != .file) continue;
 
-        const bytes = readOpenFileAlloc(io, f, alloc, 128 * 1024 * 1024) catch continue;
+        const bytes = readOpenFileAlloc(io, f, alloc, 128 * 1024 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer alloc.free(bytes);
         _ = wal_read_counter.fetchAdd(1, .monotonic);
 
@@ -1478,7 +1481,10 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
             st_before.mtime.nanoseconds == st_after.mtime.nanoseconds and
             st_before.ctime.nanoseconds == st_after.ctime.nanoseconds);
 
-        var parsed_meta = parseWalBytesForSessionIndex(alloc, bytes, id_slice, st_after.mtime.nanoseconds) catch continue;
+        var parsed_meta = parseWalBytesForSessionIndex(alloc, bytes, id_slice, st_after.mtime.nanoseconds) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer parsed_meta.deinit(alloc);
 
         if (parsed_meta.ever_accepted_turn) {
@@ -1537,7 +1543,7 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
 }
 
 pub fn syncDirPath(io: std.Io, dir_path: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     try syncDir(dir);
 }
@@ -3194,7 +3200,10 @@ fn parseWalBytesForSessionIndex(
                         fallback_title = try alloc.dupe(u8, text);
                     }
                 }
-            } else |_| {}
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
         }
         if (rec.kind == .turn_accepted) {
             ever_accepted_turn = true;
@@ -3221,7 +3230,10 @@ fn parseWalBytesForSessionIndex(
     }
 
     const raw_title: ?[]const u8 = active_title orelse fallback_title;
-    const title_owned = try truncateSingleLineTitle(alloc, raw_title orelse "(untitled)", 72);
+    const title_owned = truncateSingleLineTitle(alloc, raw_title orelse "(untitled)", 72) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     const mtime_s: i64 = @intCast(@divFloor(mtime_ns, std.time.ns_per_s));
     const updated_sec: i64 = if (mtime_s > 0) mtime_s else parseUpdatedSecFromSessionId(id_slice);
 
@@ -3246,7 +3258,10 @@ fn parseJsonU64Field(alloc: std.mem.Allocator, payload_json: []const u8, key: []
 
 fn parseJsonStringFieldAlloc(alloc: std.mem.Allocator, payload_json: []const u8, key: []const u8) !?[]u8 {
     if (payload_json.len <= 2) return null;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{ .ignore_unknown_fields = true }) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const val = parsed.value.object.get(key) orelse return null;
@@ -4842,4 +4857,63 @@ test "listSessionsInDir excludes brand-new session with only rejected if_active 
     const items = try listSessionsInDir(io, gpa, sdir);
     defer freeSessionSummaries(gpa, items);
     try std.testing.expectEqual(@as(usize, 0), items.len);
+}
+
+test "parseWalBytesForSessionIndex propagates OutOfMemory on queue_change parsing" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "oom_idx" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "s_send_oom.wal" });
+    defer gpa.free(wal_path);
+    {
+        var w = try WalWriter.openExclusive(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{.{
+            .schema_ver = 2,
+            .seq = 0,
+            .kind = .queue_change,
+            .payload_json = "{\"kind\":\"send\",\"op\":\"op1\",\"text\":\"first prompt\"}",
+        }});
+    }
+    const wal_bytes = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, gpa, .limited(64 * 1024));
+    defer gpa.free(wal_bytes);
+
+    var saw_oom = false;
+    var succeeded = false;
+    for (0..32) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        const res = parseWalBytesForSessionIndex(failing.allocator(), wal_bytes, "s_send_oom", 100);
+        if (res) |*summary| {
+            var s = summary.*;
+            s.deinit(failing.allocator());
+            try std.testing.expect(s.ever_accepted_turn);
+            succeeded = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom and succeeded);
+
+    // Confirm listSessionsInDir also propagates OOM instead of writing ever_accepted_turn=false to cache.
+    var list_oom = false;
+    for (0..32) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        const res = listSessionsInDir(io, failing.allocator(), sdir);
+        if (res) |found| {
+            freeSessionSummaries(failing.allocator(), found);
+            try std.testing.expectEqual(@as(usize, 1), found.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            list_oom = true;
+        }
+    }
+    try std.testing.expect(list_oom);
 }

@@ -371,7 +371,8 @@ fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMa
     const items = obj.get("items") orelse return false;
     if (items != .array or state.editing_queue or version < state.queue_version) return false;
     var next: comp.RunningQueue = .{ .default_mode = state.queue.default_mode };
-    errdefer next.deinit(l0);
+    var next_transferred = false;
+    errdefer if (!next_transferred) next.deinit(l0);
     const old = &state.queue;
     const selected = if (old.viewport.selected < old.items.items.len) old.items.items[old.viewport.selected].server_id else 0;
     next.viewport.selected = old.viewport.selected;
@@ -396,6 +397,7 @@ fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMa
     }
     old.deinit(l0);
     state.queue = next;
+    next_transferred = true;
     state.durable_queue = true;
     state.queue_from_snapshot = false;
     state.queue_version = version;
@@ -404,9 +406,11 @@ fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMa
         state.queue_hold = 0;
         state.queue_waiting = false;
     }
-    state.queue_auto_paused = (jsonBool(obj, "paused") orelse false) and held == 0 and !state.queue_waiting;
+    const paused = jsonBool(obj, "paused") orelse false;
+    state.queue_auto_paused = paused and held == 0 and !state.queue_waiting;
+    state.queue_peer_held = paused and held != 0 and state.queue_hold == 0 and !state.queue_waiting;
     const paused_notice = state.language().text("Queue paused · Ctrl+Q to review", "队列已暂停 · Ctrl+Q 核对");
-    if (state.queue_auto_paused) {
+    if (state.queue_auto_paused or (!state.is_running and state.queue_peer_held)) {
         state.setNotice(paused_notice);
     } else if (std.mem.eql(u8, state.notice(), paused_notice)) state.setNotice("");
     const cancel_valid = if (selected_item) |sel|
@@ -566,6 +570,7 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.active_turn_epoch = state.session_epoch;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
+    state.queue_peer_held = false;
     state.queue_recovery_pending = false;
     state.immediate_render_needed = true;
     state.ticker_active.store(true, .release);
@@ -1594,19 +1599,6 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
     }
 }
 
-fn sha256HexMatchesDigest(digest: [32]u8, hex: []const u8) bool {
-    if (hex.len != 64) return false;
-    const expected_hex = std.fmt.bytesToHex(digest, .lower);
-    return std.mem.eql(u8, hex, &expected_hex);
-}
-
-fn sha256HexMatchesText(text: []const u8, hex: []const u8) bool {
-    if (hex.len != 64) return false;
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-    return sha256HexMatchesDigest(digest, hex);
-}
-
 fn captureDurableRetryPrompt(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.ObjectMap) !bool {
     if (!state.durable_queue) return false;
     const sha_opt = jsonStr(p, "prompt_sha256");
@@ -1614,18 +1606,13 @@ fn captureDurableRetryPrompt(l0: std.mem.Allocator, state: *TuiAppState, p: std.
     const local_unredacted: ?[]const u8 = blk: {
         if (sha_opt) |sha| {
             if (state.pending_turn_prompt) |pending| {
-                if (sha256HexMatchesText(pending, sha)) break :blk pending;
+                if (TuiAppState.sha256HexMatchesText(pending, sha)) break :blk pending;
             }
             if (state.historyLen() > 0) {
                 const latest = state.historyAt(state.historyLen() - 1);
-                if (sha256HexMatchesText(latest, sha)) break :blk latest;
+                if (TuiAppState.sha256HexMatchesText(latest, sha)) break :blk latest;
             }
-            var idx = state.local_queued_prompts.items.len;
-            while (idx > 0) {
-                idx -= 1;
-                const entry = state.local_queued_prompts.items[idx];
-                if (sha256HexMatchesDigest(entry.sha256, sha)) break :blk entry.text;
-            }
+            if (state.peekLocalQueuedPrompt(sha)) |queued_text| break :blk queued_text;
         } else if (op_id_opt) |op_id| {
             if (std.mem.eql(u8, op_id, &state.pending_op) and state.historyLen() > 0) {
                 break :blk state.historyAt(state.historyLen() - 1);
@@ -2126,6 +2113,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.active_turn_epoch = null;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
+    state.queue_peer_held = false;
     state.resetTranscriptPagination();
     state.clearPendingTurnPrompt(l0);
     state.clearPendingSteers(l0);
@@ -2729,7 +2717,10 @@ fn completeExtReloadReply(state: *TuiAppState, client: *serve.Client, changed: b
 }
 
 pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, raw_json: []const u8) !void {
-    const parsed = std.json.parseFromSlice(std.json.Value, l0, raw_json, .{ .ignore_unknown_fields = true }) catch return;
+    const parsed = std.json.parseFromSlice(std.json.Value, l0, raw_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const obj = parsed.value.object;
@@ -3215,7 +3206,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (state.queue_resume_digest) |expected_digest| {
                             if (state.req_queue_list == null and state.req_queue_change == null) {
                                 state.queue_resume_digest = null;
-                                if (state.durable_queue and state.queue_auto_paused and !state.is_running and state.queue.items.items.len > 0) {
+                                if (state.durable_queue and (state.queue_auto_paused or state.queue_peer_held) and !state.is_running and state.queue.items.items.len > 0) {
                                     const actual_digest = TuiAppState.queueItemsDigest(&state.queue);
                                     if (!std.mem.eql(u8, &expected_digest, &actual_digest)) {
                                         state.queue.focused = true;
@@ -3281,6 +3272,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 defer item.deinit(l0);
                                 if (jsonBool(robj, "accepted") == false) {
                                     try state.appendReturnedDraft(l0, item.text);
+                                } else {
+                                    try state.rememberLocalQueuedPrompt(l0, item.text);
                                 }
                             }
                             requestQueue(client, state);
@@ -3313,6 +3306,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.clearLocalQueuedPrompts(l0);
                         state.turn_interrupt_requested = false;
                         state.queue_auto_paused = false;
+                        state.queue_peer_held = false;
                         state.clearDraftMemory(l0);
                         state.queue.clear(l0);
                         state.is_running = false;
@@ -3854,7 +3848,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 }
                 // Local sends already rendered their prompt optimistically.
                 if (!is_child_ev and !state.is_running) {
-                    const prompt = jsonStr(p, "prompt") orelse return;
+                    const event_prompt = jsonStr(p, "prompt") orelse return;
+                    const prompt = state.peekLocalQueuedPrompt(jsonStr(p, "prompt_sha256")) orelse event_prompt;
                     // Another client may start a turn before our previous
                     // injection result arrives. Do not attach it to this turn.
                     const had_paused_queue = state.queue_auto_paused and state.queue.items.items.len > 0;
@@ -3862,6 +3857,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         try pauseAfterFailure(l0, state, true);
                     state.turn_interrupt_requested = false;
                     if (!had_paused_queue) state.queue_auto_paused = false;
+                    state.queue_peer_held = false;
                     try flushStreamPacer(l0, state);
                     try state.md.appendUserMessage(l0, prompt);
                     try state.pushHistory(l0, prompt);

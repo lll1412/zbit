@@ -1545,8 +1545,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             q.viewport.ensureVisible(Layout.queue_visible_rows);
             const area = win.child(.{ .x_off = 0, .y_off = strip_y, .width = comp_w, .height = strip_rows });
             area.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+            const can_resume = state.queue_auto_paused or (!state.is_running and state.queue_peer_held);
             const action = switch (state.queue_action) {
-                .follow_up => if (state.queue_auto_paused) state.language().text("Paused · R resume · F follow-up", "已暂停 · R 继续 · F 改为排队") else if (state.queue_waiting) state.language().text("Paused · close to send", "已暂停 · 关闭后发送") else if (state.is_running) state.language().text("Send after this turn", "本轮结束后依次发送") else state.language().text("Paused", "队列暂停"),
+                .follow_up => if (can_resume) state.language().text("Paused · R resume · F follow-up", "已暂停 · R 继续 · F 改为排队") else if (state.queue_waiting) state.language().text("Paused · close to send", "已暂停 · 关闭后发送") else if (state.is_running) state.language().text("Send after this turn", "本轮结束后依次发送") else state.language().text("Paused", "队列暂停"),
                 .steer => if (state.is_running) state.language().text("Steer this turn", "插话 · 补充给当前任务") else state.language().text("Turn finished", "本轮已结束"),
                 .cancel => state.language().text("Remove selected message?", "移除 · 确认移除选中的消息？"),
             };
@@ -3710,7 +3711,7 @@ fn focusHints3(state: *const TuiAppState, inspection: Inspection) [3][]const u8 
         };
         if (state.queue_action == .steer) return .{ state.language().text("↑↓ Select   Enter Steer       Tab Toggle                     Esc Back ", "↑↓ 选择   Enter 插话       Tab 切换                     Esc 返回 "), state.language().text("Tab Toggle   Enter Steer  ", "Tab 切换   Enter 插话  "), state.language().text("Enter Steer  ", "Enter 插话  ") };
         if (state.removed_queue != null) return .{ state.language().text("↑↓ Select   Enter Edit   Ctrl+Z Undo   Esc Back ", "↑↓ 选择   Enter 编辑   Ctrl+Z 撤销移除   Esc 返回 "), state.language().text("Ctrl+Z Undo ", "Ctrl+Z 撤销移除 "), "Ctrl+Z " };
-        if (state.queue_auto_paused) return .{ state.language().text("R Resume   F Follow-up   Enter Edit   Del Remove ", "R 继续   F 改为排队   Enter 编辑   Del 移除 "), state.language().text("R Resume   F Follow-up ", "R 继续   F 改为排队 "), "R " };
+        if (state.queue_auto_paused or (!state.is_running and state.queue_peer_held)) return .{ state.language().text("R Resume   F Follow-up   Enter Edit   Del Remove ", "R 继续   F 改为排队   Enter 编辑   Del 移除 "), state.language().text("R Resume   F Follow-up ", "R 继续   F 改为排队 "), "R " };
         if (!state.is_running) return .{ if (state.queue_waiting) state.language().text("Enter Edit   Del Remove   Esc Resume ", "Enter 编辑   Del 移除   Esc 继续发送 ") else state.language().text("Enter Edit   Del Remove   Esc Back ", "Enter 编辑   Del 移除   Esc 返回 "), state.language().text("Enter Edit   Esc Back ", "Enter 编辑   Esc 返回 "), "Esc " };
         return .{ state.language().text("↑↓ Select   Enter Edit       Alt+Enter Steer   Del Remove    Esc Back ", "↑↓ 选择   Enter 编辑       Alt+Enter 插话   Del 移除    Esc 返回 "), state.language().text("Tab Toggle   Enter Edit   ", "Tab 切换   Enter 编辑   "), state.language().text("Enter Edit   ", "Enter 编辑   ") };
     }
