@@ -119,6 +119,8 @@ class WebRpc(unittest.TestCase):
         r.call("session/rewind", turn_idx=2**42, expected_error=-32602)
         r.call("turn/send", text="wrong field", expected_error=-32602)
         r.call("turn/inject", text="hello", mode="typo", expected_error=-32602)
+        r.call("turn/inject", text="   ", mode="steer", if_active=True, client_op_id="op-ws", expected_error=-32602)
+        self.assertFalse(r.call("turn/inject", text="valid after ws", mode="steer", if_active=True, client_op_id="op-ws")["accepted"])
         r.call("turn/inject", text="idle", mode="follow_up", expected_turn=0, expected_error=-32010)
         self.assertFalse(self.mock.chat_requests)
         self.assertEqual(r.call("session/messages")["messages"], [])

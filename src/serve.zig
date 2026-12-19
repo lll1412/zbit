@@ -2424,6 +2424,8 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "conflicting turn_id and expected_turn");
     }
     const text = text_opt orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, if (guarded) "empty text" else "missing text");
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0)
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
     const outcome = self.session.applyQueueMutation(.{
         .kind = .inject,
         .text = text,
@@ -3988,6 +3990,10 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
                 try std.json.Stringify.encodeJsonString(d.client_op_id, .{}, &w.writer);
             }
             if (d.summary_json.len > 0) try w.writer.print(",\"turn_summary\":{s}", .{d.summary_json});
+            if (d.prompt.len > 0) {
+                try w.writer.writeAll(",\"prompt\":");
+                try std.json.Stringify.encodeJsonString(d.prompt, .{}, &w.writer);
+            }
             if (d.err_msg.len > 0) {
                 try w.writer.writeAll(",\"err_msg\":");
                 try std.json.Stringify.encodeJsonString(d.err_msg, .{}, &w.writer);
@@ -4220,6 +4226,14 @@ test "guarded steering cannot enqueue behind a sealed or different turn" {
     const zero_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"turn/inject\",\"params\":{\"mode\":\"follow_up\",\"expected_turn\":0,\"text\":\"idle\"}}");
     defer a.free(zero_turn.response_json);
     try std.testing.expect(std.mem.indexOf(u8, zero_turn.response_json, "-32010") != null);
+
+    // Finding #13 (r2): whitespace-only if_active=true returns -32602 without recording a rejected receipt, so op-ws stays reusable.
+    const ws_inject = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"turn/inject\",\"params\":{\"mode\":\"steer\",\"if_active\":true,\"client_op_id\":\"op-ws\",\"text\":\"   \"}}");
+    defer a.free(ws_inject.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ws_inject.response_json, "-32602") != null);
+    const reuse_ws = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"turn/inject\",\"params\":{\"mode\":\"steer\",\"if_active\":true,\"client_op_id\":\"op-ws\",\"text\":\"valid now\"}}");
+    defer a.free(reuse_ws.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, reuse_ws.response_json, "\"accepted\":false") != null);
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {

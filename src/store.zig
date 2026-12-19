@@ -3174,10 +3174,21 @@ fn parseWalBytesForSessionIndex(
         // An acknowledged first prompt can be the only complete WAL record
         // after a crash. Make that session discoverable even at zero turns.
         if (rec.kind == .queue_change and !ever_accepted_turn) {
-            if (try parseJsonStringFieldAlloc(alloc, rec.payload_json, "text")) |text| {
-                ever_accepted_turn = true;
-                fallback_title = text;
-            }
+            if (std.json.parseFromSlice(struct {
+                kind: []const u8 = "",
+                text: ?[]const u8 = null,
+                accepted: bool = true,
+            }, alloc, rec.payload_json, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value.accepted and
+                    (std.mem.eql(u8, parsed.value.kind, "send") or std.mem.eql(u8, parsed.value.kind, "inject")))
+                {
+                    if (parsed.value.text) |text| {
+                        ever_accepted_turn = true;
+                        fallback_title = try alloc.dupe(u8, text);
+                    }
+                }
+            } else |_| {}
         }
         if (rec.kind == .turn_accepted) {
             ever_accepted_turn = true;
@@ -4797,4 +4808,32 @@ test "D-2: durable host_op_id disambiguates reused call_ids and lossless JSON Pa
     try std.testing.expectEqual(@as(usize, 1), fg_tree.children.len);
     try std.testing.expectEqual(@as(usize, 1), fg_tree.children[0].unconsumed_bg_completions.len);
     try std.testing.expectEqual(@as(u64, 3), fg_tree.children[0].unconsumed_bg_completions[0].child_turn_id);
+}
+
+test "listSessionsInDir excludes brand-new session with only rejected if_active queue_change" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const rej_wal = try std.fs.path.join(gpa, &.{ sdir, "s_rejected_only.wal" });
+    defer gpa.free(rej_wal);
+    {
+        var w = try WalWriter.openExclusive(io, rej_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{.{
+            .schema_ver = 2,
+            .seq = 0,
+            .kind = .queue_change,
+            .payload_json = "{\"kind\":\"inject\",\"op\":\"op1\",\"mode\":\"steer\",\"text\":\"stale steer\",\"if_active\":true,\"accepted\":false}",
+        }});
+    }
+
+    const items = try listSessionsInDir(io, gpa, sdir);
+    defer freeSessionSummaries(gpa, items);
+    try std.testing.expectEqual(@as(usize, 0), items.len);
 }

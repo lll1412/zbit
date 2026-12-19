@@ -366,10 +366,10 @@ pub fn requestQueue(client: *serve.Client, state: *TuiAppState) void {
     state.req_queue_list = client.request("queue/list", "{}") catch null;
 }
 
-fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
-    const version = jsonU64(obj, "version") orelse return;
-    const items = obj.get("items") orelse return;
-    if (items != .array or state.editing_queue or version < state.queue_version) return;
+fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !bool {
+    const version = jsonU64(obj, "version") orelse return false;
+    const items = obj.get("items") orelse return false;
+    if (items != .array or state.editing_queue or version < state.queue_version) return false;
     var next: comp.RunningQueue = .{ .default_mode = state.queue.default_mode };
     errdefer next.deinit(l0);
     const old = &state.queue;
@@ -415,6 +415,7 @@ fn applyQueue(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMa
     if (state.durable_queue and state.awaiting_turn_start and state.req_turn_send == null and state.preceding_turn == null and state.queue_turn_id == 0 and state.queue_auto_paused) {
         try clearStaleAwaitingTurnStart(l0, state);
     }
+    return true;
 }
 
 fn clearStaleAwaitingTurnStart(l0: std.mem.Allocator, state: *TuiAppState) !void {
@@ -423,15 +424,14 @@ fn clearStaleAwaitingTurnStart(l0: std.mem.Allocator, state: *TuiAppState) !void
     state.deferred_turn_stop = false;
     state.turn_interrupt_requested = false;
     state.preceding_turn = null;
+    state.req_queue_receipt = null;
     state.is_running = false;
     state.active_turn_epoch = null;
     state.shimmer_active.store(false, .release);
     state.ticker_active.store(false, .release);
     state.clearPendingTurnPrompt(l0);
-    if (!state.inject_follow_up) {
-        state.req_turn_inject = null;
-        try state.restoreSteerDraft(l0);
-    }
+    if (!state.inject_follow_up) state.req_turn_inject = null;
+    try state.restoreSteerDraft(l0);
     try state.md.finalizeIncompleteTurn(l0, .interrupted);
     state.immediate_render_needed = true;
 }
@@ -439,9 +439,9 @@ fn clearStaleAwaitingTurnStart(l0: std.mem.Allocator, state: *TuiAppState) !void
 /// Review only blocks starting a follow-up. A successful turn can finish
 /// while the draft is being edited. Another client's stop supersedes the hold.
 pub fn focusQueue(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
-    state.queue_resume_pending = false;
+    state.queue_resume_digest = null;
     if (state.req_queue_change != null) return;
-    if (state.durable_queue and state.is_running and !state.queue_auto_paused) {
+    if (state.durable_queue and state.is_running and !state.queue_auto_paused and !state.awaiting_turn_start and state.queue_turn_id != 0) {
         try changeQueue(l0, client, state, "queue/hold", 0, null, null);
         state.queue_opening = true;
     } else state.queue.focused = true;
@@ -451,6 +451,7 @@ pub fn focusQueue(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppSt
 /// promote an accepted message. A stale edit must not become a new submission.
 pub fn changeQueue(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, method: []const u8, id: u64, mode: ?[]const u8, text: ?[]const u8) !void {
     if (state.req_queue_change != null) return;
+    if (state.durable_queue and std.mem.eql(u8, mode orelse "", "steer") and (state.awaiting_turn_start or state.queue_turn_id == 0)) return;
     const op = operationId(client);
     const params = try std.json.Stringify.valueAlloc(l0, .{
         .client_op_id = @as([]const u8, &op),
@@ -484,14 +485,14 @@ pub fn resumeQueue(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     state.queue_waiting = false;
     if (state.durable_queue) {
         if (state.queue_hold != 0) {
-            if (state.req_queue_change != null) {
+            if (state.req_queue_change != null or state.req_queue_list != null) {
                 state.queue_waiting = true;
                 return;
             }
             try changeQueue(l0, client, state, "queue/resume", 0, null, null);
+        } else {
+            requestQueue(client, state);
         }
-        state.queue_hold = 0;
-        requestQueue(client, state);
         return;
     }
     if (state.queue_auto_paused or state.is_running or state.switching_session) return;
@@ -517,7 +518,10 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     try w.writer.print("{{\"client_op_id\":\"{s}\",\"prompt\":", .{&op});
     try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
     try w.writer.writeByte('}');
-    state.req_turn_send = client.request("turn/send", w.written()) catch return error.PromptWriteFailed;
+    const rid = client.request("turn/send", w.written()) catch return error.PromptWriteFailed;
+    state.req_turn_send = rid;
+    state.pending_send_req_id = rid;
+    state.req_queue_receipt = null;
     state.pending_op = op;
     state.preceding_turn = null;
 
@@ -595,8 +599,11 @@ fn requestSteer(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
 
 /// Durable-queue `turn/inject` (`mode` is `"steer"` or `"follow_up"`, `borrowed_in_cb`).
 pub fn sendTurnInjectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, mode: []const u8, text: []const u8) !void {
+    const copy = try l0.dupe(u8, text);
+    errdefer l0.free(copy);
     try sendTurnInjectPayload(l0, client, state, mode, text);
-    try state.pending_steers.enqueueWithEpoch(l0, text, .follow_up, state.session_epoch);
+    state.clearPendingFollowUpInject(l0);
+    state.pending_follow_up_inject = copy;
 }
 
 // The composer has already handed these instructions over. They can be
@@ -1560,6 +1567,23 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
         state.queue_recovery_pending = true;
         try restorePausedQueue(l0, state);
     }
+}
+
+fn captureDurableRetryPrompt(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.ObjectMap) !bool {
+    if (!state.durable_queue) return false;
+    const direct: ?[]const u8 = if (jsonStr(p, "prompt")) |pr| (if (pr.len > 0) pr else null) else null;
+    const src = direct orelse blk: {
+        const op_id = jsonStr(p, "client_op_id") orelse return false;
+        for (state.queue.items.items) |qitem| {
+            if (qitem.client_op_id) |qop| {
+                if (std.mem.eql(u8, qop, op_id)) break :blk qitem.text;
+            }
+        }
+        return false;
+    };
+    state.clearRetry(l0);
+    state.retry_prompt = try l0.dupe(u8, src);
+    return true;
 }
 
 fn rememberRetry(l0: std.mem.Allocator, state: *TuiAppState) !void {
@@ -2865,21 +2889,41 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             try appendLocalMessage(l0, state, err_line);
                         }
                     } else if (state.req_queue_change == resp_id or state.req_queue_list == resp_id) {
-                        state.queue_resume_pending = false;
+                        state.queue_resume_digest = null;
                         if (state.req_queue_change == resp_id) {
                             state.req_queue_change = null;
                             state.queue_promoting = false;
-                            if (state.queue_opening) {
+                            if (state.queue_opening or (err_code != @as(?i64, -32010) and !state.queue.focused)) {
                                 state.queue_opening = false;
                                 state.queue_hold = 0;
                                 state.queue_waiting = false;
                             }
                             try finishQueueEdit(l0, state, true);
                             requestQueue(client, state);
-                        } else state.req_queue_list = null;
+                        } else {
+                            state.req_queue_list = null;
+                            if (!state.queue.focused) {
+                                state.queue_hold = 0;
+                                state.queue_waiting = false;
+                            }
+                        }
                         state.setNotice(msg);
+                    } else if (state.req_queue_receipt != null and resp_id == state.req_queue_receipt.?) {
+                        state.req_queue_receipt = null;
+                        return;
                     } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
-                        if (state.durable_queue and state.pending_steers.items.items.len > 0) {
+                        if (state.durable_queue and state.inject_follow_up) {
+                            state.req_turn_inject = null;
+                            state.inject_follow_up = false;
+                            const pending_fu = state.pending_follow_up_inject;
+                            state.pending_follow_up_inject = null;
+                            if (pending_fu) |text| {
+                                defer l0.free(text);
+                                try state.appendReturnedDraft(l0, text);
+                                requestQueue(client, state);
+                            }
+                            try dispatchNextSteer(l0, client, state);
+                        } else if (state.durable_queue and state.pending_steers.items.items.len > 0) {
                             const was_follow_up = state.inject_follow_up;
                             state.req_turn_inject = null;
                             state.inject_follow_up = false;
@@ -3063,9 +3107,29 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             state.queue_action = .follow_up;
                             requestQueue(client, state);
                         } else state.req_queue_list = null;
-                        try applyQueue(l0, state, robj);
-                        if (was_queue_change and state.durable_queue and state.awaiting_turn_start and state.req_turn_send == null and state.preceding_turn == null and state.queue_turn_id == 0 and state.queue.items.items.len == 0) {
-                            try clearStaleAwaitingTurnStart(l0, state);
+                        const applied = try applyQueue(l0, state, robj);
+                        if (applied and state.durable_queue and state.awaiting_turn_start and state.req_turn_send == null and state.queue_turn_id == 0 and resp_id > state.pending_send_req_id) {
+                            var pending_present = false;
+                            for (state.queue.items.items) |qitem| {
+                                if (qitem.client_op_id) |qop| {
+                                    if (std.mem.eql(u8, qop, &state.pending_op)) {
+                                        pending_present = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!pending_present) {
+                                if (state.preceding_turn != null or state.queue_auto_paused or was_queue_change) {
+                                    try clearStaleAwaitingTurnStart(l0, state);
+                                } else if (state.req_queue_receipt == null) {
+                                    var w: std.Io.Writer.Allocating = .init(l0);
+                                    defer w.deinit();
+                                    try w.writer.writeAll("{\"operation_id\":");
+                                    try std.json.Stringify.encodeJsonString(&state.pending_op, .{}, &w.writer);
+                                    try w.writer.writeByte('}');
+                                    state.req_queue_receipt = client.request("queue/receipt", w.written()) catch null;
+                                }
+                            }
                         }
                         if (state.queue_promoting and state.req_queue_change == null) {
                             state.queue_promoting = false;
@@ -3082,26 +3146,59 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (!state.queue.focused and state.queue_hold != 0 and state.req_queue_change == null) {
                             try resumeQueue(l0, client, state);
                         }
-                        if (state.queue_resume_pending and state.req_queue_list == null and state.req_queue_change == null) {
-                            state.queue_resume_pending = false;
-                            if (state.durable_queue and state.queue_auto_paused and !state.is_running and state.queue.items.items.len > 0) {
-                                var has_steer = false;
-                                for (state.queue.items.items) |item| {
-                                    if (item.mode == .steer) {
-                                        has_steer = true;
-                                        break;
+                        if (state.queue_resume_digest) |expected_digest| {
+                            if (state.req_queue_list == null and state.req_queue_change == null) {
+                                state.queue_resume_digest = null;
+                                if (state.durable_queue and state.queue_auto_paused and !state.is_running and state.queue.items.items.len > 0) {
+                                    const actual_digest = TuiAppState.queueItemsDigest(&state.queue);
+                                    if (!std.mem.eql(u8, &expected_digest, &actual_digest)) {
+                                        state.queue.focused = true;
+                                        state.setNotice(state.language().text("Queue changed · review and press R again", "队列已更新 · 请核对后再按 R"));
+                                    } else {
+                                        var has_steer = false;
+                                        for (state.queue.items.items) |item| {
+                                            if (item.mode == .steer) {
+                                                has_steer = true;
+                                                break;
+                                            }
+                                        }
+                                        if (has_steer) {
+                                            state.queue.focused = true;
+                                            state.setNotice(state.language().text("Select the stale Steer and press F to queue it", "选中过期插话，按 F 改为排队"));
+                                        } else {
+                                            try changeQueue(l0, client, state, "queue/resume", 0, null, null);
+                                        }
                                     }
-                                }
-                                if (has_steer) {
-                                    state.queue.focused = true;
-                                    state.setNotice(state.language().text("Select the stale Steer and press F to queue it", "选中过期插话，按 F 改为排队"));
-                                } else {
-                                    try changeQueue(l0, client, state, "queue/resume", 0, null, null);
                                 }
                             }
                         }
+                    } else if (state.req_queue_receipt != null and resp_id == state.req_queue_receipt.?) {
+                        state.req_queue_receipt = null;
+                        if (state.durable_queue and state.awaiting_turn_start and state.req_turn_send == null and state.queue_turn_id == 0) {
+                            const receipt_state = jsonStr(robj, "state") orelse "";
+                            if (std.mem.eql(u8, receipt_state, "removed") or
+                                std.mem.eql(u8, receipt_state, "rejected") or
+                                std.mem.eql(u8, receipt_state, "unknown"))
+                            {
+                                try clearStaleAwaitingTurnStart(l0, state);
+                            }
+                        }
+                        is_bg_metadata = state.awaiting_turn_start;
                     } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
-                        if (state.durable_queue and state.pending_steers.items.items.len > 0) {
+                        if (state.durable_queue and state.inject_follow_up) {
+                            state.req_turn_inject = null;
+                            state.inject_follow_up = false;
+                            const pending_fu = state.pending_follow_up_inject;
+                            state.pending_follow_up_inject = null;
+                            if (pending_fu) |text| {
+                                defer l0.free(text);
+                                if (jsonBool(robj, "accepted") == false) {
+                                    try state.appendReturnedDraft(l0, text);
+                                }
+                            }
+                            requestQueue(client, state);
+                            try dispatchNextSteer(l0, client, state);
+                        } else if (state.durable_queue and state.pending_steers.items.items.len > 0) {
                             state.req_turn_inject = null;
                             state.inject_follow_up = false;
                             if (state.pending_steers.popSelected()) |item| {
@@ -3391,7 +3488,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_subscribe != null and resp_id == state.req_session_subscribe.?) {
                         state.req_session_subscribe = null;
                         if (robj.contains("messages")) try hydrateTranscriptMessages(l0, state, robj);
-                        if (robj.get("queue")) |queue| if (queue == .object) try applyQueue(l0, state, queue.object);
+                        if (robj.get("queue")) |queue| if (queue == .object) {
+                            _ = try applyQueue(l0, state, queue.object);
+                        };
                         if (robj.get("pending_approvals")) |pav| if (pav == .array) {
                             for (pav.array.items) |item| {
                                 if (item != .object) continue;
@@ -3482,7 +3581,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (is_finish and (other or state.preceding_turn == tid)) {
                             state.md.last_done_turn = @max(state.md.last_done_turn, tid);
                             if (state.preceding_turn == tid) state.preceding_turn = null;
-                            if (state.durable_queue and jsonBool(p, "ok") == false) requestQueue(client, state);
+                            if (state.durable_queue) requestQueue(client, state);
                             state.clearSessionInteractions(l0, if (state.root_session_id_len > 0) state.rootSessionId() else null);
                             state.immediate_render_needed = true;
                             return;
@@ -3511,21 +3610,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             const tid = jsonU64(p, "turn_id") orelse return;
                             if (is_finish and tid > state.md.last_done_turn and jsonBool(p, "ok") == false) {
                                 if (state.durable_queue) {
-                                    const op_id = jsonStr(p, "client_op_id");
-                                    const retry_src: ?[]const u8 = jsonStr(p, "prompt") orelse blk: {
-                                        if (op_id) |op| {
-                                            for (state.queue.items.items) |qitem| {
-                                                if (qitem.client_op_id) |qop| {
-                                                    if (std.mem.eql(u8, qop, op)) break :blk qitem.text;
-                                                }
-                                            }
-                                        }
-                                        break :blk null;
-                                    };
-                                    if (retry_src) |src| {
-                                        state.clearRetry(l0);
-                                        state.retry_prompt = try l0.dupe(u8, src);
-                                    }
+                                    _ = try captureDurableRetryPrompt(l0, state, p);
                                     state.queue_turn_id = 0;
                                     requestQueue(client, state);
                                 }
@@ -3683,7 +3768,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 }
             } else if (is_start) {
                 if (!is_child_ev) {
-                    state.queue_resume_pending = false;
+                    state.queue_resume_digest = null;
                     state.queue_turn_id = jsonU64(p, "turn_id") orelse 0;
                     requestQueue(client, state);
                 }
@@ -3721,6 +3806,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (state.awaiting_turn_start) {
                         state.awaiting_turn_start = false;
                         state.preceding_turn = null;
+                        state.req_queue_receipt = null;
                         if (state.turn_interrupt_requested and state.deferred_turn_stop) {
                             state.deferred_turn_stop = false;
                             // Older servers ignore turn_id. By the time they receive
@@ -4185,7 +4271,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.steer_draft_pending = state.pending_steers.items.items.len > 0;
                 }
                 if (!ok) try pauseAfterFailure(l0, state, epoch_matches);
-                if (outcome == .failed and epoch_matches) try rememberRetry(l0, state);
+                if (outcome == .failed and epoch_matches) {
+                    if (!try captureDurableRetryPrompt(l0, state, p)) {
+                        try rememberRetry(l0, state);
+                    }
+                }
                 if (!ok and err_msg.len > 0) {
                     try showTurnFailure(l0, state, err_msg);
                 } else if (!ok) {

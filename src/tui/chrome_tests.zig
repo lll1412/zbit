@@ -6950,15 +6950,29 @@ test "durable queue: pre-start validation failure on follow-up saves Ctrl+R retr
     try uxEvent(&h,
         \\{"type":"done","ok":true,"turn_id":7}
     );
-    st.req_queue_list = null;
+    // Claimed item has already left queue/list before its pre-start validation failure arrives.
+    const empty_q = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[],\"version\":2,\"paused\":false,\"held_version\":0}}}}", .{st.req_queue_list.?});
+    defer a.free(empty_q);
+    try event(&h, empty_q);
+    try std.testing.expectEqual(@as(usize, 0), st.queue.items.items.len);
+    try std.testing.expect(st.req_queue_list == null);
     try uxEvent(&h,
-        \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference","client_op_id":"op-bad"}
+        \\{"type":"done","ok":false,"turn_id":8,"err_msg":"InvalidReference","client_op_id":"op-bad","prompt":"read @missing.txt"}
     );
     try std.testing.expect(st.req_queue_list != null);
     try std.testing.expect(st.queue_auto_paused);
     try std.testing.expectEqualStrings("read @missing.txt", st.retry_prompt.?);
     try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
     try std.testing.expectEqualStrings("read @missing.txt", st.composer.items);
+    // Same guarantee on the main done path (e.g. unstarted first turn with empty queue/list).
+    st.clearComposerDraft(a);
+    st.clearRetry(a);
+    try uxEvent(&h,
+        \\{"type":"done","ok":false,"turn_id":9,"err_msg":"InvalidReference","prompt":"first @missing.txt"}
+    );
+    try std.testing.expectEqualStrings("first @missing.txt", st.retry_prompt.?);
+    try press(&h, .{ .codepoint = 'r', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings("first @missing.txt", st.composer.items);
 }
 
 test "durable queue: concurrent deletion invalidates pending Delete confirmation instead of removing shifted item" {
@@ -7148,16 +7162,279 @@ test "durable queue: R resume waits for in-flight queue/list so expected_version
     );
     try std.testing.expect(st.queue_auto_paused and st.req_queue_list != null);
     try press(&h, .{ .codepoint = 'r', .text = "r" });
-    try std.testing.expect(st.queue_resume_pending);
+    try std.testing.expect(st.queue_resume_digest != null);
     try std.testing.expect(st.req_queue_change == null);
     const l2 = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"queued\"}}],\"version\":3,\"paused\":true,\"held_version\":0}}}}", .{st.req_queue_list.?});
     defer a.free(l2);
     try event(&h, l2);
-    try std.testing.expect(!st.queue_resume_pending);
+    try std.testing.expect(st.queue_resume_digest == null);
     try std.testing.expect(st.req_queue_change != null);
     const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_r_defer.ndjson", a, .limited(8192));
     defer a.free(wire);
     try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"method\":\"queue/resume\""));
     try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"expected_version\":3"));
     try std.testing.expectEqual(0, std.mem.count(u8, wire, "\"expected_hold\":2"));
+}
+
+test "durable queue: R resume does not send queue/resume when queue changed before queue/list returns" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_r_changed.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.req_session_subscribe = try h.client.request("session/subscribe", "{\"from_seq\":0}");
+    const sub_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"original A\"}}],\"version\":2,\"paused\":false,\"held_version\":0}}}}}}", .{st.req_session_subscribe.?});
+    defer a.free(sub_ok);
+    try event(&h, sub_ok);
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"active","turn_id":7}
+    );
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    const hold_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"original A\"}}],\"version\":2,\"paused\":false,\"held_version\":2}}}}", .{st.req_queue_change.?});
+    defer a.free(hold_ok);
+    try event(&h, hold_ok);
+    if (st.req_queue_list) |lid| {
+        const l1 = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"original A\"}}],\"version\":2,\"paused\":false,\"held_version\":2}}}}", .{lid});
+        defer a.free(l1);
+        try event(&h, l1);
+    }
+    try uxEvent(&h,
+        \\{"type":"done","turn_id":7,"ok":false,"error":"HttpBadRequest (400): refused"}
+    );
+    try std.testing.expect(st.queue_auto_paused and st.req_queue_list != null);
+    try press(&h, .{ .codepoint = 'r', .text = "r" });
+    try std.testing.expect(st.queue_resume_digest != null and !st.queue.focused);
+    const l2 = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"edited by peer\"}}],\"version\":3,\"paused\":true,\"held_version\":0}}}}", .{st.req_queue_list.?});
+    defer a.free(l2);
+    try event(&h, l2);
+    try std.testing.expect(st.queue_resume_digest == null);
+    try std.testing.expect(st.queue.focused);
+    try std.testing.expect(st.req_queue_change == null);
+    try std.testing.expectEqualStrings(st.language().text("Queue changed · review and press R again", "队列已更新 · 请核对后再按 R"), st.notice());
+    const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_r_changed.ndjson", a, .limited(8192));
+    defer a.free(wire);
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "\"method\":\"queue/resume\""));
+}
+
+test "durable queue: follow_up turn/inject does not consume pending steer while awaiting_turn_start" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Case 1: follow_up ACK arrives, then matching turn_started dispatches steer with expected_turn.
+    {
+        const requests = try tmp.dir.createFile(std.testing.io, "durable_fu_ok.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.durable_queue = true;
+        try rpc.sendPromptRpc(a, &h.client, "root", st);
+        const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+        defer a.free(send_ok);
+        try event(&h, send_ok);
+        try std.testing.expect(st.awaiting_turn_start);
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        try std.testing.expectEqual(@as(usize, 1), st.pending_steers.items.items.len);
+        try std.testing.expect(st.req_turn_inject == null);
+        try rpc.sendTurnInjectRpc(a, &h.client, st, "follow_up", "B");
+        try std.testing.expect(st.req_turn_inject != null and st.inject_follow_up);
+        try std.testing.expectEqualStrings("B", st.pending_follow_up_inject.?);
+        const fu_ack = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true,\"mode\":\"follow_up\"}}}}", .{st.req_turn_inject.?});
+        defer a.free(fu_ack);
+        try event(&h, fu_ack);
+        try std.testing.expect(st.req_turn_inject == null and !st.inject_follow_up);
+        try std.testing.expect(st.pending_follow_up_inject == null);
+        try std.testing.expectEqual(@as(usize, 1), st.pending_steers.items.items.len);
+        try std.testing.expectEqualStrings("A", st.pending_steers.items.items[0].text);
+        const start = try a.print("{{\"method\":\"event\",\"params\":{{\"type\":\"turn_started\",\"turn_id\":9,\"targeted_steer\":true,\"prompt\":\"root\",\"client_op_id\":\"{s}\"}}}}", .{&st.pending_op});
+        defer a.free(start);
+        try event(&h, start);
+        const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_fu_ok.ndjson", a, .limited(8192));
+        defer a.free(wire);
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"mode\":\"follow_up\",\"text\":\"B\""));
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"mode\":\"steer\",\"text\":\"A\",\"expected_turn\":9"));
+    }
+    // Case 2: follow_up error restores B to composer draft while keeping steer A queued.
+    {
+        const requests = try tmp.dir.createFile(std.testing.io, "durable_fu_err.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.durable_queue = true;
+        try rpc.sendPromptRpc(a, &h.client, "root", st);
+        try rpc.sendSteerRpc(a, &h.client, st, "A");
+        try rpc.sendTurnInjectRpc(a, &h.client, st, "follow_up", "B");
+        const fu_err = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32011,\"message\":\"QueuePaused\"}}}}", .{st.req_turn_inject.?});
+        defer a.free(fu_err);
+        try event(&h, fu_err);
+        try std.testing.expect(st.req_turn_inject == null and st.pending_follow_up_inject == null);
+        try std.testing.expectEqualStrings("B", st.composer.items);
+        try std.testing.expectEqual(@as(usize, 1), st.pending_steers.items.items.len);
+        try std.testing.expectEqualStrings("A", st.pending_steers.items.items[0].text);
+    }
+}
+
+test "durable queue: forbids untargeted queue/hold and steer promotion before turn_started" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_no_hold.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.req_session_subscribe = try h.client.request("session/subscribe", "{\"from_seq\":0}");
+    const sub_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-b\",\"text\":\"B\"}}],\"version\":2,\"paused\":false,\"held_version\":0}}}}}}", .{st.req_session_subscribe.?});
+    defer a.free(sub_ok);
+    try event(&h, sub_ok);
+    try rpc.sendPromptRpc(a, &h.client, "local", st);
+    try uxEvent(&h,
+        \\{"type":"turn_started","turn_id":1,"prompt":"A","client_op_id":"other-a"}
+    );
+    try std.testing.expectEqual(@as(?u64, 1), st.preceding_turn);
+    try std.testing.expectEqual(@as(u64, 0), st.queue_turn_id);
+    try std.testing.expect(st.awaiting_turn_start);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try std.testing.expect(st.queue.focused);
+    try std.testing.expect(st.req_queue_change == null);
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqual(.cancel, st.queue_action);
+    try press(&h, .{ .codepoint = 's', .text = "s" });
+    try std.testing.expectEqualStrings(st.language().text("Waiting for current turn to start", "等待当前轮次启动"), st.notice());
+    try std.testing.expect(st.req_queue_change == null);
+    const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_no_hold.ndjson", a, .limited(8192));
+    defer a.free(wire);
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "\"method\":\"queue/hold\""));
+    try std.testing.expectEqual(0, std.mem.count(u8, wire, "\"method\":\"queue/edit\""));
+}
+
+test "durable queue: external deletion of awaiting send clears stale state via queue/list or queue/receipt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // (a) A running (preceding_turn = 1), B deleted externally before A completes.
+    {
+        const requests = try tmp.dir.createFile(std.testing.io, "durable_ext_del_a.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.durable_queue = true;
+        try rpc.sendPromptRpc(a, &h.client, "B", st);
+        const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+        defer a.free(send_ok);
+        try event(&h, send_ok);
+        try uxEvent(&h,
+            \\{"type":"turn_started","turn_id":1,"prompt":"A","client_op_id":"other-a"}
+        );
+        try std.testing.expectEqual(@as(?u64, 1), st.preceding_turn);
+        try uxEvent(&h,
+            \\{"type":"queue_changed","paused":false,"running":true}
+        );
+        try std.testing.expect(st.req_queue_list != null);
+        const empty_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[],\"version\":3,\"paused\":false,\"held_version\":0}}}}", .{st.req_queue_list.?});
+        defer a.free(empty_list);
+        try event(&h, empty_list);
+        try std.testing.expect(!st.awaiting_turn_start and !st.is_running);
+        try uxEvent(&h,
+            \\{"type":"done","turn_id":1,"ok":true}
+        );
+        try std.testing.expect(!st.awaiting_turn_start and !st.is_running);
+    }
+    // (b) preceding_turn == null + unpaused empty queue/list falls back to queue/receipt -> "removed".
+    {
+        const requests = try tmp.dir.createFile(std.testing.io, "durable_ext_del_b.ndjson", .{});
+        defer requests.close(std.testing.io);
+        var h = try Harness.init(a, std.testing.io, 84, 36);
+        defer h.deinit();
+        h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.durable_queue = true;
+        try rpc.sendPromptRpc(a, &h.client, "B", st);
+        const send_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"accepted\":true}}}}", .{st.req_turn_send.?});
+        defer a.free(send_ok);
+        try event(&h, send_ok);
+        try uxEvent(&h,
+            \\{"type":"queue_changed","paused":false,"running":true}
+        );
+        const empty_list = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[],\"version\":3,\"paused\":false,\"held_version\":0}}}}", .{st.req_queue_list.?});
+        defer a.free(empty_list);
+        try event(&h, empty_list);
+        try std.testing.expect(st.awaiting_turn_start);
+        try std.testing.expect(st.req_queue_receipt != null);
+        const receipt_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"state\":\"removed\"}}}}", .{st.req_queue_receipt.?});
+        defer a.free(receipt_ok);
+        try event(&h, receipt_ok);
+        try std.testing.expect(!st.awaiting_turn_start and !st.is_running);
+        const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_ext_del_b.ndjson", a, .limited(8192));
+        defer a.free(wire);
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"method\":\"queue/receipt\""));
+    }
+}
+
+test "durable queue: Esc after queue/edit -32010 waits for queue/list then resumes with fresh version" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "durable_esc_defer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 84, 36);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    try uxEvent(&h,
+        \\{"type":"turn_started","prompt":"active","turn_id":7}
+    );
+    st.req_session_subscribe = try h.client.request("session/subscribe", "{\"from_seq\":0}");
+    const sub_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"A\"}}],\"version\":3,\"paused\":false,\"held_version\":0}}}}}}", .{st.req_session_subscribe.?});
+    defer a.free(sub_ok);
+    try event(&h, sub_ok);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    const hold_ok = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"A\"}}],\"version\":3,\"paused\":true,\"held_version\":3}}}}", .{st.req_queue_change.?});
+    defer a.free(hold_ok);
+    try event(&h, hold_ok);
+    if (st.req_queue_list) |lid| {
+        const l1 = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"A\"}}],\"version\":3,\"paused\":true,\"held_version\":3}}}}", .{lid});
+        defer a.free(l1);
+        try event(&h, l1);
+    }
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try press(&h, .{ .codepoint = '!', .text = "!" });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    const edit_conflict = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32010,\"message\":\"QueueChanged\"}}}}", .{st.req_queue_change.?});
+    defer a.free(edit_conflict);
+    try event(&h, edit_conflict);
+    try std.testing.expect(st.req_queue_list != null);
+    // Press Esc immediately while queue/list is still in flight.
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!st.queue.focused);
+    try std.testing.expect(st.queue_waiting);
+    try std.testing.expectEqual(@as(u64, 3), st.queue_hold);
+    try std.testing.expect(st.req_queue_change == null);
+    // Now queue/list arrives with version 4 -> auto-sends queue/resume with expected_version:4 and expected_hold:3.
+    const l2 = try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"id\":10,\"mode\":\"follow_up\",\"client_op_id\":\"op-a\",\"text\":\"A updated\"}}],\"version\":4,\"paused\":true,\"held_version\":3}}}}", .{st.req_queue_list.?});
+    defer a.free(l2);
+    try event(&h, l2);
+    try std.testing.expect(st.req_queue_change != null);
+    const wire = try tmp.dir.readFileAlloc(std.testing.io, "durable_esc_defer.ndjson", a, .limited(8192));
+    defer a.free(wire);
+    try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"method\":\"queue/resume\""));
+    try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"expected_version\":4"));
+    try std.testing.expectEqual(1, std.mem.count(u8, wire, "\"expected_hold\":3"));
 }

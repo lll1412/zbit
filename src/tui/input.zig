@@ -1390,7 +1390,8 @@ fn handleKeyPressInner(
                 return;
             }
             if (key.matches(vaxis.Key.tab, .{})) {
-                state.queue_action = if (state.is_running) state.queue_action.next() else if (state.queue_action == .cancel) .follow_up else .cancel;
+                const can_steer = state.is_running and !(state.durable_queue and (state.awaiting_turn_start or state.queue_turn_id == 0));
+                state.queue_action = if (can_steer) state.queue_action.next() else if (state.queue_action == .cancel) .follow_up else .cancel;
                 state.queue_cancel_id = if (state.queue_action == .cancel) selected.server_id else 0;
                 return;
             }
@@ -1411,9 +1412,9 @@ fn handleKeyPressInner(
                     return;
                 };
                 if (state.req_queue_list != null or state.req_queue_change != null) {
-                    state.queue_resume_pending = true;
+                    state.queue_resume_digest = state_mod.TuiAppState.queueItemsDigest(q);
                 } else {
-                    state.queue_resume_pending = false;
+                    state.queue_resume_digest = null;
                     try rpc.changeQueue(l0, client, state, "queue/resume", 0, null, null);
                 }
                 q.focused = false;
@@ -1447,6 +1448,10 @@ fn handleKeyPressInner(
             if (key.matches(vaxis.Key.enter, .{ .alt = true }) or key.matches('s', .{}) or (enter and state.queue_action == .steer)) {
                 if (!state.is_running) return;
                 if (state.durable_queue) {
+                    if (state.awaiting_turn_start or state.queue_turn_id == 0) {
+                        state.setNotice(state.language().text("Waiting for current turn to start", "等待当前轮次启动"));
+                        return;
+                    }
                     if (cannotSteerImage(state, selected.text)) return;
                     state.queue_cancel_id = 0;
                     try rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "steer", null);

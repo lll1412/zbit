@@ -1755,6 +1755,7 @@ pub const TuiAppState = struct {
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
+    pending_follow_up_inject: ?[]u8 = null,
     pending_steers: RunningQueue = .{},
     awaiting_turn_start: bool = false,
     targeted_steer: bool = false,
@@ -2052,13 +2053,15 @@ pub const TuiAppState = struct {
     durable_queue: bool = false,
     queue_version: u64 = 0,
     queue_turn_id: u64 = 0,
+    pending_send_req_id: u64 = 0,
     req_queue_list: ?u64 = null,
     req_queue_change: ?u64 = null,
+    req_queue_receipt: ?u64 = null,
     queue_hold: u64 = 0,
     queue_cancel_id: u64 = 0,
     queue_opening: bool = false,
     queue_promoting: bool = false,
-    queue_resume_pending: bool = false,
+    queue_resume_digest: ?[32]u8 = null,
     inject_follow_up: bool = false,
     req_session_children: ?u64 = null,
     req_child_interrupt: ?u64 = null,
@@ -2949,7 +2952,7 @@ pub const TuiAppState = struct {
         self.queue_action = .follow_up;
         self.queue_cancel_id = 0;
         self.queue_waiting = false;
-        self.queue_resume_pending = false;
+        self.queue_resume_digest = null;
     }
 
     pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -2981,10 +2984,34 @@ pub const TuiAppState = struct {
         self.pending_turn_prompt = try alloc.dupe(u8, prompt);
     }
 
+    pub fn queueItemsDigest(queue: *const comp.RunningQueue) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        const count_bytes = std.mem.toBytes(@as(u64, queue.items.items.len));
+        h.update(&count_bytes);
+        var mode_byte: [1]u8 = undefined;
+        for (queue.items.items) |item| {
+            h.update(&std.mem.toBytes(item.server_id));
+            mode_byte[0] = @backingInt(item.mode);
+            h.update(&mode_byte);
+            h.update(&std.mem.toBytes(@as(u64, item.text.len)));
+            h.update(item.text);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
     pub fn clearPendingTurnPrompt(self: *TuiAppState, alloc: std.mem.Allocator) void {
         if (self.pending_turn_prompt) |old| {
             alloc.free(old);
             self.pending_turn_prompt = null;
+        }
+    }
+
+    pub fn clearPendingFollowUpInject(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_follow_up_inject) |old| {
+            alloc.free(old);
+            self.pending_follow_up_inject = null;
         }
     }
 
@@ -3004,6 +3031,10 @@ pub const TuiAppState = struct {
 
     pub fn clearPendingSteers(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.req_turn_inject = null;
+        self.inject_follow_up = false;
+        self.pending_send_req_id = 0;
+        self.req_queue_receipt = null;
+        self.clearPendingFollowUpInject(alloc);
         self.awaiting_turn_start = false;
         self.deferred_turn_stop = false;
         self.preceding_turn = null;
