@@ -119,6 +119,7 @@ class WebRpc(unittest.TestCase):
         r.call("session/rewind", turn_idx=2**42, expected_error=-32602)
         r.call("turn/send", text="wrong field", expected_error=-32602)
         r.call("turn/inject", text="hello", mode="typo", expected_error=-32602)
+        r.call("turn/inject", text="idle", mode="follow_up", expected_turn=0, expected_error=-32010)
         self.assertFalse(self.mock.chat_requests)
         self.assertEqual(r.call("session/messages")["messages"], [])
 
@@ -168,7 +169,7 @@ class WebRpc(unittest.TestCase):
         first, = r.call("session/list")["sessions"]
         self.stack.close()
         wal = Path(first["path"])
-        self.assertIn(Path(self.env["ZBIT_CONFIG_DIR"]), wal.resolve().parents)
+        self.assertIn(Path(self.env["ZBIT_CONFIG_DIR"]).resolve(), wal.resolve().parents)
         queued, claimed, *_ = wal.read_bytes().splitlines(keepends=True)
         self.assertIn(b'"kind":"queue_change"', queued)
         self.assertIn(b'"kind":"turn_accepted"', claimed)
@@ -177,8 +178,11 @@ class WebRpc(unittest.TestCase):
         self.rpc = r = self.connect()
         listed, = r.call("session/list")["sessions"]
         self.assertEqual(listed["turns"], 0)
+        r.events.clear()
         r.call("session/resume", session_id=first["id"])
+        self.assertEqual(r.events, [])
         self.wait("done")
+        self.assertIn("turn_started", [e["type"] for e in r.events])
         r = self.restart(first["id"], crash=True)
         r.call("turn/send", prompt="new session", client_op_id="original")
         self.assertEqual(r.call("queue/receipt", operation_id="original")["state"], "applied")

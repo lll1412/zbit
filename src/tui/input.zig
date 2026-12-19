@@ -1339,7 +1339,7 @@ fn handleKeyPressInner(
             } else {
                 try comp.appendDraftBlock(&state.composer, l0, item.text);
                 state.cursor = state.composer.items.len;
-                l0.free(item.text);
+                item.deinit(l0);
             }
             state.removed_queue = null;
             return;
@@ -1380,19 +1380,23 @@ fn handleKeyPressInner(
             if (esc or key.matches('q', .{ .ctrl = true })) {
                 if (state.queue_action != .follow_up and esc) {
                     state.queue_action = .follow_up;
+                    state.queue_cancel_id = 0;
                     return;
                 }
                 q.focused = false;
                 state.queue_action = .follow_up;
+                state.queue_cancel_id = 0;
                 if (state.queue_waiting) try rpc.resumeQueue(l0, client, state);
                 return;
             }
             if (key.matches(vaxis.Key.tab, .{})) {
                 state.queue_action = if (state.is_running) state.queue_action.next() else if (state.queue_action == .cancel) .follow_up else .cancel;
+                state.queue_cancel_id = if (state.queue_action == .cancel) selected.server_id else 0;
                 return;
             }
             if (key.matches(vaxis.Key.delete, .{})) {
                 state.queue_action = .cancel;
+                state.queue_cancel_id = selected.server_id;
                 return;
             }
             if (key.matches('r', .{}) and state.queue_auto_paused and !state.is_running) {
@@ -1406,7 +1410,12 @@ fn handleKeyPressInner(
                     state.setNotice(state.language().text("Select the stale Steer and press F to queue it", "选中过期插话，按 F 改为排队"));
                     return;
                 };
-                try rpc.changeQueue(l0, client, state, "queue/resume", 0, null, null);
+                if (state.req_queue_list != null or state.req_queue_change != null) {
+                    state.queue_resume_pending = true;
+                } else {
+                    state.queue_resume_pending = false;
+                    try rpc.changeQueue(l0, client, state, "queue/resume", 0, null, null);
+                }
                 q.focused = false;
                 return;
             }
@@ -1416,13 +1425,21 @@ fn handleKeyPressInner(
             }
             if (enter and state.queue_action == .cancel) {
                 if (state.durable_queue) {
-                    try rpc.changeQueue(l0, client, state, "queue/remove", selected.server_id, null, null);
+                    if (state.queue_cancel_id == 0 or selected.server_id != state.queue_cancel_id) {
+                        state.queue_action = .follow_up;
+                        state.queue_cancel_id = 0;
+                        return;
+                    }
+                    const cancel_id = state.queue_cancel_id;
+                    state.queue_cancel_id = 0;
+                    try rpc.changeQueue(l0, client, state, "queue/remove", cancel_id, null, null);
                     return;
                 }
-                if (state.removed_queue) |removed| l0.free(removed.text);
+                if (state.removed_queue) |removed| removed.deinit(l0);
                 state.removed_queue = q.popSelected();
                 state.removed_index = idx;
                 state.queue_action = .follow_up;
+                state.queue_cancel_id = 0;
                 if (!q.focused) state.queue_waiting = false;
                 state.setFeedback(.transient, "queued item removed");
                 return;
@@ -1431,6 +1448,7 @@ fn handleKeyPressInner(
                 if (!state.is_running) return;
                 if (state.durable_queue) {
                     if (cannotSteerImage(state, selected.text)) return;
+                    state.queue_cancel_id = 0;
                     try rpc.changeQueue(l0, client, state, "queue/edit", selected.server_id, "steer", null);
                     return;
                 }
@@ -1438,11 +1456,13 @@ fn handleKeyPressInner(
                 defer state.submit_mode_override = null;
                 if (!try submitOrQueuePrompt(l0, client, state, selected.text)) return;
                 const sent = q.popSelected().?;
-                l0.free(sent.text);
+                sent.deinit(l0);
                 state.queue_action = .follow_up;
+                state.queue_cancel_id = 0;
                 return;
             }
             if (enter) {
+                state.queue_cancel_id = 0;
                 try state.queue_draft.text.appendSlice(l0, selected.text);
                 state.queue_draft.cursor = selected.text.len;
                 state.queue_draft.exchange(state);
@@ -1453,6 +1473,7 @@ fn handleKeyPressInner(
             if (key.matches(vaxis.Key.up, .{})) q.viewport.moveUpWrap(Layout.queue_visible_rows);
             if (key.matches(vaxis.Key.down, .{})) q.viewport.moveDownWrap(Layout.queue_visible_rows);
             state.queue_action = .follow_up;
+            state.queue_cancel_id = 0;
             return;
         }
     }
@@ -3091,18 +3112,7 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
             return false;
         }
         const mode = state.submit_mode_override orelse state.queue.default_mode;
-        if (mode == .steer) {
-            if (state.durable_queue) {
-                if (state.turn_interrupt_requested) {
-                    state.setNotice(state.language().text("Turn stopping, instruction not sent", "正在停止，本次追加未发送"));
-                    return false;
-                }
-                if (cannotSteerImage(state, text)) return false;
-                try rpc.sendTurnInjectRpc(l0, client, state, "steer", text);
-                return true;
-            }
-            return submitSteer(l0, client, state, text);
-        }
+        if (mode == .steer) return submitSteer(l0, client, state, text);
         if (state.durable_queue) {
             try rpc.sendTurnInjectRpc(l0, client, state, "follow_up", text);
         } else {

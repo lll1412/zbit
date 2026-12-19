@@ -111,9 +111,9 @@ export class ZbitClient {
 
   queue() { return this.call<QueueView>("queue/list"); }
 
-  inject(text: string, mode: QueueMode, expectedTurn: number, operationId?: string) {
+  inject(text: string, mode: QueueMode, expectedTurn?: number, operationId?: string) {
     return this.write<{accepted: boolean; mode: QueueMode}>("turn/inject",
-      {text, mode, expected_turn: expectedTurn}, operationId);
+      expectedTurn === undefined ? {text, mode} : {text, mode, expected_turn: expectedTurn}, operationId);
   }
 
   editQueue(id: number, version: number, change: {text?: string; mode?: QueueMode}, operationId?: string) {

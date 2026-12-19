@@ -2413,44 +2413,27 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     const if_active = getBoolParam(ctx.params, "if_active");
     if (ctx.params != null and ctx.params.?.contains("if_active") and if_active == null)
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active must be boolean");
-    if (if_active orelse false) {
-        const text = text_opt orelse "";
-        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "empty text");
-        const expected = getU64Param(ctx.params, "turn_id");
-        if (ctx.params != null and ctx.params.?.contains("turn_id") and (expected orelse 0) == 0)
+    const guarded = if_active orelse false;
+    const expected_turn_param = getU64Param(ctx.params, "expected_turn");
+    const turn_id_param = getU64Param(ctx.params, "turn_id");
+    if (guarded) {
+        if (ctx.params != null and ctx.params.?.contains("turn_id") and (turn_id_param orelse 0) == 0)
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn_id");
         if (mode != .steer) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "if_active requires steer");
-        if (ctx.client_op_id.len > 0) {
-            const prior = self.hub.lookupClientOp(ctx.l0, ctx.client_op_id) catch |err| switch (err) {
-                error.OperationExpired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.operation_expired, "operation already processed, response expired"),
-                error.OperationLimit => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.operation_expired, "session operation limit reached, start a new session"),
-                else => return err,
-            };
-            if (prior) |cached| {
-                defer ctx.l0.free(cached);
-                return rpcOk(ctx.l0, ctx.id, cached);
-            }
-        }
-        const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
-        const accepted = self.session.steerIfActive(expected, op, text) catch |err| switch (err) {
-            error.QueueFull => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "queue full"),
-            else => return err,
-        };
-        const res = try ctx.l0.print("{{\"accepted\":{},\"mode\":\"steer\"}}", .{accepted});
-        defer ctx.l0.free(res);
-        try self.hub.recordClientOp(ctx.client_op_id, res);
-        return rpcOk(ctx.l0, ctx.id, res);
+        if (turn_id_param != null and expected_turn_param != null and turn_id_param.? != expected_turn_param.?)
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "conflicting turn_id and expected_turn");
     }
-    const text = text_opt orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing text");
-    _ = self.session.changeQueue(.{
+    const text = text_opt orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, if (guarded) "empty text" else "missing text");
+    const outcome = self.session.applyQueueMutation(.{
         .kind = .inject,
         .text = text,
         .op = ctx.client_op_id,
         .mode = mode,
-        .expected_turn = getU64Param(ctx.params, "expected_turn"),
+        .expected_turn = if (guarded) (turn_id_param orelse expected_turn_param) else expected_turn_param,
         .expected_version = getU64Param(ctx.params, "expected_version"),
+        .if_active = guarded,
     }) catch |err| return queueError(ctx, err);
-    return rpcOk(ctx.l0, ctx.id, if (mode == .steer) "{\"accepted\":true,\"mode\":\"steer\"}" else "{\"accepted\":true,\"mode\":\"follow_up\"}");
+    return rpcOk(ctx.l0, ctx.id, if (mode == .steer) (if (outcome.accepted) "{\"accepted\":true,\"mode\":\"steer\"}" else "{\"accepted\":false,\"mode\":\"steer\"}") else "{\"accepted\":true,\"mode\":\"follow_up\"}");
 }
 
 const InteractionTargetLease = struct {
@@ -2506,7 +2489,7 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         if (tid == 0 or scope != .current_turn or
             (target_sid.len != 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())))
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "turn_id requires current_turn on the root session");
-        const interrupted = self.session.interruptMatchingTurn(tid);
+        const interrupted = self.session.interruptRootTurnScoped(tid, getU64Param(ctx.params, "expected_version"), ctx.client_op_id) catch |err| return queueError(ctx, err);
         const res = try ctx.l0.print("{{\"interrupted\":{},\"scope\":\"current_turn\"}}", .{interrupted});
         defer ctx.l0.free(res);
         return rpcOk(ctx.l0, ctx.id, res);
@@ -3501,7 +3484,14 @@ fn trySpawnAsyncRpc(
     const obj = parsed.value.object;
     const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else return false else return false;
 
-    order_injection.* = std.mem.eql(u8, method_str, "turn/inject");
+    order_injection.* = std.mem.eql(u8, method_str, "turn/inject") or
+        std.mem.eql(u8, method_str, "turn/send") or
+        std.mem.eql(u8, method_str, "queue/resume") or
+        std.mem.eql(u8, method_str, "queue/edit") or
+        std.mem.eql(u8, method_str, "queue/remove") or
+        std.mem.eql(u8, method_str, "queue/hold") or
+        std.mem.eql(u8, method_str, "session/resume") or
+        std.mem.eql(u8, method_str, "session/new");
     const is_models_refresh = std.mem.eql(u8, method_str, "models/refresh");
     const is_session_compact = std.mem.eql(u8, method_str, "session/compact");
     if (!is_models_refresh and !is_session_compact) return false;
@@ -3871,7 +3861,15 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
     }
 
     switch (ev.payload) {
-        .queue_changed => {},
+        .queue_changed => |qc| {
+            try w.writer.print(",\"paused\":{},\"running\":{}", .{ qc.paused, qc.running });
+        },
+        .steer_applied => |sa| {
+            try w.writer.print(",\"turn_id\":{d},\"id\":{d},\"client_op_id\":", .{ sa.turn_id, sa.id });
+            try std.json.Stringify.encodeJsonString(sa.client_op_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"text\":");
+            try std.json.Stringify.encodeJsonString(sa.text, .{}, &w.writer);
+        },
         .turn_started => |st| {
             try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"client_op_id\":", .{st.turn_id});
             try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
@@ -4166,8 +4164,62 @@ test "guarded steering cannot enqueue behind a sealed or different turn" {
         const res = try ctrl.dispatchLine(a, req);
         defer a.free(res.response_json);
         try std.testing.expect(std.mem.indexOf(u8, res.response_json, if (i == 2) "\"accepted\":true" else "\"accepted\":false") != null);
-        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), session.steer_queue.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), session.pendingUserCount());
+        try std.testing.expectEqual(@as(usize, 0), session.steer_queue.items.len);
     }
+
+    // Finding #1 & #2: if_active=true shares ID space, 4 MiB budget, FIFO order, and durable receipts with normal queue ops.
+    session.active_turn_id = 7;
+    session.turn_active_for_steer = true;
+    const g1 = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_guard\",\"mode\":\"steer\",\"if_active\":true,\"turn_id\":7,\"text\":\"first-steer\"}}");
+    defer a.free(g1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, g1.response_json, "\"accepted\":true") != null);
+
+    const f1 = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_fu\",\"mode\":\"follow_up\",\"text\":\"second-fu\"}}");
+    defer a.free(f1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, f1.response_json, "\"accepted\":true") != null);
+
+    // Reusing op_guard on non-if_active path must conflict (-32602).
+    const conflict = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_guard\",\"mode\":\"follow_up\",\"text\":\"first-steer\"}}");
+    defer a.free(conflict.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, conflict.response_json, "-32602") != null);
+
+    // queue/list has unique sequential IDs (2 and 3, after test item 1) and queue/remove targets exact ID.
+    const listed = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"queue/list\",\"params\":{}}");
+    defer a.free(listed.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, listed.response_json, "\"id\":2,\"mode\":\"steer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.response_json, "\"id\":3,\"mode\":\"follow_up\"") != null);
+
+    const rm = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/remove\",\"params\":{\"id\":2}}");
+    defer a.free(rm.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rm.response_json, "first-steer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rm.response_json, "second-fu") != null);
+
+    const rc = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_guard\"}}");
+    defer a.free(rc.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc.response_json, "\"state\":\"removed\"") != null);
+
+    // Declined if_active=true with client_op_id records rejected receipt; turn/interrupt with turn_id records receipt too.
+    const declined = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"turn/inject\",\"params\":{\"client_op_id\":\"op_declined\",\"mode\":\"steer\",\"if_active\":true,\"turn_id\":99,\"text\":\"stale\"}}");
+    defer a.free(declined.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, declined.response_json, "\"accepted\":false") != null);
+    const rc_dec = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_declined\"}}");
+    defer a.free(rc_dec.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc_dec.response_json, "\"state\":\"rejected\"") != null);
+
+    const intr_miss = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"turn/interrupt\",\"params\":{\"scope\":\"current_turn\",\"turn_id\":99,\"client_op_id\":\"op_intr_miss\"}}");
+    defer a.free(intr_miss.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, intr_miss.response_json, "\"interrupted\":false") != null);
+    const rc_intr = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"op_intr_miss\"}}");
+    defer a.free(rc_intr.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc_intr.response_json, "\"state\":\"rejected\"") != null);
+
+    // Finding #14: expected_turn=0 when idle is rejected with -32010.
+    session.active_turn_id = 0;
+    session.turn_active_for_steer = false;
+    const zero_turn = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"turn/inject\",\"params\":{\"mode\":\"follow_up\",\"expected_turn\":0,\"text\":\"idle\"}}");
+    defer a.free(zero_turn.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, zero_turn.response_json, "-32010") != null);
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {

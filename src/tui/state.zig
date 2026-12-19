@@ -2055,8 +2055,10 @@ pub const TuiAppState = struct {
     req_queue_list: ?u64 = null,
     req_queue_change: ?u64 = null,
     queue_hold: u64 = 0,
+    queue_cancel_id: u64 = 0,
     queue_opening: bool = false,
     queue_promoting: bool = false,
+    queue_resume_pending: bool = false,
     inject_follow_up: bool = false,
     req_session_children: ?u64 = null,
     req_child_interrupt: ?u64 = null,
@@ -2941,11 +2943,13 @@ pub const TuiAppState = struct {
         self.stash.deinit(alloc);
         self.command_origin.deinit(alloc);
         self.queue_draft.deinit(alloc);
-        if (self.removed_queue) |removed| alloc.free(removed.text);
+        if (self.removed_queue) |removed| removed.deinit(alloc);
         self.removed_queue = null;
         self.editing_queue = false;
         self.queue_action = .follow_up;
+        self.queue_cancel_id = 0;
         self.queue_waiting = false;
+        self.queue_resume_pending = false;
     }
 
     pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {

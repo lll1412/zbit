@@ -711,8 +711,14 @@ pub const QueueItemMode = enum {
 pub const QueueItem = struct {
     server_id: u64 = 0,
     text: []u8, // owned by RunningQueue
+    client_op_id: ?[]u8 = null, // owned by RunningQueue
     mode: QueueItemMode = .follow_up,
     session_epoch: u64 = 0,
+
+    pub fn deinit(self: QueueItem, alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+        if (self.client_op_id) |op| alloc.free(op);
+    }
 };
 
 pub const QueueActionResult = union(enum) {
@@ -728,12 +734,12 @@ pub const RunningQueue = struct {
     default_mode: QueueItemMode = .follow_up,
 
     pub fn deinit(self: *RunningQueue, alloc: std.mem.Allocator) void {
-        for (self.items.items) |it| alloc.free(it.text);
+        for (self.items.items) |it| it.deinit(alloc);
         self.items.deinit(alloc);
     }
 
     pub fn clear(self: *RunningQueue, alloc: std.mem.Allocator) void {
-        for (self.items.items) |it| alloc.free(it.text);
+        for (self.items.items) |it| it.deinit(alloc);
         self.items.clearRetainingCapacity();
         self.viewport.total_items = 0;
         self.viewport.selected = 0;
@@ -783,9 +789,10 @@ pub const RunningQueue = struct {
         if (self.items.items.len == 0) self.focused = false;
 
         if (removed.mode == .cancel) {
-            alloc.free(removed.text);
+            removed.deinit(alloc);
             return .cancelled;
         }
+        if (removed.client_op_id) |op| alloc.free(op);
         return .{ .edit_in_composer = removed.text };
     }
 
@@ -808,7 +815,7 @@ pub const RunningQueue = struct {
             self.viewport.ensureVisible(4);
             if (self.items.items.len == 0) self.focused = false;
             if (head.mode == .cancel) {
-                alloc.free(head.text);
+                head.deinit(alloc);
                 continue;
             }
             return head;
@@ -830,7 +837,7 @@ pub const RunningQueue = struct {
             self.viewport.ensureVisible(4);
             if (self.items.items.len == 0) self.focused = false;
             if (item.mode == .cancel) {
-                alloc.free(item.text);
+                item.deinit(alloc);
                 continue;
             }
             return item;
@@ -845,7 +852,7 @@ pub const RunningQueue = struct {
         while (i < self.items.items.len) {
             if (self.items.items[i].session_epoch != epoch) {
                 const removed = self.items.orderedRemove(i);
-                alloc.free(removed.text);
+                removed.deinit(alloc);
             } else {
                 i += 1;
             }
@@ -1569,7 +1576,7 @@ pub fn drainFollowUps(q: *RunningQueue, alloc: std.mem.Allocator) !?[]u8 {
             continue;
         }
         const it = q.items.orderedRemove(i);
-        defer alloc.free(it.text);
+        defer it.deinit(alloc);
         if (taken > 0) try out.appendSlice(alloc, "\n\n");
         try out.appendSlice(alloc, it.text);
         taken += 1;
