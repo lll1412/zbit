@@ -763,24 +763,7 @@ pub fn isMarkdownTableSeparator(line: []const u8) bool {
     return has_dash;
 }
 
-pub fn toolCategory(name: []const u8) theme.TimelineCategory {
-    if (std.mem.eql(u8, name, "bash") or
-        std.mem.eql(u8, name, "shell") or
-        std.mem.eql(u8, name, "exec") or
-        std.mem.eql(u8, name, "run") or
-        std.mem.eql(u8, name, "job"))
-    {
-        return .shell;
-    }
-    if (std.mem.eql(u8, name, "edit") or
-        std.mem.eql(u8, name, "write") or
-        std.mem.eql(u8, name, "patch") or
-        std.mem.eql(u8, name, "replace"))
-    {
-        return .edit;
-    }
-    return .tools;
-}
+pub const toolCategory = md_mod.toolCategory;
 
 fn activityDisplayCategoryName(ln: *const RenderedLine) []const u8 {
     if (ln.kind == .thinking) return "Thought";
@@ -1527,13 +1510,27 @@ fn firstPrompt(md: *const md_mod.MarkdownStreamState, number: usize) usize {
     return first;
 }
 
+fn promptSource(md: *const md_mod.MarkdownStreamState, number: usize) u64 {
+    const start = md.turn_starts.items[number - 1];
+    return makeFoldKey(2, lineStableId(&md.lines.items[start], start));
+}
+
+// A steer moves the keyboard stop to a new prompt. A retry can temporarily
+// remove every child. Neither action transfers Enter to the composer.
+pub fn focusedProgressSource(state: *const TuiAppState) ?u64 {
+    const key = state.focus_key orelse return null;
+    const md = &state.md;
+    const number = md.turn_starts.items.len;
+    const m = md.metricsFor(number) orelse return null;
+    if (!state.focus_layout or !m.hasProgress() or key != promptSource(md, firstPrompt(md, number))) return null;
+    return promptSource(md, number);
+}
+
 fn progressKey(state: *const TuiAppState, md: *const md_mod.MarkdownStreamState, t: TurnSlice) ?u64 {
     if (!state.focus_layout or t.start_li >= t.user_end_li) return null;
     const m = md.metricsFor(t.turn_num) orelse return null;
     if (!m.hasProgress()) return null;
-    const first = firstPrompt(md, t.turn_num);
-    const start = if (first == t.turn_num) t.start_li else md.turn_starts.items[first - 1];
-    return makeFoldKey(2, lineStableId(&md.lines.items[start], start));
+    return promptSource(md, firstPrompt(md, t.turn_num));
 }
 
 fn progressFolded(state: *const TuiAppState, key: u64) bool {
@@ -1549,22 +1546,9 @@ fn hasTurnDetails(state: *const TuiAppState, md: *const md_mod.MarkdownStreamSta
     const detail = state.timeline_prefs.detail;
     if (t.turn_num == md.turn_starts.items.len and md.in_thinking and
         (md.line_buf.items.len > 0 or md.active_thinking_seg != null) and detail.thinking.placement == .grouped) return true;
-    const first = firstPrompt(md, t.turn_num);
-    // Keep the common path independent of the length of a streaming answer.
-    if (first == t.turn_num) {
-        if (md.metricsFor(t.turn_num)) |m| {
-            if (m.last_thought != null and detail.thinking.placement == .grouped) return true;
-            if (m.tool_count == 0 and m.started_ms != null) return false;
-            if (m.tool_count > 0 and detail.shell.placement == .grouped and detail.edit.placement == .grouped and detail.tools.placement == .grouped) return true;
-        }
-    }
-    const start = if (first == t.turn_num) t.user_end_li else md.turn_starts.items[first - 1];
-    for (md.lines.items[start..t.end_li]) |*line| {
-        switch (line.kind) {
-            .thinking => if (detail.thinking.placement == .grouped) return true,
-            .tool_running, .tool_ok, .tool_err => if (detail.category(toolCategory(line.text)).placement == .grouped) return true,
-            else => {},
-        }
+    const m = md.metricsFor(t.turn_num) orelse return false;
+    for ([_]theme.TimelineCategory{ .thinking, .shell, .edit, .tools }) |cat| {
+        if (m.activities.contains(cat) and detail.category(cat).placement == .grouped) return true;
     }
     return false;
 }
@@ -2082,7 +2066,7 @@ fn appendTurnRows(
                     try visual_rows.append(ca, .{
                         .vkind = .turn_progress,
                         .turn_num = t.turn_num,
-                        .source_id = makeFoldKey(2, lineStableId(&md.lines.items[t.start_li], t.start_li)),
+                        .source_id = promptSource(md, t.turn_num),
                         .fold_key = if (hasTurnDetails(state, md, t)) key else null,
                         // One keyboard stop per disclosure. Earlier prompts in
                         // a steered turn share the last prompt's toggle.
@@ -3524,7 +3508,7 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
             return true;
         }
     }
-    return false;
+    return focusedProgressSource(state) != null;
 }
 
 // Only the visible disclosure moves. The expanded layout and its source ids
@@ -3550,9 +3534,17 @@ fn startFoldMotion(state: *TuiAppState, clicked: ?u64) void {
         const now = state.md.currentMs();
         // Reverse from the last frame the user actually saw, even if the
         // terminal delivered the click between two scheduled frames.
-        const from = if (old != null and old.?.key == key) old.?.painted else @as(u16, if (row.fold_is_folded) 0 else 1000);
-        if ((opening and from == 1000) or (!opening and from == 0)) continue;
-        state.fold_motion = .{ .key = key, .turn = row.turn_num, .opening = opening, .global = clicked == null, .start_ms = now, .from = from, .painted = from };
+        const reversing = old != null and old.?.key == key;
+        if (!reversing and opening != row.fold_is_folded) continue;
+        state.fold_motion = .{
+            .key = key,
+            .turn = row.turn_num,
+            .opening = opening,
+            .global = clicked == null,
+            .start_ms = now,
+            .from = if (opening) 0 else 1000,
+            .painted_rows = if (reversing) old.?.painted_rows else null,
+        };
         return;
     }
 }
@@ -3616,11 +3608,18 @@ pub fn projectFoldMotion(l0: std.mem.Allocator, state: *TuiAppState) !void {
             count += 1;
         }
         const visible: u16 = @intCast(@min(count, cache.last_vis_body_h));
-        if (motion.rows == null) motion.rows = visible;
-        motion.painted = motion.fraction(state.md.currentMs());
+        if (motion.rows == null) {
+            motion.rows = visible;
+            // Rebase the previous frame's row count on the new group size.
+            // A stream can grow between the click and this first layout.
+            if (motion.painted_rows) |previous| {
+                if (visible != 0) motion.from = @intCast((@as(u32, @min(previous, visible)) * 1000 + visible / 2) / visible);
+            }
+        }
         // Appended deltas must not make a closing group grow again.
         const span = if (motion.opening) visible else @min(visible, motion.rows.?);
-        var shown = (@as(usize, span) * motion.painted + 500) / 1000;
+        var shown = (@as(usize, span) * motion.fraction(state.md.currentMs()) + 500) / 1000;
+        motion.painted_rows = @intCast(shown);
         var first: usize = 0;
         for (runs.items) |*run| {
             const reveal = @min(shown, run.len);

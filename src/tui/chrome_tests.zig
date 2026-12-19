@@ -6396,6 +6396,75 @@ test "long steered disclosures keep the selected prompt and never submit a draft
     }
 }
 
+test "a steer acknowledgement moves keyboard inspection to the shared header below a long answer" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "steer.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(a, std.testing.io, 78, 22);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(a, std.testing.io, requests.handle);
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    try st.md.appendUserMessage(a, "first");
+    st.beginMetrics();
+    st.is_running = true;
+    try st.md.feedThinking(a, "group\n");
+    for (0..60) |_| try st.md.feedReply(a, "long answer\n");
+    try rpc.sendSteerRpc(a, &h.client, st, "continue");
+    try state_mod.insertSanitizedText(a, st, "unsent");
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    const key = st.focus_key orelse return error.MissingStep;
+    try steerAck(&h, true);
+    try h.render();
+    try std.testing.expect(st.focus_key == key and !st.auto_scroll);
+    try std.testing.expect(try h.screenHas("continue"));
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect(st.foldOverride(key) == false and st.focus_key == key);
+    try std.testing.expectEqualStrings("unsent", st.composer.items);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.auto_scroll);
+}
+
+test "a retry with no children keeps inspection and never queues the draft" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 72, 24);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    try st.md.appendUserMessage(a, "retry");
+    st.beginMetrics();
+    st.is_running = true;
+    st.md.markAttemptBoundary();
+    try st.md.feedThinking(a, "discard me\n");
+    try state_mod.insertSanitizedText(a, st, "unsent");
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try h.render();
+    const key = st.focus_key orelse return error.MissingStep;
+    try uxEvent(&h,
+        \\{"type":"attempt_discarded","reason":"retryable_http"}
+    );
+    try h.render();
+    try std.testing.expect(!st.md.currentMetrics().?.activities.contains(.thinking));
+    try std.testing.expect(st.focus_key == key and st.follow_before_inspect);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("unsent", st.composer.items);
+    try std.testing.expect(st.queue.items.items.len == 0 and st.focus_key == key);
+    try st.md.feedThinking(a, "new step");
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(st.foldOverride(key) == false);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(st.auto_scroll and st.focus_key == null);
+}
+
 test "a live turn accepts one cell of jitter on its own header, never a drag or another target" {
     const a = std.testing.allocator;
     var h = try Harness.init(a, std.testing.io, 80, 36);
@@ -6517,6 +6586,82 @@ test "a cached prompt gains its first grouped step without creating empty contro
         try std.testing.expect(!try h.screenHas("回复完成") and !try h.screenHas("工具调用 1 次"));
         try std.testing.expectEqual(preset != .text_only, try h.screenHas("cd … && git status"));
         try std.testing.expectEqual(preset == .compact, hit.fold_key != null);
+    }
+}
+
+test "streaming after a steer reuses the cached prefix when none of the recorded activities are grouped" {
+    const a = std.testing.allocator;
+    for ([_]theme.TimelinePreset{ .text_only, .everything, .detailed }) |preset| {
+        var h = try Harness.init(a, std.testing.io, 64, 24);
+        defer h.deinit();
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.timeline_prefs.detail = .fromPreset(preset);
+        try st.md.appendUserMessage(a, "check");
+        st.beginMetrics();
+        st.is_running = true;
+        try st.md.appendToolStartWithId(a, "id", "bash");
+        try st.md.appendToolEndWithTarget(a, "id", "bash", "", false, "ok");
+        try st.md.appendUserMessage(a, "continue");
+        st.beginMetrics();
+        for (0..24) |_| try st.md.feedReply(a, "line\n");
+        try h.render();
+        const before = st.row_cache.stable_hits;
+        for (0..24) |_| {
+            try st.md.feedReply(a, "more\n");
+            try h.render();
+        }
+        try std.testing.expect(st.md.currentMetrics().?.activities.contains(.shell));
+        try std.testing.expect(!st.row_cache.stable_key.turn_details);
+        try std.testing.expect(st.row_cache.stable_hits >= before + 24);
+    }
+}
+
+test "blank reasoning remains collapsible across a plain reply without becoming a preview" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 65, 22);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.pacer.smooth = false;
+    try st.md.appendUserMessage(a, "hello");
+    st.beginMetrics();
+    st.is_running = true;
+    try st.md.feedThinking(a, "\n");
+    try h.render();
+    const at = try locate(&h, "处理中 ▸");
+    try clickAt(&h, at.col, at.row);
+    try st.md.feedReply(a, "answer");
+    try h.render();
+    const hit = &st.visible_hits[at.row - st.visible_hit_top_y];
+    try std.testing.expect(st.md.currentMetrics().?.last_thought == null);
+    try std.testing.expect(hit.turn_header and !hit.fold_is_folded);
+    try clickAt(&h, at.col, at.row);
+    try h.render();
+    try std.testing.expect(hit.turn_header and hit.fold_is_folded);
+}
+
+test "a narrow summary keeps elapsed time and one tool call in both languages" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |en| {
+        var h = try Harness.init(a, std.testing.io, 24, 22);
+        defer h.deinit();
+        uxSetLang(&h, en);
+        const st = &h.state;
+        st.focus_layout = true;
+        st.timeline_prefs = TuiAppState.focus_defaults;
+        st.md.clock_override_ms = 100;
+        try st.md.appendUserMessage(a, "check");
+        st.beginMetrics();
+        try st.md.appendToolStartWithId(a, "id", "read");
+        try st.md.appendToolEndWithTarget(a, "id", "read", "", false, "ok");
+        try st.md.feedReply(a, "result");
+        st.md.clock_override_ms = 1300;
+        try st.md.finalizeIncompleteTurn(a, .completed);
+        try h.render();
+        try std.testing.expect(try h.screenHas(if (en) "Took 1.2s · 1 call" else "用时 1.2s · 工具 1"));
     }
 }
 
@@ -6654,6 +6799,39 @@ test "compact disclosure reverses in place without hiding a reply or replaying i
     try std.testing.expectEqual(header, try locate(&h, "▸ 用时 "));
     try std.testing.expectEqual(base, try locate(&h, "结果"));
     try std.testing.expect(st.fold_motion == null);
+}
+
+test "reversing a growing thought preserves the last painted row count" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a, std.testing.io, 84, 38);
+    defer h.deinit();
+    const st = &h.state;
+    st.focus_layout = true;
+    st.timeline_prefs = TuiAppState.focus_defaults;
+    st.md.clock_override_ms = 100;
+    try st.md.appendUserMessage(a, "check");
+    st.beginMetrics();
+    st.is_running = true;
+    try st.md.feedThinking(a, "first");
+    try h.render();
+    const header = try locate(&h, "思考中");
+    try clickAt(&h, header.col, header.row);
+    st.md.clock_override_ms = 350;
+    try h.render();
+    try clickAt(&h, header.col, header.row);
+    try h.render();
+    try st.md.feedThinking(a, "\nsecond\nthird\nfourth\nfifth");
+    st.md.clock_override_ms = 398;
+    try h.render();
+    const previous = st.row_cache.last_total_rows;
+    try std.testing.expect(st.row_cache.hidden_rows > 0);
+    try clickAt(&h, header.col, header.row);
+    try st.md.feedThinking(a, "\nsixth");
+    try h.render();
+    try std.testing.expectEqual(previous, st.row_cache.last_total_rows);
+    st.md.clock_override_ms = 640;
+    try h.render();
+    try std.testing.expect(try h.screenHas("sixth") and st.row_cache.hidden_rows == 0);
 }
 
 test "closing a disclosure keeps keyboard inspection on its surviving header" {

@@ -382,6 +382,7 @@ const LiveStep = struct {
     label: []const u8,
     detail: []const u8 = "",
     kind: enum { thought, tool, command, summary } = .tool,
+    tool_count: u32 = 0,
     symbol: ?[]const u8 = null,
     failed: bool = false,
 };
@@ -432,6 +433,7 @@ fn turnSummary(fa: std.mem.Allocator, lang: theme.Language, m: *const md_mod.Tur
     else if (calls.len > 0) calls else lang.text("Time not recorded", "未记录用时");
     return .{
         .kind = .summary,
+        .tool_count = count,
         .symbol = Glyph.done,
         .label = label,
         .detail = if (count > 0 and m.elapsed_ms != null) try fa.print("· {s}", .{calls}) else "",
@@ -634,7 +636,19 @@ fn renderWorkbenchActivity(fa: std.mem.Allocator, body: vaxis.Window, tokens: Th
     }
     if (step.detail.len == 0 or detail_x >= width) return;
     const room = width - detail_x;
-    if (summary and win.gwidth(step.detail) > room) return;
+    if (summary) {
+        var calls = step.detail;
+        if (win.gwidth(calls) > room) {
+            const lang = state.language();
+            calls = if (step.tool_count == 1)
+                lang.text("· 1 call", "· 工具 1")
+            else
+                try lang.print(fa, "· {d} calls", "· 工具 {d}", .{step.tool_count});
+            if (win.gwidth(calls) > room) calls = try fa.print("×{d}", .{step.tool_count});
+        }
+        if (win.gwidth(calls) <= room) _ = win.printSegment(.{ .text = calls, .style = muted }, .{ .col_offset = detail_x, .wrap = .none });
+        return;
+    }
     const shown = if (step.kind == .thought)
         try liveLineTail(fa, win, step.detail, room)
     else
@@ -1756,6 +1770,16 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         const cache_rebuilt = tl_cache.misses != prev_misses;
+        const focused_prompt = if (is_root_tl and inspecting) layout.focusedProgressSource(state) else null;
+        if (cache_rebuilt and focused_prompt != null and focused_prompt != state.focus_key) {
+            // The new prompt now owns the shared disclosure. Mouse anchors
+            // and inspection of unrelated steps stay on their own source.
+            if (tl_anchor.*) |*anchor| {
+                anchor.block_id = focused_prompt.?;
+                anchor.turn_id = layout.turnMetaAt(tl_cache, tl_cache.total_turns).turn_id;
+                anchor.source_offset = 0;
+            }
+        }
         const tail_rebuilt = (tl_cache.tail_generation != prev_tail_gen) or
             (tl_cache.tail_working_tenth != prev_tail_tenth) or
             (tl_cache.tail_valid != prev_tail_valid) or
@@ -2151,8 +2175,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 },
             }
             if (state.focus_layout) paintFoldTree(body, tokens, vr, row, marker_x, marked_w);
-            if (inspecting and vr.fold_key == state.focus_key and !vr.no_focus) {
-                inspection.folded = vr.fold_is_folded;
+            if (inspecting and !vr.no_focus and (vr.fold_key == state.focus_key or
+                (vr.vkind == .turn_progress and vr.source_id == focused_prompt)))
+            {
+                inspection.visible = true;
+                if (vr.fold_key != null) inspection.folded = vr.fold_is_folded;
                 paintFocusedRow(body, row, marker_x, marked_w, tokens, state.focus_layout);
             }
         }
@@ -2162,7 +2189,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // The highlighted step owns Enter. When it disappears, return the
     // visible caret and key bindings to the draft together.
     if (inspecting) {
-        if (inspection.folded != null) {
+        if (inspection.visible) {
             win.hideCursor();
         } else {
             state.focus_key = null;
@@ -3703,6 +3730,7 @@ fn selectorPointerStyle(tokens: ThemeTokens, row: vaxis.Style, bg: vaxis.Color, 
 
 // Only the controls painted in this frame may claim a keyboard shortcut.
 const Inspection = struct {
+    visible: bool = false,
     folded: ?bool = null,
     has_output_toggle: bool = false,
 };
@@ -3776,6 +3804,7 @@ fn focusHints3(state: *const TuiAppState, inspection: Inspection) [3][]const u8 
             lang.text("Enter Collapse ", "Enter 收起 "),
         };
     }
+    if (inspection.visible) return @splat(state.language().text("Esc Back ", "Esc 返回 "));
     if (state.retry_prompt != null and !state.is_running and state.composer.items.len == 0)
         return .{ state.language().text("Ctrl+R Retry   Enter Send ", "Ctrl+R 取回失败请求   Enter 发送 "), state.language().text("Ctrl+R Retry ", "Ctrl+R 重试 "), "Ctrl+R " };
     if (state.removed_queue != null and state.composer.items.len == 0)

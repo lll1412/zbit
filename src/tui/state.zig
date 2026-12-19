@@ -1668,7 +1668,7 @@ pub const TuiAppState = struct {
         global: bool,
         start_ms: i64,
         from: u16,
-        painted: u16,
+        painted_rows: ?u16 = null,
         rows: ?u16 = null,
 
         pub fn fraction(self: FoldMotion, now: i64) u16 {
@@ -3794,6 +3794,7 @@ pub const TuiAppState = struct {
                     m.last_unsequenced_end = prev.last_unsequenced_end;
                     m.started_ms = prev.started_ms;
                     m.tool_count = prev.tool_count;
+                    m.activities = prev.activities;
                     if (prev.action == .tool) {
                         const start = self.md.turn_starts.items[self.md.turn_starts.items.len - 2];
                         const shift: isize = @intCast(self.md.last_turn_start_li - start);
