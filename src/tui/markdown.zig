@@ -1605,21 +1605,12 @@ pub const MarkdownStreamState = struct {
 
         if (new_count != old_count) {
             for (self.active_tools.items) |*entry| {
-                if (entry.line_idx >= end) {
-                    if (new_count >= old_count) {
-                        entry.line_idx += new_count - old_count;
-                    } else {
-                        entry.line_idx -|= old_count - new_count;
-                    }
-                }
+                shiftLineIdx(&entry.line_idx, end, new_count, old_count);
             }
+            shiftLineIdx(&self.attempt_line_mark, end, new_count, old_count);
             if (self.currentMetrics()) |m| {
-                if (m.reply_end) |re| {
-                    if (new_count >= old_count) {
-                        m.reply_end = re + (new_count - old_count);
-                    } else {
-                        m.reply_end = re -| (old_count - new_count);
-                    }
+                if (m.reply_end) |*re| {
+                    shiftLineIdx(re, end - start, new_count, old_count);
                 }
             }
         }
@@ -1629,6 +1620,15 @@ pub const MarkdownStreamState = struct {
         self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
         return true;
+    }
+
+    fn shiftLineIdx(idx: *usize, threshold: usize, new_count: usize, old_count: usize) void {
+        if (idx.* < threshold) return;
+        if (new_count >= old_count) {
+            idx.* += new_count - old_count;
+        } else {
+            idx.* -|= old_count - new_count;
+        }
     }
 
     pub fn appendUserMessageWithTurnId(

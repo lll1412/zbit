@@ -432,6 +432,7 @@ fn clearStaleAwaitingTurnStart(l0: std.mem.Allocator, state: *TuiAppState) !void
     state.turn_interrupt_requested = false;
     state.preceding_turn = null;
     state.req_queue_receipt = null;
+    state.pending_turn_prompt_sha256 = null;
     state.is_running = false;
     state.active_turn_epoch = null;
     state.shimmer_active.store(false, .release);
@@ -553,6 +554,9 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
     state.clearRetry(l0);
     try state.setPendingTurnPrompt(l0, prompt);
+    var prompt_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(prompt, &prompt_hash, .{});
+    state.pending_turn_prompt_sha256 = prompt_hash;
     try state.pushHistory(l0, prompt);
     state.is_running = true;
     state.awaiting_turn_start = true;
@@ -1577,6 +1581,7 @@ fn pauseAfterFailure(l0: std.mem.Allocator, state: *TuiAppState, same_session: b
         state.turn_interrupt_requested = false;
         state.preceding_turn = null;
         state.req_turn_inject = null;
+        state.pending_turn_prompt_sha256 = null;
         state.steer_draft_pending = state.pending_steers.items.items.len > 0;
     }
     state.queue_auto_paused = true;
@@ -2965,6 +2970,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             state.popLatestHistory(l0);
                             state.clearPendingTurnPrompt(l0);
                         }
+                        state.pending_turn_prompt_sha256 = null;
                         state.is_running = false;
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
@@ -3139,7 +3145,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 }
                             }
                             if (!pending_present) {
-                                if (state.preceding_turn != null or state.queue_auto_paused or was_queue_change) {
+                                if (state.preceding_turn != null or state.queue_auto_paused) {
                                     try clearStaleAwaitingTurnStart(l0, state);
                                 } else if (state.req_queue_receipt == null) {
                                     var w: std.Io.Writer.Allocating = .init(l0);
@@ -3834,12 +3840,22 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.awaiting_turn_start = false;
                         state.preceding_turn = null;
                         state.req_queue_receipt = null;
-                        if (jsonStr(p, "prompt")) |server_prompt| {
-                            if (server_prompt.len > 0 and try state.md.replaceLastUserMessage(l0, server_prompt)) {
-                                state.popLatestHistory(l0);
-                                try state.pushHistory(l0, server_prompt);
-                                if (state.pending_turn_prompt != null) try state.setPendingTurnPrompt(l0, server_prompt);
-                                state.immediate_render_needed = true;
+                        const server_sha_matches = blk: {
+                            const expected = state.pending_turn_prompt_sha256 orelse break :blk false;
+                            const hex = jsonStr(p, "prompt_sha256") orelse break :blk false;
+                            if (hex.len != 64) break :blk false;
+                            const expected_hex = std.fmt.bytesToHex(expected, .lower);
+                            break :blk std.mem.eql(u8, hex, &expected_hex);
+                        };
+                        state.pending_turn_prompt_sha256 = null;
+                        if (!server_sha_matches) {
+                            if (jsonStr(p, "prompt")) |server_prompt| {
+                                if (server_prompt.len > 0 and try state.md.replaceLastUserMessage(l0, server_prompt)) {
+                                    state.popLatestHistory(l0);
+                                    try state.pushHistory(l0, server_prompt);
+                                    if (state.pending_turn_prompt != null) try state.setPendingTurnPrompt(l0, server_prompt);
+                                    state.immediate_render_needed = true;
+                                }
                             }
                         }
                         if (state.turn_interrupt_requested and state.deferred_turn_stop) {
@@ -4302,6 +4318,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 // decide the fate of input submitted after this boundary.
                 if (ok and (state.awaiting_turn_start or state.queue_auto_paused)) {
                     state.awaiting_turn_start = false;
+                    state.pending_turn_prompt_sha256 = null;
                     if (!state.inject_follow_up) state.req_turn_inject = null;
                     state.steer_draft_pending = state.pending_steers.items.items.len > 0;
                 }

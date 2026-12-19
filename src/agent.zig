@@ -1149,6 +1149,7 @@ pub const Session = struct {
     dispatching_command: bool = false,
     pending_done_seq: ?u64 = null,
     pending_tree_done_seq: ?u64 = null,
+    test_before_drain_hook: ?*const fn (*Session) void = null,
     tree_pump_active: std.atomic.Value(bool) = .init(false),
     tree_interactive_enabled: std.atomic.Value(bool) = .init(false),
     last_models_refresh_ms: std.StringHashMapUnmanaged(i64) = .empty,
@@ -5608,16 +5609,28 @@ pub const Session = struct {
     /// Borrowed request strings are copied before returning.
     pub fn applyQueueMutation(self: *Session, mutation: QueueMutation) !QueueMutationResult {
         var notify = mutation.kind != .send;
+        var apply_err: ?anyerror = null;
+        var pause_changed_on_err = false;
         const res = blk: {
             self.mailbox_mutex.lockUncancelable(self.io);
             defer self.mailbox_mutex.unlock(self.io);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             notify = notify or self.dispatching_command or self.journal.items.items.len != 0;
-            const res = try self.journal.apply(self.allocs.l0, self.branch_generation, mutation, self);
-            if (res.changed and self.journal.ready()) self.cmd_cond.signal(self.io);
-            break :blk res;
+            const before_paused = self.journal.paused or self.journal.held_at != 0;
+            const r = self.journal.apply(self.allocs.l0, self.branch_generation, mutation, self) catch |err| {
+                const after_paused = self.journal.paused or self.journal.held_at != 0;
+                pause_changed_on_err = after_paused != before_paused;
+                apply_err = err;
+                break :blk QueueMutationResult{ .changed = false, .accepted = false };
+            };
+            if (r.changed and self.journal.ready()) self.cmd_cond.signal(self.io);
+            break :blk r;
         };
+        if (apply_err) |err| {
+            if (pause_changed_on_err) emitQueueChanged(self);
+            return err;
+        }
         if (res.changed and notify) emitQueueChanged(self);
         return res;
     }
@@ -5708,22 +5721,25 @@ pub const Session = struct {
 
         if (after_cancel_hook) |hook| hook(self);
 
-        // 3. Persist durable interrupt + pause queue best-effort (never fail an already-cancelled turn,
-        //    and bypass live active_turn_id / expected_version re-checks since Step 1+2 already validated & cancelled).
+        // 3. Persist durable interrupt + pause queue (when op == "", stay best-effort;
+        //    when op != "", still pause queue in memory without bumping revision, then propagate error).
+        var apply_err: ?anyerror = null;
         const queue_changed = blk: {
             self.mailbox_mutex.lockUncancelable(self.io);
             defer self.mailbox_mutex.unlock(self.io);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const before_paused = self.journal.paused or self.journal.held_at != 0;
-            _ = self.journal.applyWithOptions(alloc, self.branch_generation, m, self, true) catch {
+            _ = self.journal.applyWithOptions(alloc, self.branch_generation, m, self, true) catch |err| {
                 self.journal.held_at = 0;
                 self.journal.paused = self.journal.items.items.len != 0;
+                if (op.len > 0) apply_err = err;
             };
             const after_paused = self.journal.paused or self.journal.held_at != 0;
             break :blk after_paused != before_paused;
         };
         if (queue_changed) emitQueueChanged(self);
+        if (apply_err) |err| return err;
         return true;
     }
 
@@ -5739,7 +5755,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.journal.armed) return;
-        if (self.journal.items.items.len != 0 and (self.hasUnknownCalls() or !self.hasProviderEndpoint())) self.journal.paused = true;
+        if (self.journal.items.items.len != 0 and (self.journal.interrupted_turn != 0 or self.journal.steer() != null or self.hasUnknownCalls() or !self.hasProviderEndpoint())) self.journal.paused = true;
         self.journal.armed = true;
         self.cmd_cond.signal(self.io);
     }
@@ -6533,22 +6549,55 @@ pub const Session = struct {
         const path = try store.formatNewSessionWalPath(self.io, alloc, directory, self.next_session_seq);
         defer alloc.free(path);
         self.next_session_seq += 1;
-        var out = try tryAcquireExclusiveNewWal(self.io, alloc, path) orelse return error.PathAlreadyExists;
-        defer alloc.free(out.path);
-        defer out.flock.release();
-        defer out.wal.deinit(self.io);
-        errdefer std.Io.Dir.cwd().deleteFile(self.io, out.path) catch {};
+
+        const lock_path = try alloc.print("{s}.lock", .{path});
+        defer alloc.free(lock_path);
+        var flock = store.FlockGuard.acquire(self.io, lock_path) catch |err| switch (err) {
+            error.SessionLocked => return error.PathAlreadyExists,
+            else => return err,
+        };
+        defer flock.release();
+
+        if (std.Io.Dir.cwd().access(self.io, path, .{})) |_| {
+            return error.PathAlreadyExists;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        const tmp_path = try alloc.print("{s}.fork.tmp", .{path});
+        defer alloc.free(tmp_path);
+        std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+
+        var tmp_wal = try store.WalWriter.openExclusive(self.io, tmp_path);
+        var tmp_wal_open = true;
+        var committed = false;
+        defer if (tmp_wal_open) tmp_wal.deinit(self.io);
+        errdefer if (!committed) {
+            if (tmp_wal_open) {
+                tmp_wal.deinit(self.io);
+                tmp_wal_open = false;
+            }
+            std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+        };
+
         const id = try alloc.dupe(u8, std.fs.path.stem(path));
-        errdefer alloc.free(id);
+        errdefer if (!committed) alloc.free(id);
+
         // A fork has its own operation namespace. Commit the boundary in the
-        // same batch as the copied records so it cannot be skipped on success.
+        // same batch as the copied records into a non-.wal temp file, then atomically rename.
         const batch = try alloc.alloc(store.WalRecord, verified.records.len + 1);
         defer alloc.free(batch);
         @memcpy(batch[0..verified.records.len], verified.records);
         batch[verified.records.len] = .{ .seq = 0, .branch_generation = self.branch_generation, .kind = .queue_change, .turn_id = 0, .payload_json =
             \\{"kind":"fork_reset"}
         };
-        _ = try out.wal.appendBatchFsync(self.io, alloc, batch);
+        _ = try tmp_wal.appendBatchFsync(self.io, alloc, batch);
+        tmp_wal.deinit(self.io);
+        tmp_wal_open = false;
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, self.io);
+        committed = true;
+        store.syncDirPath(self.io, directory) catch {};
         return id;
     }
 
@@ -8856,14 +8905,17 @@ const JournalQueue = struct {
                 if (prior.generation != generation or !std.mem.eql(u8, &prior.digest, &digest)) return error.OperationConflict;
                 return .{ .changed = false, .accepted = prior.state != .rejected };
             }
-            if (m.kind != .interrupt) {
+            if (m.kind == .send or m.kind == .inject) {
                 if (q.receipts.count() >= 262144) return error.OperationLimit;
+            }
+            if (m.kind != .interrupt or live == null) {
                 try q.receipts.ensureUnusedCapacity(alloc, 1);
             }
         }
         if (live != null and !m.accepted) {
             // Declined guarded operation: persist only a rejected receipt without mutating items/revision.
             if (m.op.len == 0) return .{ .changed = false, .accepted = false };
+            if (q.items.items.len > 0) try checkWalHeadroom(live.?, data.len, q.wire_bytes, q.items.items.len);
             try q.receipts.ensureUnusedCapacity(alloc, 1);
             try appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data);
             q.receipts.putAssumeCapacity(key, .{ .digest = digest, .generation = generation, .item_id = 0, .state = .rejected });
@@ -8900,6 +8952,7 @@ const JournalQueue = struct {
                         declined.accepted = false;
                         const declined_data = try std.json.Stringify.valueAlloc(alloc, declined, .{});
                         defer alloc.free(declined_data);
+                        if (q.items.items.len > 0) try checkWalHeadroom(s, declined_data.len, q.wire_bytes, q.items.items.len);
                         try appendWalWithPayload(s, .queue_change, 0, 0, 0, "", declined_data);
                         q.receipts.putAssumeCapacity(key, .{ .digest = digest, .generation = generation, .item_id = 0, .state = .rejected });
                     }
@@ -8951,25 +9004,33 @@ const JournalQueue = struct {
         }
         if (m.kind == .fork_reset and (live != null or q.items.items.len != 0 or m.op.len != 0)) return error.WalCorrupt;
         if (m.kind == .interrupt and live != null) {
-            // An active run must always be interruptible even if WAL is full/poisoned or OOM occurs.
-            var wal_ok = false;
-            var can_put_receipt = false;
             if (m.op.len > 0) {
-                if (q.receipts.ensureUnusedCapacity(alloc, 1)) {
-                    can_put_receipt = true;
-                } else |_| {}
-            }
-            if (appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data)) {
-                wal_ok = true;
-            } else |_| {}
-            if (wal_ok and can_put_receipt) {
+                q.receipts.ensureUnusedCapacity(alloc, 1) catch |err| {
+                    q.held_at = 0;
+                    q.paused = q.items.items.len != 0;
+                    return err;
+                };
+                appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data) catch |err| {
+                    q.held_at = 0;
+                    q.paused = q.items.items.len != 0;
+                    return err;
+                };
                 q.receipts.putAssumeCapacity(key, .{
                     .digest = digest,
                     .generation = generation,
                     .item_id = 0,
                     .state = .committed,
                 });
+                q.held_at = 0;
+                q.paused = q.items.items.len != 0;
+                q.revision += 1;
+                return .{ .changed = true, .accepted = true };
             }
+            // Anonymous interrupt remains best-effort if WAL fails, pausing in memory without bumping revision.
+            var wal_ok = false;
+            if (appendWalWithPayload(live.?, .queue_change, 0, 0, 0, "", data)) {
+                wal_ok = true;
+            } else |_| {}
             q.held_at = 0;
             q.paused = q.items.items.len != 0;
             if (wal_ok) q.revision += 1;
@@ -8990,11 +9051,7 @@ const JournalQueue = struct {
         } else data;
         if (live) |s| {
             if (enqueue or m.kind == .edit) {
-                const projected_rec: u64 = @intCast(commit_data.len + 256);
-                const required_headroom: u64 = @intCast(bytes + (q.items.items.len + 1) * 1024 + 64 * 1024);
-                if (s.walOffset() +| projected_rec +| required_headroom > store.BlobStore.max_wal_scan_bytes) {
-                    return error.WalFull;
-                }
+                try checkWalHeadroom(s, commit_data.len, bytes, q.items.items.len + 1);
             }
             try appendWalWithPayload(s, .queue_change, 0, 0, 0, "", commit_data);
         }
@@ -9049,6 +9106,14 @@ const JournalQueue = struct {
         return .{ .changed = true, .accepted = true };
     }
 
+    fn checkWalHeadroom(s: *Session, payload_len: usize, wire_bytes: usize, slot_count: usize) !void {
+        const projected_rec: u64 = @intCast(payload_len + 256);
+        const required_headroom: u64 = @intCast(wire_bytes + slot_count * 1024 + 64 * 1024);
+        if (s.walOffset() +| projected_rec +| required_headroom > store.BlobStore.max_wal_scan_bytes) {
+            return error.WalFull;
+        }
+    }
+
     fn itemBytes(item: Item) usize {
         var size: usize = 96;
         for (item.client_op_id) |ch| size += encodedJsonByteLen(ch);
@@ -9065,7 +9130,7 @@ const JournalQueue = struct {
             },
             .queue_steer, .turn_accepted => {
                 if (rec.kind == .turn_accepted) {
-                    if (q.items.items.len != 0 and (q.interrupted_turn != 0 or q.held_at != 0 or q.steer() != null)) {
+                    if (q.items.items.len != 0 and (q.interrupted_turn != 0 or q.held_at != 0)) {
                         q.paused = true;
                         q.held_at = 0;
                     }
@@ -9078,7 +9143,7 @@ const JournalQueue = struct {
             },
             .turn_end => if (q.interrupted_turn == rec.turn_id) {
                 q.interrupted_turn = 0;
-                if (q.items.items.len > 0 and parseTurnEndStatusFromPayload(alloc, rec.payload_json) != .completed) q.paused = true;
+                if (q.items.items.len > 0 and (parseTurnEndStatusFromPayload(alloc, rec.payload_json) != .completed or q.steer() != null)) q.paused = true;
             },
             .branch_restore, .branch_fork => {
                 // A rewind never replays the historical queue at its target.
@@ -14811,29 +14876,41 @@ fn executeTurnLoop(
         reply_rate.add(step_res);
         if (step_ctx.calls.items.len == 0) {
             // Atomically check if any accepted `steer` arrived before sealing this turn.
-            const has_pending_steer = blk: {
-                self.mailbox_mutex.lockUncancelable(self.io);
-                defer self.mailbox_mutex.unlock(self.io);
-                self.mutex.lockUncancelable(self.io);
-                const pending_s = self.steer_queue.items.len > 0 or (!self.journal.paused and self.journal.steer() != null);
-                self.mutex.unlock(self.io);
-                if (pending_s) break :blk true;
-                self.turn_active_for_steer = false;
-                break :blk false;
-            };
-            if (has_pending_steer) {
-                // Persist assistant step before draining steer into L1 and continuing.
-                appendWalBatch(self, &.{
-                    makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
-                }) catch |err| {
-                    if (err == error.WalPoisoned) wal_poisoned.* = true;
-                    emitted_done.* = true;
-                    try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
-                    return err;
+            // If all pending steers are converted/removed before draining, re-check and complete without extra model step.
+            var step_asst_persisted = false;
+            var continued_with_steer = false;
+            while (true) {
+                const has_pending_steer = blk: {
+                    self.mailbox_mutex.lockUncancelable(self.io);
+                    defer self.mailbox_mutex.unlock(self.io);
+                    self.mutex.lockUncancelable(self.io);
+                    const pending_s = self.steer_queue.items.len > 0 or (!self.journal.paused and self.journal.steer() != null);
+                    self.mutex.unlock(self.io);
+                    if (pending_s) break :blk true;
+                    self.turn_active_for_steer = false;
+                    break :blk false;
                 };
-                _ = try drainPendingSteersIntoL1(self, turn_id, step_idx + 1);
-                continue;
+                if (!has_pending_steer) break;
+                if (!step_asst_persisted) {
+                    // Persist assistant step before draining steer into L1 and continuing.
+                    appendWalBatch(self, &.{
+                        makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
+                    }) catch |err| {
+                        if (err == error.WalPoisoned) wal_poisoned.* = true;
+                        emitted_done.* = true;
+                        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                        return err;
+                    };
+                    step_asst_persisted = true;
+                }
+                if (self.test_before_drain_hook) |hook| hook(self);
+                const drained = try drainPendingSteersIntoL1(self, turn_id, step_idx + 1);
+                if (drained > 0) {
+                    continued_with_steer = true;
+                    break;
+                }
             }
+            if (continued_with_steer) continue;
 
             self.last_turn_tokens = self.session_total_tokens -| tokens_before_turn;
             if (self.lineage != null) {
@@ -14845,10 +14922,14 @@ fn executeTurnLoop(
                 const wal_err: ?anyerror = blk: {
                     self.mutex.lockUncancelable(self.io);
                     defer self.mutex.unlock(self.io);
-                    appendWalBatch(self, &.{
-                        makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
-                        te_rec,
-                    }) catch |err| break :blk err;
+                    const batch: []const store.WalRecord = if (step_asst_persisted)
+                        &.{te_rec}
+                    else
+                        &.{
+                            makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
+                            te_rec,
+                        };
+                    appendWalBatch(self, batch) catch |err| break :blk err;
                     self.last_turn_end_status = .completed;
                     self.last_turn_unclosed = false;
                     break :blk null;
@@ -14883,10 +14964,14 @@ fn executeTurnLoop(
             const wal_err: ?anyerror = blk: {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                appendWalBatch(self, &.{
-                    makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", final_payload),
-                    makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
-                }) catch |err| break :blk err;
+                const batch: []const store.WalRecord = if (step_asst_persisted)
+                    &.{makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload)}
+                else
+                    &.{
+                        makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", final_payload),
+                        makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
+                    };
+                appendWalBatch(self, batch) catch |err| break :blk err;
                 self.last_turn_end_status = .completed;
                 self.last_turn_unclosed = false;
                 break :blk null;
@@ -29092,10 +29177,16 @@ test "durable queue: interrupt always pauses and cancels despite poisoned/full W
     }));
     try std.testing.expectEqual(@as(usize, 0), session.pendingUserCount());
 
-    // Finding #9: interrupt must succeed and pause queue even if WAL is poisoned or full.
+    // Findings #3 & #4 (r4): anonymous interrupt succeeds best-effort on poisoned/full WAL,
+    // while named interrupt still pauses in memory & cancels active turn, yet propagates WAL/OOM error with unknown receipt.
     _ = try session.changeQueue(.{ .kind = .send, .text = "queued item", .op = "q1" });
     session.wal.?.poisoned = true;
-    try std.testing.expect(try session.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "stop1" }));
+    try std.testing.expectError(error.WalPoisoned, session.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "stop1" }));
+    try std.testing.expect(session.journal.paused);
+    const rc_stop1 = try session.queueReceipt(gpa, "stop1");
+    defer gpa.free(rc_stop1);
+    try std.testing.expect(std.mem.indexOf(u8, rc_stop1, "\"state\":\"unknown\"") != null);
+    try std.testing.expect(try session.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree }));
     try std.testing.expect(session.journal.paused);
 
     // Also verify WalFull on interrupt when queue is resumed and interrupted again.
@@ -29103,7 +29194,9 @@ test "durable queue: interrupt always pauses and cancels despite poisoned/full W
     _ = try session.changeQueue(.{ .kind = .resume_queue, .op = "res1" });
     try std.testing.expect(!session.journal.paused);
     session.wal.?.offset = store.BlobStore.max_wal_scan_bytes;
-    try std.testing.expect(try session.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "stop_full" }));
+    try std.testing.expectError(error.WalFull, session.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "stop_full" }));
+    try std.testing.expect(session.journal.paused);
+    try std.testing.expect(try session.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree }));
     try std.testing.expect(session.journal.paused);
 
     // Also test interruptRootTurnScoped under poisoned WAL while an active turn matches.
@@ -29111,8 +29204,70 @@ test "durable queue: interrupt always pauses and cancels despite poisoned/full W
     session.active_turn_id = 5;
     const token = session.cancel_scope.beginEpoch(io, 0);
     defer session.cancel_scope.clearActiveEpoch(io, token.epoch);
-    try std.testing.expect(try session.interruptRootTurnScoped(5, null, "stop2"));
+    try std.testing.expectError(error.WalPoisoned, session.interruptRootTurnScoped(5, null, "stop2"));
     try std.testing.expect(token.isCancelled());
+    const rc_stop2 = try session.queueReceipt(gpa, "stop2");
+    defer gpa.free(rc_stop2);
+    try std.testing.expect(std.mem.indexOf(u8, rc_stop2, "\"state\":\"unknown\"") != null);
+    session.active_turn_id = 6;
+    const tok_anon = session.cancel_scope.beginEpoch(io, 0);
+    defer session.cancel_scope.clearActiveEpoch(io, tok_anon.epoch);
+    try std.testing.expect(try session.interruptRootTurnScoped(6, null, ""));
+    try std.testing.expect(tok_anon.isCancelled());
+
+    // Finding #3 (r4): OOM on receipts.ensureUnusedCapacity during named interrupt pauses in memory,
+    // writes NO op record to WAL, and retries + replays without WalCorrupt.
+    {
+        var oom_allocs = mem_mod.Allocators.init(gpa);
+        const oom_path = try std.fs.path.join(gpa, &.{ dir, "intr_oom_receipt.wal" });
+        defer gpa.free(oom_path);
+        {
+            const s_oom = try Session.create(&oom_allocs, io, .{ .wal_path = oom_path, .endpoint_url = "mock" }, &ext, &reg);
+            defer s_oom.deinit();
+            _ = try s_oom.changeQueue(.{ .kind = .send, .text = "oom q", .op = "op_oom_q" });
+            const saved_rev = s_oom.journal.revision;
+            const saved_offset = s_oom.wal.?.offset;
+            // Exhaust free capacity in receipts so next ensureUnusedCapacity requires allocation.
+            var k_i: u32 = 1;
+            while (s_oom.journal.receipts.available > 0) : (k_i += 1) {
+                var k: [32]u8 = @splat(0);
+                std.mem.writeInt(u32, k[0..4], k_i, .little);
+                k[30] = 0x5A;
+                s_oom.journal.receipts.putAssumeCapacity(k, .{ .digest = k, .generation = 0, .item_id = 0, .state = .committed });
+            }
+            // Fail on the receipts map grow allocation (after mutationDigest req_data succeeds).
+            var saw_oom = false;
+            for (0..8) |fail_idx| {
+                var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+                oom_allocs.l0 = failing.allocator();
+                const res = s_oom.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_oom_intr" });
+                oom_allocs.l0 = gpa;
+                if (res) |_| {
+                    break;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    if (s_oom.journal.paused) {
+                        saw_oom = true;
+                        try std.testing.expectEqual(saved_rev, s_oom.journal.revision);
+                        try std.testing.expectEqual(saved_offset, s_oom.wal.?.offset);
+                        break;
+                    }
+                }
+            }
+            try std.testing.expect(saw_oom);
+            _ = try s_oom.changeQueue(.{ .kind = .resume_queue, .op = "op_oom_res" });
+            try std.testing.expect(try s_oom.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_oom_intr" }));
+        }
+        {
+            const s_reopen = try Session.create(&oom_allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+            defer s_reopen.deinit();
+            try s_reopen.switchToWal(oom_path);
+            try std.testing.expect(s_reopen.journal.paused);
+            const rc_intr = try s_reopen.queueReceipt(gpa, "op_oom_intr");
+            defer gpa.free(rc_intr);
+            try std.testing.expect(std.mem.indexOf(u8, rc_intr, "\"state\":\"committed\"") != null);
+        }
+    }
 }
 
 test "durable queue: replay preserves pause across headless run after crash and after failed turn follow-up race" {
@@ -29288,7 +29443,7 @@ test "durable queue: replay preserves pause across headless run after crash and 
         try std.testing.expectEqualStrings("check @missing_r2.txt", ev.payload.done.prompt);
     }
 
-    // 4. Finding #5 (r2): interrupt at 262,144 receipt limit writes anonymous WAL record and replays cleanly on reopen.
+    // 4. Finding #5 (r4): 262,144 receipt limit applies ONLY to new enqueues; edit/remove/resume/interrupt all succeed live & on replay.
     {
         const path = try std.fs.path.join(gpa, &.{ dir, "op_limit_intr.wal" });
         defer gpa.free(path);
@@ -29299,7 +29454,14 @@ test "durable queue: replay preserves pause across headless run after crash and 
             defer reg.deinit();
             const s1 = try Session.create(&allocs, io, .{ .wal_path = path, .endpoint_url = "mock" }, &ext, &reg);
             defer s1.deinit();
-            _ = try s1.changeQueue(.{ .kind = .send, .text = "keep me", .op = "op_keep" });
+            s1.active_turn_id = 1;
+            s1.turn_active.store(true, .release);
+            s1.turn_active_for_steer = true;
+            _ = try s1.changeQueue(.{ .kind = .inject, .mode = .steer, .text = "keep steer", .op = "op_keep_steer" });
+            _ = try s1.changeQueue(.{ .kind = .send, .text = "remove me", .op = "op_keep_rem" });
+            s1.turn_active_for_steer = false;
+            s1.turn_active.store(false, .release);
+            s1.active_turn_id = 0;
             try s1.journal.receipts.ensureTotalCapacity(gpa, 262144);
             var idx: u32 = 0;
             while (s1.journal.receipts.count() < 262144) : (idx += 1) {
@@ -29308,14 +29470,28 @@ test "durable queue: replay preserves pause across headless run after crash and 
                 k[31] = 0xA5;
                 s1.journal.receipts.putAssumeCapacity(k, .{ .digest = k, .generation = 0, .item_id = 0, .state = .committed });
             }
+            // New enqueues fail at 262,144.
+            try std.testing.expectError(error.OperationLimit, s1.changeQueue(.{ .kind = .send, .text = "blocked", .op = "op_blocked_send" }));
+            // Interrupt, edit (steer->follow_up), resume_queue, and remove all succeed at >= 262,144.
             try std.testing.expect(try s1.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_over_limit" }));
             try std.testing.expect(s1.journal.paused);
-            // Finding #5 (r3): interrupt receipt beyond 262,144 is stored live and deduplicates even after active turn advances.
             const rc1 = try s1.queueReceipt(gpa, "op_over_limit");
             defer gpa.free(rc1);
             try std.testing.expect(std.mem.indexOf(u8, rc1, "\"state\":\"committed\"") != null);
             s1.active_turn_id = 2;
             try std.testing.expect(!try s1.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_over_limit" }));
+            s1.active_turn_id = 0;
+            try std.testing.expect(try s1.changeQueue(.{ .kind = .edit, .id = 1, .mode = .follow_up, .text = "keep fu", .op = "op_over_edit" }));
+            try std.testing.expect(try s1.changeQueue(.{ .kind = .resume_queue, .op = "op_over_res" }));
+            try std.testing.expect(!s1.journal.paused);
+            try std.testing.expect(try s1.changeQueue(.{ .kind = .remove, .id = 2, .op = "op_over_rem" }));
+            try std.testing.expectEqual(@as(usize, 1), s1.pendingUserCount());
+            const rc_edit = try s1.queueReceipt(gpa, "op_over_edit");
+            defer gpa.free(rc_edit);
+            try std.testing.expect(std.mem.indexOf(u8, rc_edit, "\"state\":\"committed\"") != null);
+            // Drain remaining item so session is clean, OR keep it and verify normal switchToWal + preseeded >=262144 replay.
+            try std.testing.expect(try s1.changeQueue(.{ .kind = .remove, .id = 1, .op = "op_over_drain" }));
+            try std.testing.expectEqual(@as(usize, 0), s1.pendingUserCount());
         }
         {
             var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
@@ -29325,12 +29501,51 @@ test "durable queue: replay preserves pause across headless run after crash and 
             const s2 = try Session.create(&allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
             defer s2.deinit();
             try s2.switchToWal(path);
-            try std.testing.expect(s2.journal.paused);
-            try std.testing.expectEqual(@as(usize, 1), s2.pendingUserCount());
+            try std.testing.expectEqual(@as(usize, 0), s2.pendingUserCount());
             const rc2 = try s2.queueReceipt(gpa, "op_over_limit");
             defer gpa.free(rc2);
             try std.testing.expect(std.mem.indexOf(u8, rc2, "\"state\":\"committed\"") != null);
             try std.testing.expect(!try s2.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_over_limit" }));
+
+            // Also verify direct WAL replay when journal already holds 262,144 receipts before replaying tail ops.
+            var rep = try store.WalReader.init(path).replayVerified(io, gpa, .{});
+            defer rep.deinit(gpa);
+            var jq: JournalQueue = .{};
+            defer jq.deinit(gpa);
+            try jq.receipts.ensureTotalCapacity(gpa, 262144);
+            var r_idx: u32 = 0;
+            while (jq.receipts.count() < 262144) : (r_idx += 1) {
+                var k: [32]u8 = @splat(0);
+                std.mem.writeInt(u32, k[0..4], r_idx + 1, .little);
+                k[31] = 0x5B;
+                jq.receipts.putAssumeCapacity(k, .{ .digest = k, .generation = 0, .item_id = 0, .state = .committed });
+            }
+            for (rep.records) |rec| {
+                // Pre-fill starts at 262,144 AFTER initial 2 enqueues skipped below ONLY if we test post-enqueue records;
+                // test pre-seeded >= 262,144 starting cleanly from a fresh queue_change stream using only post-limit kinds:
+                if (std.mem.indexOf(u8, rec.payload_json, "\"op\":\"op_keep_") != null) continue;
+                jq.receipts.clearRetainingCapacity();
+                break;
+            }
+            // Pre-seed 262,144 synthetic receipts alongside the 2 initial enqueues, then replay edit/remove/resume/interrupt.
+            var pre_jq: JournalQueue = .{};
+            defer pre_jq.deinit(gpa);
+            var saw_second_enq = false;
+            for (rep.records) |rec| {
+                try pre_jq.replay(gpa, rec);
+                if (!saw_second_enq and std.mem.indexOf(u8, rec.payload_json, "op_keep_rem") != null) {
+                    saw_second_enq = true;
+                    try pre_jq.receipts.ensureTotalCapacity(gpa, 262144 + 2);
+                    var f_idx: u32 = 0;
+                    while (pre_jq.receipts.count() < 262144) : (f_idx += 1) {
+                        var k: [32]u8 = @splat(0);
+                        std.mem.writeInt(u32, k[0..4], f_idx + 1, .little);
+                        k[30] = 0x7E;
+                        pre_jq.receipts.putAssumeCapacity(k, .{ .digest = k, .generation = 0, .item_id = 0, .state = .committed });
+                    }
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 0), pre_jq.items.items.len);
         }
     }
 
@@ -29393,7 +29608,7 @@ test "durable queue: replay preserves pause across headless run after crash and 
             // Leave room only for a short remove, not a long-op interrupt.
             s1.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 220;
             var long_op: [240]u8 = @splat('x');
-            try std.testing.expect(try s1.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = &long_op }));
+            try std.testing.expectError(error.WalFull, s1.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = &long_op }));
             try std.testing.expect(s1.journal.paused);
             try std.testing.expectEqual(saved_rev, s1.journal.revision);
             s1.wal.?.offset = real_offset;
@@ -29575,6 +29790,226 @@ test "durable queue: replay preserves pause across headless run after crash and 
         _ = executeTurnWithInput(session, "reserved slot turn", 0, .{}, &emitted, &tid) catch {};
         try std.testing.expectEqual(@as(usize, 0), session.tree_events_reserved);
         try std.testing.expect(session.tree_events.items.len >= 3);
+    }
+
+    // 10. Finding #1 (r4): atomic forkWal via .fork.tmp + rename; listSessionsInDir ignores .fork.tmp.
+    {
+        const fork_dir = try std.fs.path.join(gpa, &.{ dir, "fork_sessions" });
+        defer gpa.free(fork_dir);
+        try tmp.dir.createDirPath(io, "fork_sessions");
+
+        // Orphaned .fork.tmp containing an unclosed queue_change must NOT appear in listSessionsInDir.
+        const stale_tmp = try std.fs.path.join(gpa, &.{ fork_dir, "ses-stale.wal.fork.tmp" });
+        defer gpa.free(stale_tmp);
+        {
+            var tw = try store.WalWriter.openExclusive(io, stale_tmp);
+            defer tw.deinit(io);
+            _ = try tw.appendFsync(io, gpa, .{
+                .seq = 0,
+                .branch_generation = 0,
+                .kind = .queue_change,
+                .turn_id = 0,
+                .payload_json = "{\"kind\":\"send\",\"text\":\"orphan\"}",
+            });
+        }
+        const before_list = try store.listSessionsInDir(io, gpa, fork_dir);
+        defer {
+            for (before_list) |it| {
+                gpa.free(it.id);
+                gpa.free(it.path);
+                gpa.free(it.title);
+            }
+            gpa.free(before_list);
+        }
+        try std.testing.expectEqual(@as(usize, 0), before_list.len);
+        std.Io.Dir.cwd().deleteFile(io, stale_tmp) catch {};
+
+        const init_wal = try store.formatNewSessionWalPath(io, gpa, fork_dir, 1);
+        defer gpa.free(init_wal);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const sf = try Session.create(&allocs, io, .{ .wal_path = init_wal, .sessions_dir = fork_dir, .endpoint_url = "mock" }, &ext, &reg);
+        defer sf.deinit();
+        try sf.appendUserMessage("fork hello");
+        try appendWalWithPayload(sf, .turn_accepted, 1, 0, 0, "", "{\"prompt\":\"fork hello\"}");
+        try persistTurnEnd(sf, gpa, 1, 0, 0, .completed, "");
+
+        const fork_id = try sf.forkWal(gpa);
+        defer gpa.free(fork_id);
+        const fork_wal_path = try gpa.print("{s}/{s}.wal", .{ fork_dir, fork_id });
+        defer gpa.free(fork_wal_path);
+        const fork_tmp_path = try gpa.print("{s}.fork.tmp", .{fork_wal_path});
+        defer gpa.free(fork_tmp_path);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, fork_tmp_path, .{}));
+
+        var rep_fork = try store.WalReader.init(fork_wal_path).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer rep_fork.deinit(gpa);
+        try std.testing.expectEqual(store.WalHealth.healthy, rep_fork.health);
+        try std.testing.expect(rep_fork.records.len >= 3);
+        const last_rec = rep_fork.records[rep_fork.records.len - 1];
+        try std.testing.expectEqual(.queue_change, last_rec.kind);
+        try std.testing.expect(std.mem.indexOf(u8, last_rec.payload_json, "\"fork_reset\"") != null);
+    }
+
+    // 11. Finding #2 (r4): declined if_active=true receipt respects WAL headroom when queue is non-empty.
+    {
+        const path = try std.fs.path.join(gpa, &.{ dir, "declined_headroom.wal" });
+        defer gpa.free(path);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const s = try Session.create(&allocs, io, .{ .wal_path = path, .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+        defer s.deinit();
+        _ = try s.changeQueue(.{ .kind = .send, .text = "item B", .op = "op_item_b" });
+        _ = try s.changeQueue(.{ .kind = .interrupt, .scope = .whole_tree, .op = "op_pause_b" });
+        try std.testing.expect(s.journal.paused);
+
+        // Place offset 68 KiB below max: leaves room for item B (resume/remove/turn_accepted),
+        // but rejects a large 4 KiB declined if_active=true steer receipt with error.WalFull.
+        s.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 68 * 1024;
+        var big_steer: [4096]u8 = @splat('s');
+        try std.testing.expectError(error.WalFull, s.applyQueueMutation(.{
+            .kind = .inject,
+            .mode = .steer,
+            .if_active = true,
+            .text = &big_steer,
+            .op = "op_big_declined",
+        }));
+        try std.testing.expect(try s.changeQueue(.{ .kind = .resume_queue, .op = "op_res_b" }));
+        try std.testing.expect(!s.journal.paused);
+        s.journal.claimed = 1;
+        var emitted_b = false;
+        var tid_b: u64 = s.next_turn_id;
+        _ = executeTurnWithInput(s, "item B", 0, .{ .message_id = "op_item_b", .queue_id = 1 }, &emitted_b, &tid_b) catch {};
+        try std.testing.expectEqual(@as(usize, 0), s.pendingUserCount());
+    }
+
+    // 12. Finding #7 (r4): preflight steer S consumed inside turn 1 does not falsely pause follow-up B on replay.
+    {
+        const path_ok = try std.fs.path.join(gpa, &.{ dir, "preflight_steer_replay.wal" });
+        defer gpa.free(path_ok);
+        {
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s1 = try Session.create(&allocs, io, .{ .wal_path = path_ok, .endpoint_url = "mock" }, &ext, &reg);
+            defer s1.deinit();
+            s1.active_turn_id = 1;
+            s1.turn_active.store(true, .release);
+            s1.turn_active_for_steer = true;
+            _ = try s1.changeQueue(.{ .kind = .inject, .mode = .steer, .text = "S", .op = "op_s" });
+            _ = try s1.changeQueue(.{ .kind = .send, .text = "B", .op = "op_b_fu" });
+            try appendWalWithPayload(s1, .turn_accepted, 1, 0, 0, "", "{\"prompt\":\"A\"}");
+            try appendWalWithPayload(s1, .queue_steer, 1, 1, 0, "queue:1", "{\"prompt\":\"S\"}");
+            try persistTurnEnd(s1, gpa, 1, 1, 0, .completed, "");
+        }
+        {
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s2 = try Session.create(&allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+            defer s2.deinit();
+            try s2.switchToWal(path_ok);
+            try std.testing.expectEqual(@as(usize, 1), s2.pendingUserCount());
+            try std.testing.expect(!s2.journal.paused);
+        }
+
+        // Unconsumed steer remaining at turn_end(completed) MUST pause follow-up B.
+        const path_unconsumed = try std.fs.path.join(gpa, &.{ dir, "unconsumed_steer_replay.wal" });
+        defer gpa.free(path_unconsumed);
+        {
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s1 = try Session.create(&allocs, io, .{ .wal_path = path_unconsumed, .endpoint_url = "mock" }, &ext, &reg);
+            defer s1.deinit();
+            s1.active_turn_id = 1;
+            s1.turn_active.store(true, .release);
+            s1.turn_active_for_steer = true;
+            _ = try s1.changeQueue(.{ .kind = .inject, .mode = .steer, .text = "S_unconsumed", .op = "op_s_unc" });
+            try appendWalWithPayload(s1, .turn_accepted, 1, 0, 0, "", "{\"prompt\":\"A\"}");
+            try persistTurnEnd(s1, gpa, 1, 0, 0, .completed, "");
+        }
+        {
+            var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+            defer ext.deinit();
+            var reg = try Registry.init(gpa, false);
+            defer reg.deinit();
+            const s2 = try Session.create(&allocs, io, .{ .endpoint_url = "mock" }, &ext, &reg);
+            defer s2.deinit();
+            try s2.switchToWal(path_unconsumed);
+            try std.testing.expectEqual(@as(usize, 1), s2.pendingUserCount());
+            try std.testing.expect(s2.journal.paused);
+        }
+    }
+
+    // 13. Finding #8 (r4): converting sole pending steer to follow_up before drainPendingSteersIntoL1
+    // finishes cleanly without extra model step, max_steps_exceeded, or duplicate step_assistant.
+    {
+        const sse_one =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done0\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+            "data: [DONE]\n\n";
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: TestMockServer = .{
+            .io = io,
+            .gpa = gpa,
+            .server = server,
+            .responses = &.{sse_one},
+        };
+        defer mock.deinit();
+
+        const wal_conv = try std.fs.path.join(gpa, &.{ dir, "steer_convert_finish.wal" });
+        defer gpa.free(wal_conv);
+        var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+        defer ext.deinit();
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const s = try Session.create(&allocs, io, .{ .cwd = dir, .wal_path = wal_conv, .endpoint_url = endpoint }, &ext, &reg);
+        defer s.deinit();
+
+        s.active_turn_id = 1;
+        s.turn_active.store(true, .release);
+        s.turn_active_for_steer = true;
+        _ = try s.changeQueue(.{ .kind = .inject, .mode = .steer, .text = "convert me", .op = "op_conv_src" });
+        const ConvHook = struct {
+            fn convert(sess: *Session) void {
+                sess.test_before_drain_hook = null;
+                _ = sess.changeQueue(.{ .kind = .edit, .id = 1, .mode = .follow_up, .op = "op_conv_edit" }) catch unreachable;
+            }
+        };
+        s.test_before_drain_hook = ConvHook.convert;
+
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, TestMockServer.serveTask, .{&mock});
+        var emitted_c = false;
+        var tid_c: u64 = 1;
+        try executeTurnWithInput(s, "run step 0", 0, .{ .message_id = "op_turn1" }, &emitted_c, &tid_c);
+        try group.await(io);
+
+        try std.testing.expect(emitted_c);
+        try std.testing.expectEqual(@as(usize, 1), mock.captured_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), s.pendingUserCount());
+        try std.testing.expect(!s.journal.paused);
+
+        var rep_c = try store.WalReader.init(wal_conv).replayVerified(io, gpa, .{});
+        defer rep_c.deinit(gpa);
+        var step_asst_count: usize = 0;
+        for (rep_c.records) |rec| {
+            if (rec.kind == .step_assistant and rec.turn_id == 1) step_asst_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), step_asst_count);
     }
 }
 

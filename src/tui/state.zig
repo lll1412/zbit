@@ -1755,6 +1755,7 @@ pub const TuiAppState = struct {
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
+    pending_turn_prompt_sha256: ?[32]u8 = null,
     pending_follow_up_inject: ?[]u8 = null,
     pending_steers: RunningQueue = .{},
     awaiting_turn_start: bool = false,
@@ -3045,6 +3046,7 @@ pub const TuiAppState = struct {
         self.inject_follow_up = false;
         self.pending_send_req_id = 0;
         self.req_queue_receipt = null;
+        self.pending_turn_prompt_sha256 = null;
         self.clearPendingFollowUpInject(alloc);
         self.awaiting_turn_start = false;
         self.deferred_turn_stop = false;
@@ -3061,14 +3063,16 @@ pub const TuiAppState = struct {
         self.steer_draft_pending = false;
         const text = (try comp.drainFollowUps(&self.pending_steers, alloc)) orelse return;
         defer alloc.free(text);
+        try self.appendReturnedDraft(alloc, text);
+    }
+
+    pub fn appendReturnedDraft(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
         if (self.editing_queue) {
             try comp.appendDraftBlock(&self.queue_draft.text, alloc, text);
             self.queue_draft.cursor = self.queue_draft.text.items.len;
             self.queue_draft.completed_action = null;
-        } else try self.appendReturnedDraft(alloc, text);
-    }
-
-    pub fn appendReturnedDraft(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+            return;
+        }
         self.command_origin.deinit(alloc);
         self.completed_action = null;
         try comp.appendDraftBlock(&self.composer, alloc, text);
@@ -4884,6 +4888,14 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.active_turn_epoch = null;
     state.req_turn_send = null;
     state.req_turn_inject = null;
+    state.req_queue_change = null;
+    state.req_queue_list = null;
+    state.req_queue_receipt = null;
+    state.queue_opening = false;
+    state.queue_promoting = false;
+    state.queue_hold = 0;
+    if (state.durable_queue) state.queue_waiting = false;
+    state.queue_resume_digest = null;
     state.switching_model = false;
     state.req_model_select = null;
     state.ext_reload_queued = false;

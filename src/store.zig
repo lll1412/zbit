@@ -1536,6 +1536,12 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
     return try list.toOwnedSlice(alloc);
 }
 
+pub fn syncDirPath(io: std.Io, dir_path: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    try syncDir(dir);
+}
+
 // ════════════════ § 2 内部实现与测试 ════════════════
 
 const WaitCallRecord = struct {

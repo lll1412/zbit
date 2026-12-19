@@ -2529,7 +2529,14 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
             .not_found => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
         }
     }
-    const fresh = self.session.changeQueue(.{ .kind = .interrupt, .scope = scope, .op = ctx.client_op_id, .expected_turn = getU64Param(ctx.params, "expected_turn"), .expected_version = getU64Param(ctx.params, "expected_version") }) catch |err| return queueError(ctx, err);
+    const fresh = self.session.changeQueue(.{ .kind = .interrupt, .scope = scope, .op = ctx.client_op_id, .expected_turn = getU64Param(ctx.params, "expected_turn"), .expected_version = getU64Param(ctx.params, "expected_version") }) catch |err| switch (err) {
+        error.QueueChanged, error.OperationConflict, error.OperationLimit, error.QueueFull, error.QueuePaused, error.NoActiveTurn, error.OutcomeUnknown, error.NoProvider, error.MissingQueueItem => return queueError(ctx, err),
+        else => {
+            if (scope == .whole_tree) self.hub.markAsyncCompactCancelled();
+            self.session.interruptScoped(scope) catch {};
+            return queueError(ctx, err);
+        },
+    };
     if (fresh) {
         if (scope == .whole_tree) self.hub.markAsyncCompactCancelled();
         try self.session.interruptScoped(scope);
@@ -3873,7 +3880,10 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try std.json.Stringify.encodeJsonString(sa.text, .{}, &w.writer);
         },
         .turn_started => |st| {
-            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"client_op_id\":", .{st.turn_id});
+            var prompt_sha: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(st.prompt, &prompt_sha, .{});
+            const prompt_hex = std.fmt.bytesToHex(prompt_sha, .lower);
+            try w.writer.print(",\"turn_id\":{d},\"targeted_interrupt\":true,\"targeted_steer\":true,\"prompt_sha256\":\"{s}\",\"client_op_id\":", .{ st.turn_id, prompt_hex[0..] });
             try std.json.Stringify.encodeJsonString(st.client_op_id, .{}, &w.writer);
             try w.writer.writeAll(",\"prompt\":");
             try std.json.Stringify.encodeJsonString(st.prompt, .{}, &w.writer);
@@ -4256,15 +4266,41 @@ test "turn/interrupt cancels active turn on empty queue even when WAL is full or
     defer hub.deinit();
     var ctrl = RpcDispatcher{ .session = session, .hub = &hub, .role = .controller };
 
+    // Anonymous interrupt on empty queue + full/poisoned WAL cancels active turn and succeeds.
     session.wal.?.poisoned = true;
     session.wal.?.offset = store.BlobStore.max_wal_scan_bytes - 20;
     session.active_turn_id = 11;
-    const token = session.cancel_scope.beginEpoch(io, 0);
-    defer session.cancel_scope.clearActiveEpoch(io, token.epoch);
-    const res = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\",\"params\":{\"client_op_id\":\"stop_empty_poison\"}}");
-    defer a.free(res.response_json);
-    try std.testing.expect(std.mem.indexOf(u8, res.response_json, "\"interrupted\":true") != null);
-    try std.testing.expect(token.isCancelled());
+    const tok_anon = session.cancel_scope.beginEpoch(io, 0);
+    const res_anon = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/interrupt\",\"params\":{}}");
+    defer a.free(res_anon.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res_anon.response_json, "\"interrupted\":true") != null);
+    try std.testing.expect(tok_anon.isCancelled());
+    session.cancel_scope.clearActiveEpoch(io, tok_anon.epoch);
+
+    // Named interrupt on poisoned/full WAL STILL cancels active turn and returns error, with receipt left unknown.
+    const tok_named = session.cancel_scope.beginEpoch(io, 0);
+    defer session.cancel_scope.clearActiveEpoch(io, tok_named.epoch);
+    const res_named = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params\":{\"client_op_id\":\"stop_empty_poison\"}}");
+    defer a.free(res_named.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, res_named.response_json, "\"error\":") != null);
+    try std.testing.expect(tok_named.isCancelled());
+    const rc = try ctrl.dispatchLine(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/receipt\",\"params\":{\"operation_id\":\"stop_empty_poison\"}}");
+    defer a.free(rc.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rc.response_json, "\"state\":\"unknown\"") != null);
+
+    // Finding #12 (r4): serializeEventNotification emits prompt_sha256 of raw prompt even when prompt is redacted.
+    const raw_prompt = "check sk-1234567890abcdef1234567890";
+    var expected_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw_prompt, &expected_sha, .{});
+    const expected_hex = std.fmt.bytesToHex(expected_sha, .lower);
+    const ev_json = try serializeEventNotification(a, .{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{ .turn_started = .{ .turn_id = 12, .client_op_id = "op_raw", .prompt = raw_prompt } },
+    });
+    defer a.free(ev_json);
+    try std.testing.expect(std.mem.indexOf(u8, ev_json, expected_hex[0..]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev_json, raw_prompt) == null);
 }
 
 test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {
